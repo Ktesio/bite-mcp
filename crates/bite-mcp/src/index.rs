@@ -1537,8 +1537,10 @@ fn unforget_scope(
 /// a miss removes nothing and reports what IS recorded. Afterwards the scope
 /// is no longer skipped at ingest, but rows already crawled do not return
 /// by themselves (the delta watermark has moved past them): the next
-/// `full: true` crawl imports them — `bite index rebuild --full --mailbox
-/// <name>` for one mailbox.
+/// `full: true` crawl imports them — `bite index rebuild --full`. Not a
+/// `--mailbox <name>` rebuild: a crawl filtered to one mailbox still
+/// stamps the global mail watermark, so the next delta crawl would skip
+/// older mail in every other mailbox.
 ///
 /// CLI-only on purpose: an MCP client must not be able to re-include a
 /// mailbox the user deliberately purged. The complete reset stays on
@@ -1592,7 +1594,7 @@ pub fn unforget(params: &Value) -> Result<Value, BiteError> {
             );
         } else {
             out["note"] = json!(
-                "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full, or --mailbox <name> for one mailbox)"
+                "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
             );
         }
         Ok(out)

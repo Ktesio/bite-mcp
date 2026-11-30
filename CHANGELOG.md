@@ -20,8 +20,8 @@ it can ship.
   `would_unforget` preview. The scope must match a recorded one exactly,
   so lifting it never widens into a neighbour: a miss removes nothing and
   lists the recorded scopes. Rows already crawled return with the next
-  full crawl (`bite index rebuild --full`, or `--mailbox <name>` for one
-  mailbox) — a delta crawl does not go back for them. CLI-only by design:
+  full crawl (`bite index rebuild --full`) — a delta crawl does not go
+  back for them. CLI-only by design:
   no MCP tool can re-include a purged scope.
 - Settled `idempotency_key` records (replayable outcomes and unknown pins)
   are now durable: they persist to a 0600 `idempotency-ledger.json` in the
