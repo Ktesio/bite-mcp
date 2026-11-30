@@ -1808,6 +1808,42 @@ mod tests {
                 && with.contains("refresh_fts_after_settled_crawl(&index)"),
             "with_index must fetch the shared handle and run the post-settle refresh"
         );
+
+        // ingest_pending binds the writer guard for the REST of its
+        // closure. A guard scoped to the match arm (`Ok(_guard) => {}`) or
+        // a `let _ = match …` binding drops it before ingest_staged and the
+        // FTS optimize run, so another process's index_wipe, index_forget
+        // or ingest can take the lock mid-ingest — and the regression
+        // compiles without a warning. The binding is pinned here.
+        let ingest = body(
+            "pub fn ingest_pending(",
+            "bite_index::ingest_staged(index, &staging",
+        );
+        assert!(
+            ingest.contains("let _writer = match index.lock_writer()")
+                && ingest.contains("Ok(guard) => guard"),
+            "ingest_pending must bind the writer guard to a named `_writer`"
+        );
+        assert!(
+            !ingest.contains("Ok(_guard) => {}")
+                && !ingest.contains("Ok(_) => {}")
+                && !ingest.contains("let _ = match index.lock_writer()"),
+            "ingest_pending must not drop the writer guard at the match arm"
+        );
+        let bound = ingest
+            .find("let _writer = match index.lock_writer()")
+            .expect("binding present (asserted above)");
+        let staged = ingest
+            .find("bite_index::ingest_staged(")
+            .expect("ingest_staged call present (asserted above)");
+        let fts = ingest
+            .find("refresh_fts_if_crawl_settled(index)")
+            .expect("FTS refresh call present");
+        assert!(
+            bound < staged && staged < fts,
+            "ingest_pending must take the writer lock before ingest_staged and hold it \
+             through the FTS optimize"
+        );
     }
 
     #[test]

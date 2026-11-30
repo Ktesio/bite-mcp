@@ -181,6 +181,14 @@ it can ship.
   without it a skipped record left no trace a client of the same process
   could see. The note is not persisted: it is gone after a restart, while
   the missing records are not.
+- The spawn/rebuild ingest (`ingest_pending`) released the store's writer
+  lock before its merge-inserts and FTS optimize ran: the `WriteGuard`
+  was scoped to the match arm that acquired it, so another bite process's
+  `index_forget`, `index_wipe` or own auto-ingest could take the lock
+  mid-ingest and write the same table, or delete a batch this pass was
+  still reading. The lock is now held for the whole ingest — a concurrent
+  `index_forget`/wipe from another process fails with `Busy` during a
+  spawn/rebuild ingest instead of racing it.
 - The privacy sweep missed the data dir's root-level state files:
   `crawl-state.json` (written 0600 by the Swift helper, but a copy left
   loose by a restored backup or a moved data dir stays loose —
