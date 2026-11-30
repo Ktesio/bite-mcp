@@ -519,8 +519,8 @@ impl EntityIndex {
     /// lives in files referenced by PRE-compaction manifests — verified
     /// files — so the purge reclaims without it. Unverified files are
     /// exactly an in-flight writer's not-yet-committed fragments, and the
-    /// writer flock does NOT rule them out (`ingest_pending` drops its
-    /// guard before the merge-inserts run, and readers never take it):
+    /// writer flock does NOT rule them out (readers never take it, and a
+    /// crashed writer's fragments outlive its lock):
     /// pruning them could delete an uncommitted ingest's files and leave
     /// the table pointing at missing data. Files a crashed writer leaves
     /// behind are swept by a later prune once they age past `older_than`.

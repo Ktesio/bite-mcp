@@ -289,13 +289,18 @@ fn note_skipped_malformed(skipped_malformed: usize) {
     if skipped_malformed == 0 {
         return;
     }
+    // The increment and the entry replacement happen under ONE lock. Two
+    // notes can run at once in this process (the helper thread and the
+    // crawl start both ingest); incremented first, the lower total could
+    // be pushed last and the tail would understate the loss until the
+    // next skip.
+    let mut errs = LAST_INDEX_ERRORS.lock().unwrap();
     let total =
         SKIPPED_MALFORMED_TOTAL.fetch_add(skipped_malformed, Ordering::Relaxed) + skipped_malformed;
     let entry = format!(
         "{SKIPPED_NOTE_PREFIX}{total} malformed line(s) from staged batches so far in this process; \
          those records are not in the index (files and line numbers are noted on stderr)"
     );
-    let mut errs = LAST_INDEX_ERRORS.lock().unwrap();
     if let Some(i) = errs.iter().position(|e| e.starts_with(SKIPPED_NOTE_PREFIX)) {
         errs.remove(i);
     }
@@ -503,8 +508,14 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
     let staging = staging();
     with_index(|index| {
         // writer lock is per-ingest: a busy lock just means another bite
-        // process is ingesting — skip and let the next poll pick it up
-        match index.lock_writer() {
+        // process is ingesting — skip and let the next poll pick it up.
+        // The guard is bound for the REST of the closure, so the merge-inserts
+        // and the FTS optimize below run under it: a guard scoped to the
+        // match arm was released before the ingest, and an `index_wipe`,
+        // `index_forget` or second ingest in another process could then
+        // take the lock mid-ingest and write the same table (or delete a
+        // batch this pass is still reading).
+        let _writer = match index.lock_writer() {
             Err(bite_index::LockError::Busy) => {
                 crate::jobs::set_pending_batches(pending_batches());
                 return Ok(
@@ -517,8 +528,8 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
                     e.to_string(),
                 )));
             }
-            Ok(_guard) => {}
-        }
+            Ok(guard) => guard,
+        };
         let (batches, rows, quarantined, skipped_purged, skipped_malformed) =
             bite_index::ingest_staged(index, &staging, &read_purge_scopes(&purge_scopes_path()))
                 .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
