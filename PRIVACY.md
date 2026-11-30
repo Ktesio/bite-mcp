@@ -84,8 +84,11 @@ with your data. bite itself adds no network hop; choose agents you trust.
   recorded and later crawls skip
   it, so a full re-crawl does not re-import what you deliberately purged
   (`index_status` lists the recorded scopes). To re-include one purged
-  scope, `bite index unforget` (CLI only, so no MCP client can lift a
-  purge) drops its record and the next full crawl imports that scope again;
+  scope, `bite index unforget` (CLI only, so no MCP tool lifts a single
+  scope; the confirm-gated `index_wipe`, MCP-callable too, drops every
+  purge record along with the whole index) drops its record and the next
+  full crawl imports that scope again — unless a wider recorded scope
+  still covers it, which the output names in `still_covered_by`;
   `bite index wipe` gives a clean slate with no purge records and a
   fresh rebuild. Rebuilds can also be run body-off (`index_rebuild` with
   `no_body`, CLI `bite index rebuild --no-body`): the index stores mail

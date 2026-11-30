@@ -380,9 +380,16 @@ rows already crawled do not return on their own (the delta watermark has
 moved past them): the next `full: true` crawl imports them, started with
 `bite index rebuild --full`. Not a `--mailbox <name>` rebuild: a crawl
 filtered to one mailbox still stamps the global mail watermark, and the
-next delta crawl would then skip older mail in every other mailbox. The
-command is CLI-only on purpose — no MCP tool can re-include a scope the user purged;
-lifting every record at once stays on `index_wipe`. The read-modify-write
+next delta crawl would then skip older mail in every other mailbox.
+Lifting the exact identity does not lift a wider recorded scope: ingest
+skips a row when any recorded scope matches it, so lifting `{mail, Junk}`
+while `{mail}` stays recorded re-imports nothing — when that is the case
+the preview and the confirmed output carry `still_covered_by` naming the
+scopes that still skip the rows, and the note says they stay out until
+those are lifted too. The command is CLI-only on purpose — no MCP tool
+lifts a single scope the user purged; lifting every record at once stays
+on the confirm-gated `index_wipe`, which is MCP-callable too and drops
+every purge record along with the whole index. The read-modify-write
 runs under the store's writer lock, the lock a confirmed `index_forget`
 records its scope under, so the two cannot drop each other's entry.
 

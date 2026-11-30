@@ -205,7 +205,9 @@ pub enum IndexCmd {
     /// Lift the purge record of ONE scope so a full crawl can import it
     /// again (--app/--container must match a recorded scope exactly;
     /// `bite index status` lists them). Without --yes prints a preview.
-    /// CLI only: no MCP tool can re-include a purged scope.
+    /// CLI only: no MCP tool lifts a single scope. The confirm-gated
+    /// `index_wipe`, which is MCP-callable too, drops every purge record
+    /// along with the whole index.
     Unforget {
         #[arg(long)]
         app: Option<String>,

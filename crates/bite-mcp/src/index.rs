@@ -1476,10 +1476,34 @@ pub fn forget(params: &Value) -> Result<Value, BiteError> {
     })
 }
 
+/// The recorded scopes that STILL skip every row the lifted scope would
+/// have imported. Ingest skips a row when ANY recorded scope `matches` it
+/// and a `None` field matches everything (bite-index), while
+/// `record_purge_scope` dedupes on exact identity only — so lifting
+/// `{mail, Junk}` while `{mail}` (or `{container: Junk}`) stays recorded
+/// re-imports nothing. An unforget that reports success without naming
+/// them would promise rows that never return.
+fn still_covered_by(
+    scopes: &[bite_index::PurgeScope],
+    app: Option<&str>,
+    container: Option<&str>,
+) -> Vec<Value> {
+    scopes
+        .iter()
+        .filter(|s| !s.same_scope(app, container))
+        .filter(|s| {
+            (s.app.is_none() || s.app.as_deref() == app)
+                && (s.container.is_none() || s.container.as_deref() == container)
+        })
+        .filter_map(|s| serde_json::to_value(s).ok())
+        .collect()
+}
+
 /// Preview of a confirmed-`unforget` scope: how many recorded tombstones
 /// (0 or 1 — `record_purge_scope` dedupes on the same identity) the exact
 /// app+container names, plus the recorded list when the answer is none, so
-/// the caller can see which scopes ARE recorded instead of guessing.
+/// the caller can see which scopes ARE recorded instead of guessing. A hit
+/// whose rows a wider recorded scope still skips carries `still_covered_by`.
 fn unforget_preview(path: &std::path::Path, app: Option<&str>, container: Option<&str>) -> Value {
     let recorded = read_purge_scopes(path);
     let matches = recorded
@@ -1493,6 +1517,11 @@ fn unforget_preview(path: &std::path::Path, app: Option<&str>, container: Option
     });
     if matches == 0 {
         out["recorded"] = json!(recorded);
+    } else {
+        let covering = still_covered_by(&recorded, app, container);
+        if !covering.is_empty() {
+            out["still_covered_by"] = json!(covering);
+        }
     }
     out
 }
@@ -1535,16 +1564,20 @@ fn unforget_scope(
 /// `record_purge_scope` dedupes on — so lifting one scope can never widen
 /// into a neighbour: an app-wide request does not touch `{mail, Junk}`, and
 /// a miss removes nothing and reports what IS recorded. Afterwards the scope
-/// is no longer skipped at ingest, but rows already crawled do not return
+/// is no longer skipped at ingest — unless a wider recorded scope still
+/// covers it (`{mail}` or `{container: Junk}` beside `{mail, Junk}`; the
+/// output then names them in `still_covered_by` and the rows stay skipped
+/// until those are lifted too) — but rows already crawled do not return
 /// by themselves (the delta watermark has moved past them): the next
 /// `full: true` crawl imports them — `bite index rebuild --full`. Not a
 /// `--mailbox <name>` rebuild: a crawl filtered to one mailbox still
 /// stamps the global mail watermark, so the next delta crawl would skip
 /// older mail in every other mailbox.
 ///
-/// CLI-only on purpose: an MCP client must not be able to re-include a
-/// mailbox the user deliberately purged. The complete reset stays on
-/// `index_wipe`.
+/// CLI-only on purpose: an MCP client must not be able to re-include one
+/// mailbox the user deliberately purged. The complete reset stays on the
+/// confirm-gated `index_wipe`, which is MCP-callable and drops every
+/// purge record along with the whole index.
 pub fn unforget(params: &Value) -> Result<Value, BiteError> {
     let app = scope_arg(params, "app");
     let container = scope_arg(params, "container");
@@ -1593,9 +1626,20 @@ pub fn unforget(params: &Value) -> Result<Value, BiteError> {
                 "no recorded purge scope matches exactly — nothing changed (bite index status lists the recorded scopes)"
             );
         } else {
-            out["note"] = json!(
-                "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
-            );
+            // Lifted, but only the exact identity: ingest skips a row when
+            // any recorded scope matches it, so a wider tombstone that
+            // stays ({mail} beside {mail, Junk}) keeps its rows out.
+            let covering = still_covered_by(&remaining, app.as_deref(), container.as_deref());
+            if covering.is_empty() {
+                out["note"] = json!(
+                    "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
+                );
+            } else {
+                out["still_covered_by"] = json!(covering);
+                out["note"] = json!(
+                    "this scope's own record is lifted, but the scopes in still_covered_by still skip its rows at ingest — they stay out until those are lifted too (bite index unforget, one scope at a time; bite index wipe for a clean slate)"
+                );
+            }
         }
         Ok(out)
     })
@@ -2106,6 +2150,87 @@ mod tests {
         assert!(read_purge_scopes(&path).is_empty());
         // and a repeat against the missing file is a clean no-op
         assert_eq!(unforget_scope(&path, Some("calendar"), None).unwrap().0, 0);
+    }
+
+    #[test]
+    fn unforget_names_the_wider_scopes_that_still_cover_a_lifted_scope() {
+        // Overlapping tombstones are each kept (record_purge_scope dedupes
+        // on exact identity only) and ingest skips a row when ANY scope
+        // matches, a None field matching everything: lifting {mail, Junk}
+        // while {mail} stays recorded re-imports nothing, so the output
+        // must name the scopes that still cover it instead of promising
+        // the rows back.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("purge-scopes.json");
+        record_purge_scope(&path, Some("mail"), Some("Junk")).unwrap();
+        record_purge_scope(&path, Some("mail"), None).unwrap();
+        record_purge_scope(&path, None, Some("Junk")).unwrap();
+        record_purge_scope(&path, Some("calendar"), None).unwrap();
+
+        // Preview: a hit that stays covered names the wider scopes — never
+        // the exact identity itself, never an unrelated neighbour.
+        let preview = unforget_preview(&path, Some("mail"), Some("Junk"));
+        assert_eq!(preview["would_unforget"], json!(1));
+        let covering = preview["still_covered_by"]
+            .as_array()
+            .expect("a covered hit carries still_covered_by");
+        assert_eq!(
+            covering.len(),
+            2,
+            "{{mail}} and {{container: Junk}} both cover it"
+        );
+        assert!(
+            covering
+                .iter()
+                .any(|s| s["app"] == json!("mail") && s.get("container").is_none()),
+            "{{mail}} still skips every mail row"
+        );
+        assert!(
+            covering
+                .iter()
+                .any(|s| s.get("app").is_none() && s["container"] == json!("Junk")),
+            "{{container: Junk}} still skips every Junk row"
+        );
+        assert!(
+            !covering.iter().any(|s| s["app"] == json!("calendar")),
+            "an unrelated app is not a cover"
+        );
+
+        // Lifting {container: Junk} leaves {mail, Junk} behind, but that
+        // scope skips mail rows only — other apps' Junk rows DO return — so
+        // a partial overlap is not reported as a cover.
+        let preview = unforget_preview(&path, None, Some("Junk"));
+        assert_eq!(preview["would_unforget"], json!(1));
+        assert!(
+            preview.get("still_covered_by").is_none(),
+            "a partial overlap must not read as a cover"
+        );
+
+        // A miss lists the recorded scopes and names nothing as covering.
+        let preview = unforget_preview(&path, Some("notes"), None);
+        assert_eq!(preview["would_unforget"], json!(0));
+        assert!(preview.get("still_covered_by").is_none());
+
+        // The confirmed lift computes the same list over what remains.
+        let (n, left) = unforget_scope(&path, Some("mail"), Some("Junk")).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(left.len(), 3);
+        let covering = still_covered_by(&left, Some("mail"), Some("Junk"));
+        assert_eq!(covering.len(), 2);
+        // the oracle is ingest's own rule: a remaining scope covers the
+        // lifted one exactly when it `matches` the lifted scope's names
+        let by_matches = left
+            .iter()
+            .filter(|s| s.matches("mail", Some("Junk")))
+            .count();
+        assert_eq!(covering.len(), by_matches);
+
+        // Once the wider scopes are lifted too, nothing covers it.
+        assert_eq!(unforget_scope(&path, Some("mail"), None).unwrap().0, 1);
+        assert_eq!(unforget_scope(&path, None, Some("Junk")).unwrap().0, 1);
+        let left = read_purge_scopes(&path);
+        assert_eq!(left.len(), 1);
+        assert!(still_covered_by(&left, Some("mail"), Some("Junk")).is_empty());
     }
 
     #[test]

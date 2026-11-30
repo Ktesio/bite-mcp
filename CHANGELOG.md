@@ -21,8 +21,13 @@ it can ship.
   so lifting it never widens into a neighbour: a miss removes nothing and
   lists the recorded scopes. Rows already crawled return with the next
   full crawl (`bite index rebuild --full`) — a delta crawl does not go
-  back for them. CLI-only by design:
-  no MCP tool can re-include a purged scope.
+  back for them — unless a wider recorded scope still covers the lifted
+  one (ingest skips a row when any recorded scope matches it); the
+  preview and the confirmed output then carry `still_covered_by` naming
+  those scopes, and the rows stay out until they are lifted too.
+  CLI-only by design: no MCP tool lifts a single scope — the
+  confirm-gated `index_wipe`, which is MCP-callable too, drops every
+  purge record along with the whole index.
 - Settled `idempotency_key` records (replayable outcomes and unknown pins)
   are now durable: they persist to a 0600 `idempotency-ledger.json` in the
   private data dir and reload on startup, so a server restart between a
