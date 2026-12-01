@@ -229,7 +229,10 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
         return; // cannot even open the lock file — stand down
     };
     if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-        return; // another bite process is mid-ingest — it will catch up
+        // Another auto-ingest holds the staging lock — in this server (an
+        // overlapping `job_progress` ingest) or another process — and will
+        // catch up.
+        return;
     }
     // The staging lock only serializes auto-ingests against EACH OTHER.
     // The spawn/rebuild ingest path and `index_wipe` hold only the store's
@@ -507,14 +510,16 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
     let _pending = IngestPendingGuard::acquire();
     let staging = staging();
     with_index(|index| {
-        // writer lock is per-ingest: a busy lock just means another bite
-        // process is ingesting — skip and let the next poll pick it up.
+        // writer lock is per-ingest: a busy lock just means another writer
+        // (another process, or this server's own auto-ingest / FTS refresh /
+        // overlapping ingest — the flock belongs to the open lock file)
+        // owns the table — skip and let the next poll pick it up.
         // The guard is bound for the REST of the closure, so the merge-inserts
         // and the FTS optimize below run under it: a guard scoped to the
         // match arm was released before the ingest, and an `index_wipe`,
-        // `index_forget` or second ingest in another process could then
-        // take the lock mid-ingest and write the same table (or delete a
-        // batch this pass is still reading).
+        // `index_forget` or second ingest (this server's or another
+        // process's) could then take the lock mid-ingest and write the same
+        // table (or delete a batch this pass is still reading).
         let _writer = match index.lock_writer() {
             Err(bite_index::LockError::Busy) => {
                 crate::jobs::set_pending_batches(pending_batches());
@@ -1485,11 +1490,15 @@ pub fn forget(params: &Value) -> Result<Value, BiteError> {
         // a concurrent auto-ingest (this or another process) can interleave
         // merge-inserts with the delete. Busy is an explicit error, not a
         // silent skip: user-initiated destructive call, deserves a retry.
-        let _writer = index.lock_writer().map_err(|e| {
-            BridgeError::new(
+        // Busy is the one case retry advice is for; a lock-file I/O failure
+        // (read-only index dir, wrong owner) is reported as what it is, or
+        // the client would retry a write that is not in progress.
+        let _writer = index.lock_writer().map_err(|e| match e {
+            bite_index::LockError::Busy => BridgeError::new(
                 "index_lock_error",
-                format!("an index write is in progress — retry index_forget shortly ({e})"),
-            )
+                "an index write is in progress — retry index_forget shortly",
+            ),
+            bite_index::LockError::Io(e) => BridgeError::new("index_error", e.to_string()),
         })?;
         let n = index
             .count(Some(&filter))

@@ -192,7 +192,10 @@ it can ship.
   same server while a crawl's per-batch ingests run (the lock belongs to the
   open lock file, so a same-server call contends like any other). The
   `index_forget` and `index_wipe` errors now say an index write is in
-  progress instead of blaming another bite process.
+  progress instead of blaming another bite process; `index_forget` gives
+  the retry advice only for a busy lock — a lock-file I/O failure (a
+  read-only index dir) is reported as `index_error`, not as a write to
+  retry.
 - The privacy sweep missed the data dir's root-level state files:
   `crawl-state.json` (written 0600 by the Swift helper, but a copy left
   loose by a restored backup or a moved data dir stays loose —
