@@ -1643,51 +1643,68 @@ pub fn unforget(params: &Value) -> Result<Value, BiteError> {
     // that purge's durability. Busy is an explicit retry error, as for the
     // purge.
     with_index(|index| {
-        let _writer = index.lock_writer().map_err(|e| {
-            BridgeError::new(
+        // Busy is the one case retry advice is for; a lock-file I/O failure
+        // is reported as what it is — the same split as `index_forget`.
+        let _writer = index.lock_writer().map_err(|e| match e {
+            bite_index::LockError::Busy => BridgeError::new(
                 "index_lock_error",
-                format!("an index write is in progress — retry bite index unforget shortly ({e})"),
-            )
+                "an index write is in progress — retry bite index unforget shortly",
+            ),
+            bite_index::LockError::Io(e) => BridgeError::new("index_error", e.to_string()),
         })?;
-        let (removed, remaining) = unforget_scope(&path, app.as_deref(), container.as_deref())
-            .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
-        let mut out = json!({
-            "unforgotten": removed,
-            "scope": { "app": app, "container": container },
-        });
-        if removed == 0 {
-            out["recorded"] = json!(remaining);
-            out["note"] = json!(
-                "no recorded purge scope matches exactly — nothing changed (bite index status lists the recorded scopes)"
-            );
-        } else {
-            // Lifted, but only the exact identity: ingest skips a row when
-            // any recorded scope matches it, so a wider tombstone that
-            // stays ({mail} beside {mail, Junk}) keeps its rows out, and a
-            // narrower one ({mail, Junk} beside a lifted {container: Junk})
-            // keeps out the rows it names.
-            let covering = still_covered_by(&remaining, app.as_deref(), container.as_deref());
-            let partial = still_partly_covered_by(&remaining, app.as_deref(), container.as_deref());
-            if !partial.is_empty() {
-                out["still_partly_covered_by"] = json!(partial);
-            }
-            if !covering.is_empty() {
-                out["still_covered_by"] = json!(covering);
-                out["note"] = json!(
-                    "this scope's own record is lifted, but the scopes in still_covered_by still skip its rows at ingest — they stay out until those are lifted too (bite index unforget, one scope at a time; bite index wipe for a clean slate)"
-                );
-            } else if !partial.is_empty() {
-                out["note"] = json!(
-                    "this scope's own record is lifted and nothing covers all of it, but the scopes in still_partly_covered_by still skip the rows they name — those stay out until they are lifted too (bite index unforget, one scope at a time); the rest return with the next full crawl (bite index rebuild --full)"
-                );
-            } else {
-                out["note"] = json!(
-                    "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
-                );
-            }
-        }
-        Ok(out)
+        Ok(finish_unforget(&path, app.as_deref(), container.as_deref())
+            .map_err(|e| BridgeError::new("index_error", e.to_string()))?)
     })
+}
+
+/// The confirmed-`unforget` output: lift the exact identity, then name
+/// the recorded scopes that still keep some of its rows out. Split out
+/// with the tombstone path as its only state — the same shape as
+/// `finish_purge` — so tests pin which keys the confirmed JSON carries and
+/// which note it picks without the process-global index the writer lock
+/// needs.
+fn finish_unforget(
+    path: &std::path::Path,
+    app: Option<&str>,
+    container: Option<&str>,
+) -> std::io::Result<Value> {
+    let (removed, remaining) = unforget_scope(path, app, container)?;
+    let mut out = json!({
+        "unforgotten": removed,
+        "scope": { "app": app, "container": container },
+    });
+    if removed == 0 {
+        out["recorded"] = json!(remaining);
+        out["note"] = json!(
+            "no recorded purge scope matches exactly — nothing changed (bite index status lists the recorded scopes)"
+        );
+        return Ok(out);
+    }
+    // Lifted, but only the exact identity: ingest skips a row when any
+    // recorded scope matches it, so a wider tombstone that stays ({mail}
+    // beside {mail, Junk}) keeps its rows out, and a narrower one
+    // ({mail, Junk} beside a lifted {container: Junk}) keeps out the rows
+    // it names.
+    let covering = still_covered_by(&remaining, app, container);
+    let partial = still_partly_covered_by(&remaining, app, container);
+    if !partial.is_empty() {
+        out["still_partly_covered_by"] = json!(partial);
+    }
+    if !covering.is_empty() {
+        out["still_covered_by"] = json!(covering);
+        out["note"] = json!(
+            "this scope's own record is lifted, but the scopes in still_covered_by still skip its rows at ingest — they stay out until those are lifted too (bite index unforget, one scope at a time; bite index wipe for a clean slate)"
+        );
+    } else if !partial.is_empty() {
+        out["note"] = json!(
+            "this scope's own record is lifted and nothing covers all of it, but the scopes in still_partly_covered_by still skip the rows they name — those stay out until they are lifted too (bite index unforget, one scope at a time); the rest return with the next full crawl (bite index rebuild --full)"
+        );
+    } else {
+        out["note"] = json!(
+            "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
+        );
+    }
+    Ok(out)
 }
 
 /// Execute a local index tool. Returns None when `name` is not local.
@@ -2342,6 +2359,103 @@ mod tests {
         assert_eq!(still_partly_covered_by(&left, None, Some("Junk")).len(), 2);
         // and a lift nothing overlaps names nothing
         assert!(still_partly_covered_by(&left, Some("mail"), Some("Spam")).is_empty());
+    }
+
+    #[test]
+    fn confirmed_unforget_output_names_the_scopes_that_still_skip_its_rows() {
+        // The JSON a user reads after --yes is built after the lift: it
+        // picks which keys (recorded / still_covered_by /
+        // still_partly_covered_by) and which of three notes to carry. That
+        // block sat inside with_index, out of every test's reach — the two
+        // earlier note corrections (ecbec62, 793de15) were both made there
+        // with every test green throughout. Pin all four shapes on
+        // finish_unforget, the block now split out like finish_purge.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("purge-scopes.json");
+        record_purge_scope(&path, Some("mail"), Some("Junk")).unwrap();
+        record_purge_scope(&path, Some("mail"), None).unwrap();
+        record_purge_scope(&path, Some("calendar"), None).unwrap();
+
+        // A miss: nothing changes, no scope keys, the recorded list and the
+        // nothing-changed note.
+        let bytes_before = std::fs::read(&path).unwrap();
+        let miss = finish_unforget(&path, Some("notes"), None).unwrap();
+        assert_eq!(miss["unforgotten"], json!(0));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes_before,
+            "a miss writes nothing"
+        );
+        assert!(miss.get("still_covered_by").is_none());
+        assert!(miss.get("still_partly_covered_by").is_none());
+        assert_eq!(miss["recorded"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            miss["note"],
+            json!("no recorded purge scope matches exactly — nothing changed (bite index status lists the recorded scopes)")
+        );
+
+        // A lift nothing overlaps: the plain returns-with-the-next-full-crawl
+        // note and no scope key at all.
+        let plain = finish_unforget(&path, Some("calendar"), None).unwrap();
+        assert_eq!(plain["unforgotten"], json!(1));
+        assert_eq!(
+            plain["scope"],
+            json!({ "app": "calendar", "container": null })
+        );
+        assert!(plain.get("recorded").is_none());
+        assert!(plain.get("still_covered_by").is_none());
+        assert!(plain.get("still_partly_covered_by").is_none());
+        assert_eq!(
+            plain["note"],
+            json!("the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)")
+        );
+
+        // A covered lift ({mail, Junk} lifted while {mail} stays): the cover
+        // is named, the cover note says the rows stay out, no partial key.
+        let covered = finish_unforget(&path, Some("mail"), Some("Junk")).unwrap();
+        assert_eq!(covered["unforgotten"], json!(1));
+        assert!(covered.get("recorded").is_none());
+        let covering = covered["still_covered_by"]
+            .as_array()
+            .expect("a covered lift names the cover");
+        assert_eq!(covering.len(), 1);
+        assert!(covering[0]["app"] == json!("mail") && covering[0].get("container").is_none());
+        assert!(
+            covered.get("still_partly_covered_by").is_none(),
+            "a full cover is not a partial overlap"
+        );
+        assert_eq!(
+            covered["note"],
+            json!("this scope's own record is lifted, but the scopes in still_covered_by still skip its rows at ingest — they stay out until those are lifted too (bite index unforget, one scope at a time; bite index wipe for a clean slate)")
+        );
+
+        // A partly covered lift ({container: Junk} lifted while {mail, Junk}
+        // stays): the narrower scopes are named, the partial note promises
+        // back only the rest, and there is no cover key.
+        record_purge_scope(&path, Some("mail"), Some("Junk")).unwrap();
+        record_purge_scope(&path, None, Some("Junk")).unwrap();
+        let partial = finish_unforget(&path, None, Some("Junk")).unwrap();
+        assert_eq!(partial["unforgotten"], json!(1));
+        assert!(partial.get("recorded").is_none());
+        assert!(
+            partial.get("still_covered_by").is_none(),
+            "a narrower tombstone does not cover the lifted scope"
+        );
+        let partly = partial["still_partly_covered_by"]
+            .as_array()
+            .expect("a partly skipped lift names the narrower scopes");
+        assert_eq!(
+            partly.len(),
+            2,
+            "{{mail}} and {{mail, Junk}} still skip part of it"
+        );
+        assert!(partly
+            .iter()
+            .any(|s| s["app"] == json!("mail") && s["container"] == json!("Junk")));
+        assert_eq!(
+            partial["note"],
+            json!("this scope's own record is lifted and nothing covers all of it, but the scopes in still_partly_covered_by still skip the rows they name — those stay out until they are lifted too (bite index unforget, one scope at a time); the rest return with the next full crawl (bite index rebuild --full)")
+        );
     }
 
     #[test]
