@@ -196,14 +196,16 @@ pub enum IndexError {
 
 /// Held only for the duration of a write. Multiple bite processes (MCP
 /// sessions, CLI) may hold read access concurrently; this lock just
-/// serializes writers and releases as soon as the write completes.
+/// serializes writers and releases as soon as the write completes. The lock
+/// belongs to the open lock file, not to a process: a writer in this same
+/// process contends like any other.
 pub struct WriteGuard {
     _file: std::fs::File,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
-    #[error("another bite process is writing the index")]
+    #[error("an index write is in progress")]
     Busy,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
