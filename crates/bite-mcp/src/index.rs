@@ -490,8 +490,8 @@ fn refresh_fts_if_crawl_settled(index: &bite_index::EntityIndex) {
 /// Post-settle FTS refresh for callers NOT holding the writer lock (the
 /// `with_index` tool path): gate on the cheap checks first, then take the
 /// writer lock so the optimize serializes against concurrent ingests —
-/// Busy just means another bite process owns the table right now and will
-/// get its own chance.
+/// Busy just means another writer (another process, or this server's own
+/// `ingest_pending`) owns the table right now and will get its own chance.
 fn refresh_fts_after_settled_crawl(index: &bite_index::EntityIndex) {
     if !fts_refresh_pending() {
         return;
@@ -1488,9 +1488,7 @@ pub fn forget(params: &Value) -> Result<Value, BiteError> {
         let _writer = index.lock_writer().map_err(|e| {
             BridgeError::new(
                 "index_lock_error",
-                format!(
-                    "index is being written by another bite process — retry index_forget shortly ({e})"
-                ),
+                format!("an index write is in progress — retry index_forget shortly ({e})"),
             )
         })?;
         let n = index

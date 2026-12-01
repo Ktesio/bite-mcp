@@ -187,8 +187,12 @@ it can ship.
   `index_forget`, `index_wipe` or own auto-ingest could take the lock
   mid-ingest and write the same table, or delete a batch this pass was
   still reading. The lock is now held for the whole ingest — a concurrent
-  `index_forget`/wipe from another process fails with `Busy` during a
-  spawn/rebuild ingest instead of racing it.
+  `index_forget`/wipe fails with `Busy` during a spawn/rebuild ingest
+  instead of racing it, whether it comes from another process or from the
+  same server while a crawl's per-batch ingests run (the lock belongs to the
+  open lock file, so a same-server call contends like any other). The
+  `index_forget` error now says an index write is in progress instead of
+  blaming another bite process.
 - The privacy sweep missed the data dir's root-level state files:
   `crawl-state.json` (written 0600 by the Swift helper, but a copy left
   loose by a restored backup or a moved data dir stays loose —
