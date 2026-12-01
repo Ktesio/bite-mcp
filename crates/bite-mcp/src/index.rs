@@ -1499,11 +1499,41 @@ fn still_covered_by(
         .collect()
 }
 
+/// The recorded scopes that skip SOME of the lifted scope's rows without
+/// covering all of them: a narrower tombstone (`{mail, Junk}` beside a
+/// lifted `{container: Junk}`) still matches the rows it names, so an
+/// unforget that reported only full covers would promise rows back that
+/// stay out. Compatible on each field — either side is `None`, or both
+/// are equal — and not a full cover (`still_covered_by`).
+fn still_partly_covered_by(
+    scopes: &[bite_index::PurgeScope],
+    app: Option<&str>,
+    container: Option<&str>,
+) -> Vec<Value> {
+    scopes
+        .iter()
+        .filter(|s| !s.same_scope(app, container))
+        .filter(|s| {
+            (s.app.is_none() || app.is_none() || s.app.as_deref() == app)
+                && (s.container.is_none()
+                    || container.is_none()
+                    || s.container.as_deref() == container)
+        })
+        .filter(|s| {
+            !((s.app.is_none() || s.app.as_deref() == app)
+                && (s.container.is_none() || s.container.as_deref() == container))
+        })
+        .filter_map(|s| serde_json::to_value(s).ok())
+        .collect()
+}
+
 /// Preview of a confirmed-`unforget` scope: how many recorded tombstones
 /// (0 or 1 — `record_purge_scope` dedupes on the same identity) the exact
 /// app+container names, plus the recorded list when the answer is none, so
 /// the caller can see which scopes ARE recorded instead of guessing. A hit
-/// whose rows a wider recorded scope still skips carries `still_covered_by`.
+/// whose rows a wider recorded scope still skips carries `still_covered_by`;
+/// a narrower one that still skips some of its rows is named in
+/// `still_partly_covered_by`.
 fn unforget_preview(path: &std::path::Path, app: Option<&str>, container: Option<&str>) -> Value {
     let recorded = read_purge_scopes(path);
     let matches = recorded
@@ -1521,6 +1551,10 @@ fn unforget_preview(path: &std::path::Path, app: Option<&str>, container: Option
         let covering = still_covered_by(&recorded, app, container);
         if !covering.is_empty() {
             out["still_covered_by"] = json!(covering);
+        }
+        let partial = still_partly_covered_by(&recorded, app, container);
+        if !partial.is_empty() {
+            out["still_partly_covered_by"] = json!(partial);
         }
     }
     out
@@ -1567,7 +1601,10 @@ fn unforget_scope(
 /// is no longer skipped at ingest — unless a wider recorded scope still
 /// covers it (`{mail}` or `{container: Junk}` beside `{mail, Junk}`; the
 /// output then names them in `still_covered_by` and the rows stay skipped
-/// until those are lifted too) — but rows already crawled do not return
+/// until those are lifted too) or a narrower one still skips the rows it
+/// names (`{mail, Junk}` beside a lifted `{container: Junk}`; named in
+/// `still_partly_covered_by` — only those rows stay out) — but rows
+/// already crawled do not return
 /// by themselves (the delta watermark has moved past them): the next
 /// `full: true` crawl imports them — `bite index rebuild --full`. Not a
 /// `--mailbox <name>` rebuild: a crawl filtered to one mailbox still
@@ -1609,9 +1646,7 @@ pub fn unforget(params: &Value) -> Result<Value, BiteError> {
         let _writer = index.lock_writer().map_err(|e| {
             BridgeError::new(
                 "index_lock_error",
-                format!(
-                    "index is being written by another bite process — retry bite index unforget shortly ({e})"
-                ),
+                format!("an index write is in progress — retry bite index unforget shortly ({e})"),
             )
         })?;
         let (removed, remaining) = unforget_scope(&path, app.as_deref(), container.as_deref())
@@ -1628,16 +1663,26 @@ pub fn unforget(params: &Value) -> Result<Value, BiteError> {
         } else {
             // Lifted, but only the exact identity: ingest skips a row when
             // any recorded scope matches it, so a wider tombstone that
-            // stays ({mail} beside {mail, Junk}) keeps its rows out.
+            // stays ({mail} beside {mail, Junk}) keeps its rows out, and a
+            // narrower one ({mail, Junk} beside a lifted {container: Junk})
+            // keeps out the rows it names.
             let covering = still_covered_by(&remaining, app.as_deref(), container.as_deref());
-            if covering.is_empty() {
-                out["note"] = json!(
-                    "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
-                );
-            } else {
+            let partial = still_partly_covered_by(&remaining, app.as_deref(), container.as_deref());
+            if !partial.is_empty() {
+                out["still_partly_covered_by"] = json!(partial);
+            }
+            if !covering.is_empty() {
                 out["still_covered_by"] = json!(covering);
                 out["note"] = json!(
                     "this scope's own record is lifted, but the scopes in still_covered_by still skip its rows at ingest — they stay out until those are lifted too (bite index unforget, one scope at a time; bite index wipe for a clean slate)"
+                );
+            } else if !partial.is_empty() {
+                out["note"] = json!(
+                    "this scope's own record is lifted and nothing covers all of it, but the scopes in still_partly_covered_by still skip the rows they name — those stay out until they are lifted too (bite index unforget, one scope at a time); the rest return with the next full crawl (bite index rebuild --full)"
+                );
+            } else {
+                out["note"] = json!(
+                    "the scope is no longer skipped at ingest; its rows return with the next full crawl (bite index rebuild --full)"
                 );
             }
         }
@@ -2231,6 +2276,72 @@ mod tests {
         let left = read_purge_scopes(&path);
         assert_eq!(left.len(), 1);
         assert!(still_covered_by(&left, Some("mail"), Some("Junk")).is_empty());
+    }
+
+    #[test]
+    fn unforget_names_the_narrower_scopes_that_still_skip_part_of_a_lifted_scope() {
+        // Lifting {container: Junk} while {mail, Junk} stays recorded
+        // re-imports every other app's Junk row but none of mail's: the
+        // overlap is partial, so it is not a cover, yet a note saying
+        // "its rows return" promised the mail/Junk rows back. Such scopes
+        // are now named in still_partly_covered_by — in the preview and
+        // over what a confirmed lift leaves behind — while an unrelated
+        // container is no overlap at all.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("purge-scopes.json");
+        record_purge_scope(&path, Some("mail"), Some("Junk")).unwrap();
+        record_purge_scope(&path, Some("mail"), Some("Spam")).unwrap();
+        record_purge_scope(&path, Some("calendar"), None).unwrap();
+        record_purge_scope(&path, None, Some("Junk")).unwrap();
+
+        let preview = unforget_preview(&path, None, Some("Junk"));
+        assert_eq!(preview["would_unforget"], json!(1));
+        assert!(
+            preview.get("still_covered_by").is_none(),
+            "a partial overlap must not read as a cover"
+        );
+        let partial = preview["still_partly_covered_by"]
+            .as_array()
+            .expect("a partly skipped hit carries still_partly_covered_by");
+        assert_eq!(
+            partial.len(),
+            2,
+            "{{mail, Junk}} and {{calendar}} skip part of it"
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|s| s["app"] == json!("mail") && s["container"] == json!("Junk")),
+            "{{mail, Junk}} still skips every mail/Junk row"
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|s| s["app"] == json!("calendar") && s.get("container").is_none()),
+            "{{calendar}} still skips the calendar/Junk rows"
+        );
+        assert!(
+            !partial.iter().any(|s| s["container"] == json!("Spam")),
+            "another container is no overlap"
+        );
+
+        // A full cover stays a cover: lifting {mail, Junk} with
+        // {container: Junk} recorded names it in still_covered_by and
+        // nothing as a partial overlap.
+        let preview = unforget_preview(&path, Some("mail"), Some("Junk"));
+        let covering = preview["still_covered_by"].as_array().expect("covered");
+        assert_eq!(covering.len(), 1);
+        assert!(covering[0].get("app").is_none() && covering[0]["container"] == json!("Junk"));
+        assert!(preview.get("still_partly_covered_by").is_none());
+
+        // The confirmed lift computes the same lists over what remains.
+        let (n, left) = unforget_scope(&path, None, Some("Junk")).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(left.len(), 3);
+        assert!(still_covered_by(&left, None, Some("Junk")).is_empty());
+        assert_eq!(still_partly_covered_by(&left, None, Some("Junk")).len(), 2);
+        // and a lift nothing overlaps names nothing
+        assert!(still_partly_covered_by(&left, Some("mail"), Some("Spam")).is_empty());
     }
 
     #[test]

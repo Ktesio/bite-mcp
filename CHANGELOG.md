@@ -24,7 +24,11 @@ it can ship.
   back for them — unless a wider recorded scope still covers the lifted
   one (ingest skips a row when any recorded scope matches it); the
   preview and the confirmed output then carry `still_covered_by` naming
-  those scopes, and the rows stay out until they are lifted too.
+  those scopes, and the rows stay out until they are lifted too. A
+  narrower recorded scope that still skips some of the lifted scope's
+  rows (`{mail, Junk}` beside a lifted `{container: Junk}`) is named in
+  `still_partly_covered_by`: only those rows stay out, the rest return
+  with the full crawl.
   CLI-only by design: no MCP tool lifts a single scope — the
   confirm-gated `index_wipe`, which is MCP-callable too, drops every
   purge record along with the whole index.
