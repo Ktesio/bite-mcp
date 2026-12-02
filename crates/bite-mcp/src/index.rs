@@ -1321,6 +1321,22 @@ fn forget_filter(app: Option<&str>, container: Option<&str>) -> String {
     parts.join(" AND ")
 }
 
+/// The error a confirmed `index_forget` reports when its writer lock cannot
+/// be taken. Busy is the one case retry advice is for; a lock-file I/O
+/// failure (read-only index dir, wrong owner) is reported as what it is, or
+/// the client would retry a write that is not in progress. A free fn (like
+/// `finish_purge`) so both arms are pinned by tests without the
+/// process-global index.
+fn forget_lock_error(e: bite_index::LockError) -> BridgeError {
+    match e {
+        bite_index::LockError::Busy => BridgeError::new(
+            "index_lock_error",
+            "an index write is in progress — retry index_forget shortly",
+        ),
+        bite_index::LockError::Io(e) => BridgeError::new("index_error", e.to_string()),
+    }
+}
+
 // ── purge-scope tombstones ──────────────────────────────────────────────────
 
 /// Recorded `index_forget` scopes. Consulted at every ingest so rows inside
@@ -1490,16 +1506,8 @@ pub fn forget(params: &Value) -> Result<Value, BiteError> {
         // a concurrent auto-ingest (this or another process) can interleave
         // merge-inserts with the delete. Busy is an explicit error, not a
         // silent skip: user-initiated destructive call, deserves a retry.
-        // Busy is the one case retry advice is for; a lock-file I/O failure
-        // (read-only index dir, wrong owner) is reported as what it is, or
-        // the client would retry a write that is not in progress.
-        let _writer = index.lock_writer().map_err(|e| match e {
-            bite_index::LockError::Busy => BridgeError::new(
-                "index_lock_error",
-                "an index write is in progress — retry index_forget shortly",
-            ),
-            bite_index::LockError::Io(e) => BridgeError::new("index_error", e.to_string()),
-        })?;
+        // The Busy / lock-file-I/O split lives in `forget_lock_error`.
+        let _writer = index.lock_writer().map_err(forget_lock_error)?;
         let n = index
             .count(Some(&filter))
             .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
@@ -1850,6 +1858,45 @@ mod tests {
             bound < staged && staged < fts,
             "ingest_pending must take the writer lock before ingest_staged and hold it \
              through the FTS optimize"
+        );
+    }
+
+    #[test]
+    fn forget_lock_error_splits_a_busy_lock_from_a_lock_file_io_failure() {
+        // Busy keeps the lock-error code and the retry advice.
+        let busy = forget_lock_error(bite_index::LockError::Busy);
+        assert_eq!(busy.code, "index_lock_error");
+        assert!(busy.message.contains("retry index_forget shortly"));
+
+        // A lock-file I/O failure is reported as what it is: the plain
+        // index-error code carrying the OS text, and no retry advice for a
+        // write that is not in progress.
+        let io = forget_lock_error(bite_index::LockError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert_eq!(io.code, "index_error");
+        assert!(io.message.contains("permission denied"));
+        assert!(!io.message.contains("retry"));
+
+        // `forget` must route its writer lock through that split: folding
+        // the match back into a single `.map_err(|e| BridgeError::new(
+        // "index_lock_error", …))` compiles and passes every behavioral
+        // test, and a read-only index dir again tells the client to retry
+        // a write that is not in progress. (Production code only — this
+        // module's own literals would otherwise match.)
+        let src = include_str!("index.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").expect("test module marker")];
+        let start = prod.find("pub fn forget(").expect("forget present");
+        let forget = &prod[start..];
+        let forget = &forget[..forget.find("\n}\n").expect("forget closes at column 0")];
+        assert!(
+            forget.contains("index.lock_writer().map_err(forget_lock_error)?"),
+            "forget must map its writer-lock error through forget_lock_error"
+        );
+        assert!(
+            !forget.contains("LockError::Busy =>"),
+            "forget must not re-inline the Busy arm"
         );
     }
 
