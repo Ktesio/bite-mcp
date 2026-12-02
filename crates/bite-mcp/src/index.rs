@@ -2,7 +2,7 @@
 //! staged-batch ingester, the local (non-helper) index tools, and the
 //! index-backed fast path for Mail search.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -67,11 +67,21 @@ static CRAWL_STATE_CACHE: Mutex<Option<CrawlStateHit>> = Mutex::new(None);
 /// Last background index failures (auto-ingest, post-crawl FTS refresh).
 /// Those paths deliberately never fail the tool call that carried them —
 /// without this record the failure is visible only on this process's
-/// stderr. `index_status` surfaces the tail as `last_errors`.
+/// stderr. `index_status` surfaces the tail as `last_errors`. The list is
+/// process-local and never written to disk: a restarted server starts
+/// with an empty list, whatever the previous process recorded.
 static LAST_INDEX_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Cap so a repeating failure can't grow the status payload unboundedly.
 const LAST_ERRORS_MAX: usize = 8;
+
+/// `last_errors` prefix of the malformed-line skip note — the note finds
+/// its own previous entry by it, so it can replace that entry.
+const SKIPPED_NOTE_PREFIX: &str = "ingest: skipped ";
+
+/// Malformed lines skipped by staged ingests since THIS process started:
+/// the running total the skip note carries.
+static SKIPPED_MALFORMED_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII guard for `IN_INGEST_PENDING`: set on acquire, cleared on drop —
 /// panic-safe, so a panicking ingest can never wedge this process's
@@ -219,7 +229,10 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
         return; // cannot even open the lock file — stand down
     };
     if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-        return; // another bite process is mid-ingest — it will catch up
+        // Another auto-ingest holds the staging lock — in this server (an
+        // overlapping `job_progress` ingest) or another process — and will
+        // catch up.
+        return;
     }
     // The staging lock only serializes auto-ingests against EACH OTHER.
     // The spawn/rebuild ingest path and `index_wipe` hold only the store's
@@ -230,11 +243,13 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
     let Ok(_writer) = index.lock_writer() else {
         return;
     };
-    let _ = bite_index::ingest_staged(index, &staging(), &read_purge_scopes(&purge_scopes_path()))
-        .map_err(|e| {
+    match bite_index::ingest_staged(index, &staging(), &read_purge_scopes(&purge_scopes_path())) {
+        Ok((_, _, _, _, skipped_malformed)) => note_skipped_malformed(skipped_malformed),
+        Err(e) => {
             eprintln!("bite auto-ingest error: {e}");
             record_index_error("auto-ingest", &e.to_string());
-        });
+        }
+    }
     let _ = fs2::FileExt::unlock(&lock);
     // writer lock still held here (guard `_writer` lives to fn end), so the
     // optimize serializes against concurrent ingests
@@ -251,6 +266,46 @@ fn record_index_error(source: &str, err: &str) {
     let entry = format!("{source}: {err}");
     if errs.last().map(|l| l.as_str()) == Some(entry.as_str()) {
         return;
+    }
+    errs.push(entry);
+    let overflow = errs.len().saturating_sub(LAST_ERRORS_MAX);
+    if overflow > 0 {
+        errs.drain(0..overflow);
+    }
+}
+
+/// Surface a malformed-line skip where the clients of THIS process look.
+/// The batch file is deleted once ingested and the crawl watermark has
+/// already moved past it, so the stderr note alone leaves no trace
+/// `index_status` can see — records silently missing from the index.
+/// The note lasts as long as the process that ran the ingest: it is not
+/// persisted, while the missing records are.
+/// ONE entry carrying a RUNNING TOTAL since process start, never one per
+/// ingest: `record_index_error` drops an entry identical to the last one,
+/// so a streak of same-sized skips (a crawler bug breaking one field in
+/// each batch) would collapse into a single line that understates the
+/// loss. The refreshed note replaces the previous one at the tail, where
+/// the newest event belongs, so it takes one slot and can never evict the
+/// real failures from the `LAST_ERRORS_MAX` tail. File names and line
+/// numbers stay on stderr (the note never carries line content).
+fn note_skipped_malformed(skipped_malformed: usize) {
+    if skipped_malformed == 0 {
+        return;
+    }
+    // The increment and the entry replacement happen under ONE lock. Two
+    // notes can run at once in this process (the helper thread and the
+    // crawl start both ingest); incremented first, the lower total could
+    // be pushed last and the tail would understate the loss until the
+    // next skip.
+    let mut errs = LAST_INDEX_ERRORS.lock().unwrap();
+    let total =
+        SKIPPED_MALFORMED_TOTAL.fetch_add(skipped_malformed, Ordering::Relaxed) + skipped_malformed;
+    let entry = format!(
+        "{SKIPPED_NOTE_PREFIX}{total} malformed line(s) from staged batches so far in this process; \
+         those records are not in the index (files and line numbers are noted on stderr)"
+    );
+    if let Some(i) = errs.iter().position(|e| e.starts_with(SKIPPED_NOTE_PREFIX)) {
+        errs.remove(i);
     }
     errs.push(entry);
     let overflow = errs.len().saturating_sub(LAST_ERRORS_MAX);
@@ -438,8 +493,8 @@ fn refresh_fts_if_crawl_settled(index: &bite_index::EntityIndex) {
 /// Post-settle FTS refresh for callers NOT holding the writer lock (the
 /// `with_index` tool path): gate on the cheap checks first, then take the
 /// writer lock so the optimize serializes against concurrent ingests —
-/// Busy just means another bite process owns the table right now and will
-/// get its own chance.
+/// Busy just means another writer (another process, or this server's own
+/// `ingest_pending`) owns the table right now and will get its own chance.
 fn refresh_fts_after_settled_crawl(index: &bite_index::EntityIndex) {
     if !fts_refresh_pending() {
         return;
@@ -455,9 +510,17 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
     let _pending = IngestPendingGuard::acquire();
     let staging = staging();
     with_index(|index| {
-        // writer lock is per-ingest: a busy lock just means another bite
-        // process is ingesting — skip and let the next poll pick it up
-        match index.lock_writer() {
+        // writer lock is per-ingest: a busy lock just means another writer
+        // (another process, or this server's own auto-ingest / FTS refresh /
+        // overlapping ingest — the flock belongs to the open lock file)
+        // owns the table — skip and let the next poll pick it up.
+        // The guard is bound for the REST of the closure, so the merge-inserts
+        // and the FTS optimize below run under it: a guard scoped to the
+        // match arm was released before the ingest, and an `index_wipe`,
+        // `index_forget` or second ingest (this server's or another
+        // process's) could then take the lock mid-ingest and write the same
+        // table (or delete a batch this pass is still reading).
+        let _writer = match index.lock_writer() {
             Err(bite_index::LockError::Busy) => {
                 crate::jobs::set_pending_batches(pending_batches());
                 return Ok(
@@ -470,9 +533,9 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
                     e.to_string(),
                 )));
             }
-            Ok(_guard) => {}
-        }
-        let (batches, rows, quarantined, skipped_purged) =
+            Ok(guard) => guard,
+        };
+        let (batches, rows, quarantined, skipped_purged, skipped_malformed) =
             bite_index::ingest_staged(index, &staging, &read_purge_scopes(&purge_scopes_path()))
                 .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
         if batches > 0 {
@@ -489,6 +552,12 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
         if skipped_purged > 0 {
             out["skipped_purged"] = json!(skipped_purged);
         }
+        if skipped_malformed > 0 {
+            out["skipped_malformed"] = json!(skipped_malformed);
+        }
+        // the callers discard this output (`let _ =` / `.ok()`), so the
+        // skip must ALSO reach `index_status` `last_errors`
+        note_skipped_malformed(skipped_malformed);
         Ok(out)
     })
 }
@@ -1252,6 +1321,22 @@ fn forget_filter(app: Option<&str>, container: Option<&str>) -> String {
     parts.join(" AND ")
 }
 
+/// The error a confirmed `index_forget` reports when its writer lock cannot
+/// be taken. Busy is the one case retry advice is for; a lock-file I/O
+/// failure (read-only index dir, wrong owner) is reported as what it is, or
+/// the client would retry a write that is not in progress. A free fn (like
+/// `finish_purge`) so both arms are pinned by tests without the
+/// process-global index.
+fn forget_lock_error(e: bite_index::LockError) -> BridgeError {
+    match e {
+        bite_index::LockError::Busy => BridgeError::new(
+            "index_lock_error",
+            "an index write is in progress — retry index_forget shortly",
+        ),
+        bite_index::LockError::Io(e) => BridgeError::new("index_error", e.to_string()),
+    }
+}
+
 // ── purge-scope tombstones ──────────────────────────────────────────────────
 
 /// Recorded `index_forget` scopes. Consulted at every ingest so rows inside
@@ -1421,14 +1506,8 @@ pub fn forget(params: &Value) -> Result<Value, BiteError> {
         // a concurrent auto-ingest (this or another process) can interleave
         // merge-inserts with the delete. Busy is an explicit error, not a
         // silent skip: user-initiated destructive call, deserves a retry.
-        let _writer = index.lock_writer().map_err(|e| {
-            BridgeError::new(
-                "index_lock_error",
-                format!(
-                    "index is being written by another bite process — retry index_forget shortly ({e})"
-                ),
-            )
-        })?;
+        // The Busy / lock-file-I/O split lives in `forget_lock_error`.
+        let _writer = index.lock_writer().map_err(forget_lock_error)?;
         let n = index
             .count(Some(&filter))
             .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
@@ -1743,6 +1822,81 @@ mod tests {
             with.contains("shared_index()?")
                 && with.contains("refresh_fts_after_settled_crawl(&index)"),
             "with_index must fetch the shared handle and run the post-settle refresh"
+        );
+
+        // ingest_pending binds the writer guard for the REST of its
+        // closure. A guard scoped to the match arm (`Ok(_guard) => {}`) or
+        // a `let _ = match …` binding drops it before ingest_staged and the
+        // FTS optimize run, so another process's index_wipe, index_forget
+        // or ingest can take the lock mid-ingest — and the regression
+        // compiles without a warning. The binding is pinned here.
+        let ingest = body(
+            "pub fn ingest_pending(",
+            "bite_index::ingest_staged(index, &staging",
+        );
+        assert!(
+            ingest.contains("let _writer = match index.lock_writer()")
+                && ingest.contains("Ok(guard) => guard"),
+            "ingest_pending must bind the writer guard to a named `_writer`"
+        );
+        assert!(
+            !ingest.contains("Ok(_guard) => {}")
+                && !ingest.contains("Ok(_) => {}")
+                && !ingest.contains("let _ = match index.lock_writer()"),
+            "ingest_pending must not drop the writer guard at the match arm"
+        );
+        let bound = ingest
+            .find("let _writer = match index.lock_writer()")
+            .expect("binding present (asserted above)");
+        let staged = ingest
+            .find("bite_index::ingest_staged(")
+            .expect("ingest_staged call present (asserted above)");
+        let fts = ingest
+            .find("refresh_fts_if_crawl_settled(index)")
+            .expect("FTS refresh call present");
+        assert!(
+            bound < staged && staged < fts,
+            "ingest_pending must take the writer lock before ingest_staged and hold it \
+             through the FTS optimize"
+        );
+    }
+
+    #[test]
+    fn forget_lock_error_splits_a_busy_lock_from_a_lock_file_io_failure() {
+        // Busy keeps the lock-error code and the retry advice.
+        let busy = forget_lock_error(bite_index::LockError::Busy);
+        assert_eq!(busy.code, "index_lock_error");
+        assert!(busy.message.contains("retry index_forget shortly"));
+
+        // A lock-file I/O failure is reported as what it is: the plain
+        // index-error code carrying the OS text, and no retry advice for a
+        // write that is not in progress.
+        let io = forget_lock_error(bite_index::LockError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert_eq!(io.code, "index_error");
+        assert!(io.message.contains("permission denied"));
+        assert!(!io.message.contains("retry"));
+
+        // `forget` must route its writer lock through that split: folding
+        // the match back into a single `.map_err(|e| BridgeError::new(
+        // "index_lock_error", …))` compiles and passes every behavioral
+        // test, and a read-only index dir again tells the client to retry
+        // a write that is not in progress. (Production code only — this
+        // module's own literals would otherwise match.)
+        let src = include_str!("index.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").expect("test module marker")];
+        let start = prod.find("pub fn forget(").expect("forget present");
+        let forget = &prod[start..];
+        let forget = &forget[..forget.find("\n}\n").expect("forget closes at column 0")];
+        assert!(
+            forget.contains("index.lock_writer().map_err(forget_lock_error)?"),
+            "forget must map its writer-lock error through forget_lock_error"
+        );
+        assert!(
+            !forget.contains("LockError::Busy =>"),
+            "forget must not re-inline the Busy arm"
         );
     }
 
@@ -2538,8 +2692,14 @@ mod tests {
         );
     }
 
+    /// Serializes the tests that touch the global `LAST_INDEX_ERRORS`:
+    /// libtest runs tests in parallel, and one test's push landing between
+    /// another's two reads reads as a wrong count or a wrong tail.
+    static LAST_ERRORS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn index_error_record_dedupes_repeats_and_caps_length() {
+        let _serial = LAST_ERRORS_TEST_LOCK.lock().unwrap();
         // NOTE: global static — tolerates entries left by other tests
         let before = LAST_INDEX_ERRORS.lock().unwrap().len();
         record_index_error("auto-ingest", "boom");
@@ -2560,6 +2720,99 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("e{}", LAST_ERRORS_MAX * 2 - 1)),
             "the newest failure survives the cap: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn skipped_malformed_lines_reach_index_status_last_errors() {
+        let _serial = LAST_ERRORS_TEST_LOCK.lock().unwrap();
+        // NOTE: global static — the tail may already be full from the
+        // dedupe test, so every assertion is on the NEWEST entry, which
+        // the cap always keeps
+        let total_before = SKIPPED_MALFORMED_TOTAL.load(Ordering::Relaxed);
+        let (before_len, before_last) = {
+            let errs = LAST_INDEX_ERRORS.lock().unwrap();
+            (errs.len(), errs.last().cloned())
+        };
+        // a clean ingest records nothing: no standing noise on healthy polls
+        note_skipped_malformed(0);
+        {
+            let errs = LAST_INDEX_ERRORS.lock().unwrap();
+            assert_eq!(errs.len(), before_len);
+            assert_eq!(errs.last().cloned(), before_last);
+        }
+        note_skipped_malformed(3);
+        let last = LAST_INDEX_ERRORS.lock().unwrap().last().cloned();
+        // NOTE: the total is process-wide, so the pin is on the DELTA
+        let expected = format!(
+            "{SKIPPED_NOTE_PREFIX}{} malformed line(s) from staged batches so far in this process; \
+             those records are not in the index (files and line numbers are noted on stderr)",
+            total_before + 3
+        );
+        assert_eq!(
+            last.as_deref(),
+            Some(expected.as_str()),
+            "the entry must name the source, the running total and the consequence"
+        );
+    }
+
+    #[test]
+    fn repeated_skips_keep_one_entry_carrying_the_running_total() {
+        let _serial = LAST_ERRORS_TEST_LOCK.lock().unwrap();
+        // NOTE: global statics — pins are on the DELTA and on the number of
+        // skip entries, never on an absolute total
+        let total_before = SKIPPED_MALFORMED_TOTAL.load(Ordering::Relaxed);
+        // a crawler bug breaking one field in each batch: three ingests,
+        // each skipping a single line
+        note_skipped_malformed(1);
+        note_skipped_malformed(1);
+        note_skipped_malformed(1);
+        let errs = LAST_INDEX_ERRORS.lock().unwrap();
+        let notes: Vec<&str> = errs
+            .iter()
+            .map(String::as_str)
+            .filter(|e| e.starts_with(SKIPPED_NOTE_PREFIX))
+            .collect();
+        assert_eq!(
+            notes.len(),
+            1,
+            "same-sized skips must neither collapse into one stale line nor stack up: {errs:?}"
+        );
+        assert!(
+            notes[0].starts_with(&format!(
+                "{SKIPPED_NOTE_PREFIX}{} malformed line(s)",
+                total_before + 3
+            )),
+            "the entry carries the running total, not the last ingest's count: {}",
+            notes[0]
+        );
+        assert_eq!(
+            errs.last().map(String::as_str),
+            Some(notes[0]),
+            "the refreshed note is the newest event, at the tail"
+        );
+        drop(errs);
+        // a real failure between two skips keeps its slot: the refreshed
+        // note replaces only its own earlier entry
+        record_index_error("auto-ingest", "real failure between skips");
+        note_skipped_malformed(2);
+        let errs = LAST_INDEX_ERRORS.lock().unwrap();
+        assert_eq!(
+            errs.iter()
+                .filter(|e| e.starts_with(SKIPPED_NOTE_PREFIX))
+                .count(),
+            1,
+            "still one skip entry: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e == "auto-ingest: real failure between skips"),
+            "the real failure survives the refresh: {errs:?}"
+        );
+        assert_eq!(
+            SKIPPED_MALFORMED_TOTAL.load(Ordering::Relaxed),
+            total_before + 5,
+            "the counter adds every skip"
         );
     }
 
