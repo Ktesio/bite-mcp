@@ -1685,10 +1685,10 @@ fn scope_arg(params: &Value, key: &str) -> Option<String> {
 /// `still_partly_covered_by` — only those rows stay out) — but rows
 /// already crawled do not return
 /// by themselves (the delta watermark has moved past them): the next
-/// `full: true` crawl imports them — `bite index rebuild --full`. Not a
-/// `--mailbox <name>` rebuild: a crawl filtered to one mailbox still
-/// stamps the global mail watermark, so the next delta crawl would skip
-/// older mail in every other mailbox.
+/// `full: true` crawl imports them — `bite index rebuild --full`, or
+/// `bite index rebuild --full --mailbox <name>` when the lifted scope is
+/// one mailbox (a filtered crawl keeps the global mail watermark, so the
+/// other mailboxes' next delta crawl is unaffected).
 ///
 /// CLI-only on purpose: an MCP client must not be able to re-include one
 /// mailbox the user deliberately purged. The complete reset stays on the

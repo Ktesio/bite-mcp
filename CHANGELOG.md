@@ -183,6 +183,16 @@ it can ship.
 
 ### Fixed
 
+- `bite index rebuild --mailbox <name>` no longer moves the global mail
+  watermark (`mail_completed_at`). The filter covered one mailbox, but the
+  job's done write stamped the one watermark every crawl shares, so the next
+  delta crawl started two days back from THAT run and never crawled mail
+  that had arrived in the other mailboxes since the last complete crawl —
+  a silent gap in `search` and `messages_search` until the next full crawl.
+  A filtered crawl now keeps the watermark where it was (and leaves it unset
+  on a never-crawled install), so the next crawl still deltas from the last
+  complete one; the filtered rebuild is again a safe way to re-index one
+  mailbox.
 - One malformed line no longer quarantines the whole staged batch. Ingest
   stopped at the first line that failed to parse as a record and moved the
   entire batch file to `batches/quarantine/`, so every other valid record
