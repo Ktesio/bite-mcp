@@ -369,6 +369,35 @@ stays on `index_wipe`, which also clears the watermark, the staging dir and
 the recorded purge scopes — a wiped-and-rebuilt index starts with no
 tombstones.
 
+Lifting ONE scope is `bite index unforget --app <name> [--container <name>]`
+(add `--yes`; without it the call only prints a `would_unforget` preview).
+The arguments must match a recorded scope exactly — the identity
+`index_forget` dedupes on — so lifting one scope never widens into a
+neighbour: an app-wide
+request leaves `{mail, Junk}` recorded and reports 0 together with the
+recorded list. Afterwards the scope is no longer skipped at ingest, but
+rows already crawled do not return on their own (the delta watermark has
+moved past them): the next `full: true` crawl imports them, started with
+`bite index rebuild --full`. Not a `--mailbox <name>` rebuild: a crawl
+filtered to one mailbox still stamps the global mail watermark, and the
+next delta crawl would then skip older mail in every other mailbox.
+Lifting the exact identity does not lift a wider recorded scope: ingest
+skips a row when any recorded scope matches it, so lifting `{mail, Junk}`
+while `{mail}` stays recorded re-imports nothing — when that is the case
+the preview and the confirmed output carry `still_covered_by` naming the
+scopes that still skip the rows, and the note says they stay out until
+those are lifted too. A narrower recorded scope that still skips some of
+the lifted scope's rows (lifting `{container: Junk}` while `{mail, Junk}`
+stays recorded skips every mail/Junk row) is named in
+`still_partly_covered_by`: those rows stay out until their scope is
+lifted too, the rest return with the full crawl. The command is CLI-only
+on purpose — no MCP tool lifts a single scope the user purged; lifting
+every record at once stays on the confirm-gated `index_wipe`, which is
+MCP-callable too and drops every purge record along with the whole index.
+The read-modify-write runs under the store's writer lock, the lock a
+confirmed `index_forget` records its scope under, so the two cannot drop
+each other's entry.
+
 Unparseable batches are quarantined to `batches/quarantine/` — ingest
 continues; the quarantine keeps at most 200 files (evicted oldest-by-mtime).
 Quarantined files are counted as `quarantined` in the ingest output and

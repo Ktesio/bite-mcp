@@ -13,6 +13,25 @@ it can ship.
 
 ### Added
 
+- `bite index unforget --app <name> [--container <name>]` lifts the purge
+  record of ONE scope, so a deliberately purged mailbox or container can
+  be indexed again without `bite index wipe` dropping every other purge
+  record along with the crawl watermark. Without `--yes` it prints a
+  `would_unforget` preview. The scope must match a recorded one exactly,
+  so lifting it never widens into a neighbour: a miss removes nothing and
+  lists the recorded scopes. Rows already crawled return with the next
+  full crawl (`bite index rebuild --full`) — a delta crawl does not go
+  back for them — unless a wider recorded scope still covers the lifted
+  one (ingest skips a row when any recorded scope matches it); the
+  preview and the confirmed output then carry `still_covered_by` naming
+  those scopes, and the rows stay out until they are lifted too. A
+  narrower recorded scope that still skips some of the lifted scope's
+  rows (`{mail, Junk}` beside a lifted `{container: Junk}`) is named in
+  `still_partly_covered_by`: only those rows stay out, the rest return
+  with the full crawl.
+  CLI-only by design: no MCP tool lifts a single scope — the
+  confirm-gated `index_wipe`, which is MCP-callable too, drops every
+  purge record along with the whole index.
 - Settled `idempotency_key` records (replayable outcomes and unknown pins)
   are now durable: they persist to a 0600 `idempotency-ledger.json` in the
   private data dir and reload on startup, so a server restart between a
@@ -289,6 +308,10 @@ it can ship.
   other six verbs had descriptions. Each app verb now carries a one-line
   `about`, so the command table reads complete. Help text only: no
   behaviour, JSON or MCP output changes.
+- The `bite index forget` help text still promised that a full crawl
+  re-imports purged rows. That stopped being true when purges became
+  durable: only `bite index unforget` lifts the record. The help text
+  now matches. Help text only: no behaviour, JSON or MCP output changes.
 
 ### Security
 
