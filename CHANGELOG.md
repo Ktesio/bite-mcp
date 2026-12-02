@@ -198,8 +198,21 @@ it can ship.
   skips does not read as a single missing record), since the batch file
   is deleted once ingested and the callers discard the ingest output —
   without it a skipped record left no trace a client of the same process
-  could see. The note is not persisted: it is gone after a restart, while
-  the missing records are not.
+  could see. The note is process-local; the durable record that survives a
+  restart is the next entry.
+- The record of malformed lines skipped at ingest now outlives the server
+  process. The `last_errors` note was process-local — after a restart the
+  note was gone while the skipped records were still missing from the
+  index, and the batch files had been deleted. Every ingest that skips
+  lines now persists a 0600 `ingest-stats.json` in the private data dir
+  (total skipped lines, number of affected ingests, time of the last
+  skip, and the batch file basenames with line numbers — never line
+  content), and `index_status` reports it as `skipped_malformed_total`
+  and `skipped_malformed_recent` beside the process-local note. `bite
+  index wipe` deletes the record; a global `bite index rebuild --full`
+  resets it (every line is re-crawled and re-counted), while a
+  `--mailbox` rebuild keeps it — the other mailboxes' skipped lines are
+  still missing.
 - The spawn/rebuild ingest (`ingest_pending`) released the store's writer
   lock before its merge-inserts and FTS optimize ran: the `WriteGuard`
   was scoped to the match arm that acquired it, so another bite process's

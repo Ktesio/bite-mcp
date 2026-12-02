@@ -83,6 +83,169 @@ const SKIPPED_NOTE_PREFIX: &str = "ingest: skipped ";
 /// the running total the skip note carries.
 static SKIPPED_MALFORMED_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
+/// Durable record of the malformed lines skipped at ingest:
+/// `ingest-stats.json` in the private data dir (0600 via `write_private`).
+/// The `last_errors` note dies with the server process while the skipped
+/// records stay missing from the index — this is the trace that survives a
+/// restart: how many lines, over how many ingests, when the last one was,
+/// and WHERE (batch file basenames with line numbers, never line content).
+/// `index_wipe` deletes it and a global `bite index rebuild --full` resets
+/// it (the whole corpus is about to be re-crawled and re-counted).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SkipRecord {
+    version: u32,
+    skipped_malformed_total: usize,
+    skipping_ingests: usize,
+    /// Epoch ms of the most recent skip; 0 = none.
+    last_skip_ms: u64,
+    /// Newest-last, capped at `SKIP_RECORD_RECENT_MAX`.
+    recent: Vec<SkippedBatch>,
+}
+
+/// One partially malformed batch as the durable record keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SkippedBatch {
+    /// Batch file BASENAME only: enough to tie a skip back to the stderr
+    /// note that named the same file, and nothing about the mail itself.
+    file: String,
+    /// The first `SKIPPED_LINES_SHOWN` line numbers, ascending.
+    lines: Vec<usize>,
+    /// How many lines the batch lost in total (`lines` may be cut short).
+    count: usize,
+    /// Epoch ms of the ingest that skipped them.
+    at_ms: u64,
+}
+
+const SKIP_RECORD_VERSION: u32 = 1;
+const SKIP_RECORD_FILE: &str = "ingest-stats.json";
+const SKIP_RECORD_RECENT_MAX: usize = 20;
+const SKIPPED_LINES_SHOWN: usize = 8;
+
+/// Serializes this process's read-modify-write of the record; across
+/// processes the store's writer lock already serializes ingests.
+static SKIP_RECORD_LOCK: Mutex<()> = Mutex::new(());
+
+impl SkipRecord {
+    fn empty() -> Self {
+        Self {
+            version: SKIP_RECORD_VERSION,
+            skipped_malformed_total: 0,
+            skipping_ingests: 0,
+            last_skip_ms: 0,
+            recent: Vec::new(),
+        }
+    }
+
+    /// Parse the record. Unknown versions and unreadable content are None:
+    /// an older build must not misread a newer format as zeros.
+    fn from_json(raw: &str) -> Option<Self> {
+        let record: SkipRecord = serde_json::from_str(raw).ok()?;
+        (record.version == SKIP_RECORD_VERSION).then_some(record)
+    }
+}
+
+fn skip_record_path() -> std::path::PathBuf {
+    bite_core::config::data_dir().join(SKIP_RECORD_FILE)
+}
+
+/// Pure fold of one ingest pass's skips into the record: the totals, the
+/// newest-last `recent` list (capped) and the per-batch line detail (only
+/// the first `SKIPPED_LINES_SHOWN` numbers kept, `count` keeps the truth).
+fn record_skipped_lines(record: &mut SkipRecord, skipped: &[bite_index::SkippedLines], at_ms: u64) {
+    let mut any = false;
+    for batch in skipped {
+        if batch.lines.is_empty() {
+            continue;
+        }
+        any = true;
+        record.skipped_malformed_total += batch.lines.len();
+        record.recent.push(SkippedBatch {
+            file: batch
+                .file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+            lines: batch
+                .lines
+                .iter()
+                .copied()
+                .take(SKIPPED_LINES_SHOWN)
+                .collect(),
+            count: batch.lines.len(),
+            at_ms,
+        });
+    }
+    if any {
+        record.skipping_ingests += 1;
+        record.last_skip_ms = at_ms;
+    }
+    let overflow = record.recent.len().saturating_sub(SKIP_RECORD_RECENT_MAX);
+    if overflow > 0 {
+        record.recent.drain(0..overflow);
+    }
+}
+
+/// Read the durable record. Missing file = nothing skipped since the last
+/// reset. A corrupt or newer-format file reads as empty (with a loud stderr
+/// line) rather than wedging the next ingest — the next skip rewrites it.
+fn read_skip_record(path: &std::path::Path) -> SkipRecord {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => SkipRecord::from_json(&raw).unwrap_or_else(|| {
+            eprintln!(
+                "bite: {SKIP_RECORD_FILE} unreadable — treating as no skipped lines recorded"
+            );
+            SkipRecord::empty()
+        }),
+        Err(_) => SkipRecord::empty(),
+    }
+}
+
+fn write_skip_record(path: &std::path::Path, record: &SkipRecord) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    bite_core::fsops::write_private(path, &bytes)
+}
+
+/// Attach the durable skip record to the `index_status` output. Present
+/// only when lines were skipped since the last reset — healthy output
+/// stays key-stable. `skipped_malformed_total` outlives the server
+/// process, unlike the `last_errors` note's process-local running total.
+fn add_durable_skips(out: &mut Value, record: &SkipRecord) {
+    if record.skipped_malformed_total == 0 {
+        return;
+    }
+    out["skipped_malformed_total"] = json!(record.skipped_malformed_total);
+    out["skipped_malformed_recent"] = json!(record
+        .recent
+        .iter()
+        .map(|b| json!({
+            "file": b.file,
+            "lines": b.lines,
+            "count": b.count,
+            "at_ms": b.at_ms,
+        }))
+        .collect::<Vec<_>>());
+}
+
+/// One ingest pass skipped malformed lines: persist the durable record,
+/// then refresh the process-local note. Nothing to do when nothing was
+/// skipped — a healthy ingest never touches the record file.
+fn record_skipped_malformed(report: &bite_index::IngestReport) {
+    if report.skipped_malformed == 0 {
+        return;
+    }
+    let _serial = SKIP_RECORD_LOCK.lock().unwrap();
+    let path = skip_record_path();
+    let mut record = read_skip_record(&path);
+    record_skipped_lines(&mut record, &report.skipped, now_ms());
+    if let Err(e) = write_skip_record(&path, &record) {
+        eprintln!("bite: could not persist {SKIP_RECORD_FILE}: {e}");
+        record_index_error("ingest-stats", &e.to_string());
+    }
+    note_skipped_malformed(report.skipped_malformed);
+}
+
 /// RAII guard for `IN_INGEST_PENDING`: set on acquire, cleared on drop —
 /// panic-safe, so a panicking ingest can never wedge this process's
 /// opportunistic ingest path permanently.
@@ -243,8 +406,12 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
     let Ok(_writer) = index.lock_writer() else {
         return;
     };
-    match bite_index::ingest_staged(index, &staging(), &read_purge_scopes(&purge_scopes_path())) {
-        Ok((_, _, _, _, skipped_malformed)) => note_skipped_malformed(skipped_malformed),
+    match bite_index::ingest_staged_reported(
+        index,
+        &staging(),
+        &read_purge_scopes(&purge_scopes_path()),
+    ) {
+        Ok(report) => record_skipped_malformed(&report),
         Err(e) => {
             eprintln!("bite auto-ingest error: {e}");
             record_index_error("auto-ingest", &e.to_string());
@@ -278,8 +445,10 @@ fn record_index_error(source: &str, err: &str) {
 /// The batch file is deleted once ingested and the crawl watermark has
 /// already moved past it, so the stderr note alone leaves no trace
 /// `index_status` can see — records silently missing from the index.
-/// The note lasts as long as the process that ran the ingest: it is not
-/// persisted, while the missing records are.
+/// The note lasts as long as the process that ran the ingest; the durable
+/// count and the per-batch line detail live in `ingest-stats.json`
+/// (`record_skipped_malformed`), which `index_status` reports as
+/// `skipped_malformed_total` / `skipped_malformed_recent`.
 /// ONE entry carrying a RUNNING TOTAL since process start, never one per
 /// ingest: `record_index_error` drops an entry identical to the last one,
 /// so a streak of same-sized skips (a crawler bug breaking one field in
@@ -287,7 +456,8 @@ fn record_index_error(source: &str, err: &str) {
 /// loss. The refreshed note replaces the previous one at the tail, where
 /// the newest event belongs, so it takes one slot and can never evict the
 /// real failures from the `LAST_ERRORS_MAX` tail. File names and line
-/// numbers stay on stderr (the note never carries line content).
+/// numbers stay on stderr and in the durable record (neither carries line
+/// content).
 fn note_skipped_malformed(skipped_malformed: usize) {
     if skipped_malformed == 0 {
         return;
@@ -535,29 +705,33 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
             }
             Ok(guard) => guard,
         };
-        let (batches, rows, quarantined, skipped_purged, skipped_malformed) =
-            bite_index::ingest_staged(index, &staging, &read_purge_scopes(&purge_scopes_path()))
-                .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
-        if batches > 0 {
+        let report = bite_index::ingest_staged_reported(
+            index,
+            &staging,
+            &read_purge_scopes(&purge_scopes_path()),
+        )
+        .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
+        if report.batches > 0 {
             refresh_fts_if_crawl_settled(index);
         }
         crate::jobs::set_pending_batches(pending_batches());
         let mut out = json!({
-            "batches_ingested": batches,
-            "rows": rows,
-            "quarantined": quarantined,
+            "batches_ingested": report.batches,
+            "rows": report.rows,
+            "quarantined": report.quarantined,
         });
         // only visible when it actually happened — a standing 0 on every
         // healthy poll is noise an agent has to read past
-        if skipped_purged > 0 {
-            out["skipped_purged"] = json!(skipped_purged);
+        if report.skipped_purged > 0 {
+            out["skipped_purged"] = json!(report.skipped_purged);
         }
-        if skipped_malformed > 0 {
-            out["skipped_malformed"] = json!(skipped_malformed);
+        if report.skipped_malformed > 0 {
+            out["skipped_malformed"] = json!(report.skipped_malformed);
         }
         // the callers discard this output (`let _ =` / `.ok()`), so the
-        // skip must ALSO reach `index_status` `last_errors`
-        note_skipped_malformed(skipped_malformed);
+        // skip must ALSO reach `index_status` — the process-local
+        // `last_errors` note and the durable `ingest-stats.json` record
+        record_skipped_malformed(&report);
         Ok(out)
     })
 }
@@ -632,6 +806,8 @@ pub fn status() -> Result<Value, BiteError> {
             jobs,
             &last_errors,
         );
+        // the durable skip record outlives the `last_errors` note above
+        add_durable_skips(&mut out, &read_skip_record(&skip_record_path()));
         // Recorded purge scopes: an agent wondering why a container never
         // indexes needs to see WHY here — otherwise durable skipping looks
         // exactly like a broken crawl. Only present when scopes exist.
@@ -921,6 +1097,12 @@ fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
         pid.to_string(),
     )
     .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
+    // A GLOBAL full crawl replays every line, so the lines skipped so far
+    // are about to be re-emitted (and re-skipped if still malformed): the
+    // durable skip record restarts with them instead of double-counting.
+    if full_rebuild_resets_skip_record(params) {
+        let _ = std::fs::remove_file(skip_record_path());
+    }
     ingest_pending().ok();
     Ok(json!({
         "started": true,
@@ -928,6 +1110,22 @@ fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
         "window_days": params.get("window_days").and_then(|v| v.as_i64()).unwrap_or(30),
         "note": "crawler is running detached; poll index_status — batches are ingested as they land"
     }))
+}
+
+/// Pure gate: a rebuild resets the durable skipped-line record only when it
+/// replays EVERYTHING. A `--mailbox` rebuild re-emits one mailbox's lines,
+/// so the skips recorded for the other mailboxes must survive it — those
+/// records are still missing.
+fn full_rebuild_resets_skip_record(params: &Value) -> bool {
+    let full = params
+        .get("full")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let no_mailbox_filter = params
+        .get("mailbox")
+        .and_then(|v| v.as_str())
+        .is_none_or(str::is_empty);
+    full && no_mailbox_filter
 }
 
 // ── index-backed search (fast path) ──
@@ -1304,6 +1502,10 @@ pub fn wipe(confirm: bool) -> Result<Value, BiteError> {
         let _ = std::fs::remove_file(
             bite_core::config::data_dir().join(crate::idempotency::LEDGER_FILE),
         );
+        // The durable skipped-line record too: every batch is re-crawled
+        // into the fresh index, so the old counts describe nothing that is
+        // still missing.
+        let _ = std::fs::remove_file(skip_record_path());
         Ok(json!({ "wiped": true }))
     })
 }
@@ -2064,7 +2266,7 @@ mod tests {
         // compiles without a warning. The binding is pinned here.
         let ingest = body(
             "pub fn ingest_pending(",
-            "bite_index::ingest_staged(index, &staging",
+            "bite_index::ingest_staged_reported(",
         );
         assert!(
             ingest.contains("let _writer = match index.lock_writer()")
@@ -2081,8 +2283,8 @@ mod tests {
             .find("let _writer = match index.lock_writer()")
             .expect("binding present (asserted above)");
         let staged = ingest
-            .find("bite_index::ingest_staged(")
-            .expect("ingest_staged call present (asserted above)");
+            .find("bite_index::ingest_staged_reported(")
+            .expect("ingest_staged_reported call present (asserted above)");
         let fts = ingest
             .find("refresh_fts_if_crawl_settled(index)")
             .expect("FTS refresh call present");
@@ -3386,6 +3588,238 @@ mod tests {
             SKIPPED_MALFORMED_TOTAL.load(Ordering::Relaxed),
             total_before + 5,
             "the counter adds every skip"
+        );
+    }
+
+    fn skipped(file: &str, lines: Vec<usize>) -> bite_index::SkippedLines {
+        bite_index::SkippedLines {
+            file: std::path::PathBuf::from(file),
+            lines,
+        }
+    }
+
+    #[test]
+    fn skip_record_counts_every_line_and_keeps_where_they_were() {
+        // Pure fold of the ingest passes into the durable record: totals,
+        // the newest-last `recent` list with the batch BASENAME and line
+        // numbers (never content), and the caps that keep the file small.
+        let mut record = SkipRecord::empty();
+        record_skipped_lines(&mut record, &[], 5);
+        assert_eq!(record, SkipRecord::empty(), "nothing skipped: untouched");
+
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/data/batches/crawl-3-0.jsonl", vec![2, 3])],
+            1_000,
+        );
+        assert_eq!(record.skipped_malformed_total, 2);
+        assert_eq!(record.skipping_ingests, 1);
+        assert_eq!(record.last_skip_ms, 1_000);
+        assert_eq!(
+            record.recent,
+            vec![SkippedBatch {
+                file: "crawl-3-0.jsonl".to_string(),
+                lines: vec![2, 3],
+                count: 2,
+                at_ms: 1_000,
+            }],
+            "basename only — the data dir path is not recorded"
+        );
+
+        // a batch losing more lines than the record lists: `count` keeps
+        // the truth, `lines` the first few
+        let many: Vec<usize> = (1..=12).collect();
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/data/batches/crawl-4-0.jsonl", many.clone())],
+            2_000,
+        );
+        assert_eq!(record.skipped_malformed_total, 14);
+        assert_eq!(record.skipping_ingests, 2);
+        assert_eq!(record.last_skip_ms, 2_000);
+        assert_eq!(record.recent[1].lines.len(), SKIPPED_LINES_SHOWN);
+        assert_eq!(record.recent[1].lines, many[..SKIPPED_LINES_SHOWN]);
+        assert_eq!(record.recent[1].count, 12);
+        assert_eq!(record.recent[1].at_ms, 2_000);
+
+        // one pass, many batches: the pass counts once, the list stays
+        // capped at the NEWEST entries
+        let streak: Vec<_> = (0..(SKIP_RECORD_RECENT_MAX + 5))
+            .map(|i| skipped(&format!("/data/batches/crawl-9-{i}.jsonl"), vec![1]))
+            .collect();
+        record_skipped_lines(&mut record, &streak, 3_000);
+        assert_eq!(
+            record.skipping_ingests, 3,
+            "one pass of 25 batches is one ingest"
+        );
+        assert_eq!(record.skipped_malformed_total, 14 + streak.len());
+        assert_eq!(record.recent.len(), SKIP_RECORD_RECENT_MAX);
+        assert_eq!(
+            record.recent[0].file, "crawl-9-5.jsonl",
+            "the five oldest entries were evicted, the rest keep their order"
+        );
+        assert_eq!(record.recent.last().unwrap().file, "crawl-9-24.jsonl");
+    }
+
+    #[test]
+    fn skip_record_round_trips_private_and_reads_empty_when_absent_or_unreadable() {
+        let base = tempfile::Builder::new()
+            .prefix("bite-skip-record-")
+            .tempdir()
+            .unwrap();
+        let path = base.path().join("state").join("ingest-stats.json");
+        assert_eq!(
+            read_skip_record(&path),
+            SkipRecord::empty(),
+            "missing file: nothing skipped since the last reset"
+        );
+
+        let mut record = SkipRecord::empty();
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/data/batches/crawl-1-0.jsonl", vec![7])],
+            42,
+        );
+        write_skip_record(&path, &record).unwrap();
+        assert_eq!(
+            read_skip_record(&path),
+            record,
+            "the record survives a restart"
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private from creation, like the ledger");
+
+        // corrupt, and a newer format an older build must not misread as
+        // zeros: both read as an empty record
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(read_skip_record(&path), SkipRecord::empty());
+        std::fs::write(&path, br#"{"version":99,"skipped_malformed_total":5}"#).unwrap();
+        assert_eq!(read_skip_record(&path), SkipRecord::empty());
+        assert!(
+            SkipRecord::from_json("{}").is_none(),
+            "a missing version is not v1"
+        );
+    }
+
+    #[test]
+    fn index_status_carries_the_durable_skip_total_only_when_lines_were_skipped() {
+        // healthy output stays key-stable: no record, no keys
+        let mut out = json!({ "total": 3 });
+        add_durable_skips(&mut out, &SkipRecord::empty());
+        assert!(out.get("skipped_malformed_total").is_none(), "got: {out}");
+        assert!(out.get("skipped_malformed_recent").is_none(), "got: {out}");
+
+        // skipped lines: the durable total and WHERE, across restarts
+        let mut record = SkipRecord::empty();
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/data/batches/crawl-2-0.jsonl", vec![2, 3])],
+            9,
+        );
+        let mut out = json!({ "total": 3 });
+        add_durable_skips(&mut out, &record);
+        assert_eq!(out["skipped_malformed_total"], 2);
+        assert_eq!(
+            out["skipped_malformed_recent"],
+            json!([{ "file": "crawl-2-0.jsonl", "lines": [2, 3], "count": 2, "at_ms": 9 }])
+        );
+        assert_eq!(out["total"], 3, "the rest of the status is untouched");
+    }
+
+    #[test]
+    fn only_a_global_full_rebuild_resets_the_skip_record() {
+        // the whole corpus is re-crawled → the counts restart with it
+        assert!(full_rebuild_resets_skip_record(&json!({ "full": true })));
+        assert!(full_rebuild_resets_skip_record(
+            &json!({ "full": true, "mailbox": "" })
+        ));
+        // a mailbox-filtered rebuild re-emits ONE mailbox: the other
+        // mailboxes' skips are still missing records and must stay recorded
+        assert!(!full_rebuild_resets_skip_record(
+            &json!({ "full": true, "mailbox": "Work" })
+        ));
+        // a delta crawl changes nothing
+        assert!(!full_rebuild_resets_skip_record(&json!({})));
+        assert!(!full_rebuild_resets_skip_record(
+            &json!({ "full": false, "window_days": 7 })
+        ));
+    }
+
+    #[test]
+    fn skipped_line_paths_persist_the_record_and_wipe_removes_it() {
+        // Tripwire: every ingest path must run its skips through the
+        // durable record (`record_skipped_malformed`), never the bare
+        // count-only API — a path that calls `note_skipped_malformed`
+        // alone compiles and passes every behavioral test while leaving no
+        // trace after a restart. `wipe` and the global full rebuild are the
+        // two resets; `status` is the one reader.
+        let src = include_str!("index.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").expect("test module marker")];
+        let body = |marker: &str, known_line: &str| {
+            let start = prod
+                .find(marker)
+                .unwrap_or_else(|| panic!("tripwire anchor lost: {marker}"));
+            let rest = &prod[start..];
+            let end = [
+                rest.find("\nfn "),
+                rest.find("\npub fn "),
+                rest.find("\n///"),
+                rest.find("\n#[cfg(test)]"),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+            let slice = &rest[..end];
+            assert!(
+                !slice.trim().is_empty() && slice.contains(known_line),
+                "tripwire slice for {marker} is empty or off-target"
+            );
+            slice
+        };
+        assert!(
+            !prod.contains("bite_index::ingest_staged("),
+            "the count-only API must not be called: the skip detail would be lost"
+        );
+        for path in ["fn ingest_pending_if_due(", "pub fn ingest_pending("] {
+            let slice = body(path, "ingest_staged_reported(");
+            assert_eq!(
+                slice.matches("record_skipped_malformed(&report)").count(),
+                1,
+                "{path} must persist the skip record exactly once: {slice}"
+            );
+            assert!(
+                !slice.contains("note_skipped_malformed("),
+                "{path} must not bypass the durable record with the bare note"
+            );
+        }
+        // the record is written where the ingest ran, never only read
+        let recorder = body(
+            "fn record_skipped_malformed(",
+            "write_skip_record(&path, &record)",
+        );
+        assert!(recorder.contains("note_skipped_malformed(report.skipped_malformed)"));
+        let status = body(
+            "pub fn status(",
+            "add_durable_skips(&mut out, &read_skip_record(&skip_record_path()))",
+        );
+        assert!(
+            status.contains("LAST_INDEX_ERRORS.lock()"),
+            "the process-local note stays beside it"
+        );
+        let wipe = body("pub fn wipe(", "remove_file(skip_record_path())");
+        assert!(
+            wipe.contains("crawl-state.json"),
+            "the reset set stays together"
+        );
+        let spawn = body("fn spawn_crawl(", "full_rebuild_resets_skip_record(params)");
+        assert!(
+            spawn
+                .find("full_rebuild_resets_skip_record(params)")
+                .unwrap()
+                < spawn.find("ingest_pending().ok()").unwrap(),
+            "the reset precedes the rebuild's own first ingest, so old staged batches count fresh"
         );
     }
 

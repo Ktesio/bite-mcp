@@ -2,7 +2,7 @@ pub mod store;
 #[cfg(test)]
 pub mod test_support;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use store::{
     EntityIndex, Hit, IndexStats, IngestStats, LockError, Record, SearchQuery, SearchResult,
@@ -236,6 +236,57 @@ pub fn ingest_staged(
     staging: &Path,
     purge_scopes: &[PurgeScope],
 ) -> Result<(usize, usize, usize, usize, usize), store::IndexError> {
+    let report = ingest_staged_reported(index, staging, purge_scopes)?;
+    Ok((
+        report.batches,
+        report.rows,
+        report.quarantined,
+        report.skipped_purged,
+        report.skipped_malformed,
+    ))
+}
+
+/// One partially malformed batch: the staged file and the 1-based line
+/// numbers that did not parse as a record. Carries no line content — a
+/// malformed mail record is still mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedLines {
+    /// The staged batch file the lines were skipped from.
+    pub file: PathBuf,
+    /// 1-based line numbers of the skipped lines, ascending.
+    pub lines: Vec<usize>,
+}
+
+/// What one pass of [`ingest_staged_reported`] did. [`ingest_staged`]
+/// returns the same figures as a tuple.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestReport {
+    /// Batches ingested (their files deleted afterwards).
+    pub batches: usize,
+    /// Rows written.
+    pub rows: usize,
+    /// Batches moved to `<staging>/quarantine/`.
+    pub quarantined: usize,
+    /// Rows dropped because they matched a recorded purge scope.
+    pub skipped_purged: usize,
+    /// Lines skipped because they did not parse as a record — the sum of
+    /// every [`SkippedLines::lines`] in `skipped`.
+    pub skipped_malformed: usize,
+    /// One entry per partially malformed batch, oldest batch first. A batch
+    /// quarantined whole is counted in `quarantined` instead: its file is
+    /// kept for inspection, so nothing about it needs recording.
+    pub skipped: Vec<SkippedLines>,
+}
+
+/// [`ingest_staged`] with the malformed-line detail kept instead of only
+/// counted, so a caller can record WHERE the skipped lines were (the batch
+/// file is deleted once ingested, and the crawl watermark has moved past
+/// it — the caller's record is the only trace that outlives the process).
+pub fn ingest_staged_reported(
+    index: &EntityIndex,
+    staging: &Path,
+    purge_scopes: &[PurgeScope],
+) -> Result<IngestReport, store::IndexError> {
     let mut files: Vec<_> = std::fs::read_dir(staging)
         .map(|it| {
             it.filter_map(|e| e.ok())
@@ -254,6 +305,7 @@ pub fn ingest_staged(
     let mut all_keys: Vec<DedupKey> = Vec::new();
     let mut quarantined = 0usize;
     let mut skipped_malformed = 0usize;
+    let mut skipped: Vec<SkippedLines> = Vec::new();
     // a single poison batch must not wedge the whole pipeline forever:
     // quarantine unreadable files and keep ingesting the rest
     for file in files {
@@ -274,6 +326,10 @@ pub fn ingest_staged(
                 if !bad_lines.is_empty() {
                     skipped_malformed += bad_lines.len();
                     note_malformed(&file, &bad_lines);
+                    skipped.push(SkippedLines {
+                        file: file.clone(),
+                        lines: bad_lines,
+                    });
                 }
                 all_keys.extend(keys);
                 readable.push(file);
@@ -346,13 +402,14 @@ pub fn ingest_staged(
         std::fs::remove_file(file).ok();
     }
     let batches = readable.len();
-    Ok((
+    Ok(IngestReport {
         batches,
         rows,
         quarantined,
         skipped_purged,
         skipped_malformed,
-    ))
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -827,6 +884,50 @@ mod tests {
         assert_eq!(titles, vec!["after".to_string(), "before".to_string()]);
         assert!(!staging.join("quarantine").join("crawl-1-0.jsonl").exists());
         assert_eq!(staged_batches(&staging), 0);
+    }
+
+    #[test]
+    fn reported_pass_keeps_where_the_skipped_lines_were() {
+        // The count alone cannot say which records are missing: the batch
+        // file is deleted once ingested. The reported pass hands the caller
+        // the file and the exact line numbers (never content), so it can
+        // keep a record that outlives the process; the tuple API reports
+        // the same figures.
+        let staging = temp_staging("reported");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[mail_record("1", Some("Work"), "clean")],
+        );
+        let before = serde_json::to_string(&mail_record("2", Some("Work"), "before")).unwrap();
+        let after = serde_json::to_string(&mail_record("3", Some("Work"), "after")).unwrap();
+        std::fs::write(
+            staging.join("crawl-2-0.jsonl"),
+            format!("{before}\n{{\"torn\":\n[]\n{after}\n"),
+        )
+        .unwrap();
+        let report = ingest_staged_reported(&idx, &staging, &[]).unwrap();
+        assert_eq!(
+            (
+                report.batches,
+                report.rows,
+                report.quarantined,
+                report.skipped_purged
+            ),
+            (2, 3, 0, 0)
+        );
+        assert_eq!(report.skipped_malformed, 2);
+        assert_eq!(
+            report.skipped,
+            vec![SkippedLines {
+                file: staging.join("crawl-2-0.jsonl"),
+                lines: vec![2, 3],
+            }],
+            "one entry for the partially malformed batch only, 1-based lines"
+        );
+        let tuple = ingest_staged(&idx, &temp_staging("reported-empty"), &[]).unwrap();
+        assert_eq!(tuple, (0, 0, 0, 0, 0), "nothing staged: an empty report");
     }
 
     #[test]
