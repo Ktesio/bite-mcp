@@ -1252,18 +1252,6 @@ fn forget_filter(app: Option<&str>, container: Option<&str>) -> String {
     parts.join(" AND ")
 }
 
-/// One scope argument of `index_forget` / `unforget` (`app` or `container`).
-/// Empty strings count as absent: a JSON `"app": ""` must be refused like a
-/// missing one, not become a filter matching nothing-but-still-scanned.
-fn scope_arg(params: &Value, key: &str) -> Option<String> {
-    params
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
 // ── purge-scope tombstones ──────────────────────────────────────────────────
 
 /// Recorded `index_forget` scopes. Consulted at every ingest so rows inside
@@ -1589,6 +1577,18 @@ fn unforget_scope(
         bite_core::fsops::write_private(path, &bytes)?;
     }
     Ok((removed, scopes))
+}
+
+/// One scope argument of `index_forget` / `unforget` (`app` or `container`).
+/// Empty strings count as absent: a JSON `"app": ""` must be refused like a
+/// missing one, not become a filter matching nothing-but-still-scanned.
+fn scope_arg(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// CLI-only undo of ONE recorded purge scope (`bite index unforget --app
