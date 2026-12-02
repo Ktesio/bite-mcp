@@ -406,15 +406,23 @@ as a whole or when every non-blank line in it is malformed. A batch whose
 malformed lines sit among valid ones is ingested without them (one stderr
 note naming the file and the line numbers, never their content). Because
 the batch file is deleted once ingested and the crawl watermark has moved
-past it, the skip is also recorded for the process that ran the ingest:
+past it, the skip is recorded twice. For the process that ran the ingest,
 `index_status` carries ONE `ingest: skipped N malformed line(s) …` entry
 in `last_errors`, where N is the running total of skipped lines since the
 server process started (a later skip replaces the entry with the new
 total, so a streak of same-sized skips never collapses into a line that
 understates the loss), and the per-ingest count appears as
-`skipped_malformed` in the ingest output when it is non-zero. Neither is
-persisted: after a server restart the note is gone while the missing
-records are not.
+`skipped_malformed` in the ingest output when it is non-zero. Durably,
+every skipping ingest folds into a 0600 `ingest-stats.json` in the data
+dir (total skipped lines, number of skipping ingests, time of the last
+skip, and the batch file basenames with line numbers — never line
+content), which `index_status` reports as `skipped_malformed_total` and
+`skipped_malformed_recent` (the newest 20 batches, first 8 line numbers
+each) only when lines were skipped. The record survives a server restart,
+which the process-local note does not. `index_wipe` deletes it; a global
+`bite index rebuild --full` resets it, since every line is re-crawled and
+re-counted — a `--mailbox` rebuild keeps it, because the other mailboxes'
+skipped lines are still missing.
 
 ### Worker lifecycle
 
