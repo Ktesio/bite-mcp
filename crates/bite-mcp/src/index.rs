@@ -1644,7 +1644,8 @@ pub fn unforget(params: &Value) -> Result<Value, BiteError> {
     // purge.
     with_index(|index| {
         // Busy is the one case retry advice is for; a lock-file I/O failure
-        // is reported as what it is — the same split as `index_forget`.
+        // (read-only index dir, wrong owner) is reported as what it is, or
+        // the client would retry an un-forget that is not in progress.
         let _writer = index.lock_writer().map_err(|e| match e {
             bite_index::LockError::Busy => BridgeError::new(
                 "index_lock_error",
