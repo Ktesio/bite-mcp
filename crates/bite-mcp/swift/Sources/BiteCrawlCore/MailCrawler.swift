@@ -95,9 +95,23 @@ public final class CrawlState {
     private var jobStarted = false
     private var walkActive = false
     private var skippedMailboxes = 0
+    private var mailboxFilterActive = false
     private let cancelSem = DispatchSemaphore(value: 0)
 
     public init() {}
+
+    /// This job crawls ONE mailbox (`--mailbox <name>`): its `done` write
+    /// must not advance the global mail watermark, or the next delta crawl
+    /// would start at that stamp and skip every other mailbox's older mail.
+    public func setMailboxFiltered(_ filtered: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        mailboxFilterActive = filtered
+    }
+
+    public var isMailboxFiltered: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return mailboxFilterActive
+    }
 
     public func stop() {
         lock.lock(); defer { lock.unlock() }
@@ -213,8 +227,12 @@ public enum MailCrawler {
         return url
     }
 
+    /// Tests point every state-file read/write at a scratch file so a pin
+    /// never touches (or is skewed by) the real crawl-state.json.
+    static var statePathOverride: URL? = nil
+
     public static func statePath() -> URL {
-        dataDir().appendingPathComponent("crawl-state.json")
+        statePathOverride ?? dataDir().appendingPathComponent("crawl-state.json")
     }
 
     /// Methods the index layer implements (conformance-checked by CI).
@@ -296,8 +314,7 @@ public enum MailCrawler {
     }
 
     public static func writeState(jobID: String, state: String, processed: Int, found: Int,
-                                  window: String?, failures: Int? = nil, skipped: Int? = nil,
-                                  mailCompletedAtMs: Int64? = nil) {
+                                  window: String?, failures: Int? = nil, skipped: Int? = nil) {
         // once cancellation is armed ONLY the terminal cancelled state may
         // be written: heartbeats must not clobber it, and a post-cancel
         // failure write must not undo a user cancel (auto-respawn treats
@@ -320,11 +337,15 @@ public enum MailCrawler {
         // Mail watermark: only a genuinely done MAIL crawl stamps it — a
         // partial (failed/cancelled) crawl must never advance the delta
         // baseline, and neither may a completed bulk mark/move/delete job
-        // (bulk workers share this writer and use "bulk-*" job ids).
-        // Preserved as-is on every other write (incl. the post-mirror
-        // failed write, which reports a different failure).
-        if state == "done" && !jobID.hasPrefix("bulk-") {
-            dict["mail_completed_at"] = mailCompletedAtMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+        // (bulk workers share this writer and use "bulk-*" job ids). Neither
+        // may a crawl filtered to one mailbox: it covered a slice of the
+        // mail, so the watermark keeps describing the last COMPLETE crawl
+        // and the next delta still starts from there (otherwise mail that
+        // arrived in the other mailboxes since that crawl is never
+        // crawled). Preserved as-is on every other write (incl. the
+        // post-mirror failed write, which reports a different failure).
+        if state == "done" && !jobID.hasPrefix("bulk-") && !CrawlState.shared.isMailboxFiltered {
+            dict["mail_completed_at"] = Int64(Date().timeIntervalSince1970 * 1000)
         } else {
             dict["mail_completed_at"] = existingMailCompletedAtMs() ?? NSNull()
         }
@@ -437,6 +458,10 @@ public enum MailCrawler {
                               forceFull: Bool,
                               seq: SeqCounter, progress: @escaping (String, Int, Int) -> Void) -> String {
         let state = CrawlState.shared
+        // every `done` write of this job — the terminal write, the progress
+        // echo and the post-mirror writes alike — goes through writeState,
+        // so the scope lives on the shared state rather than a parameter
+        state.setMailboxFiltered(mailboxFilter != nil)
         guard MailAE.mailRunning() else {
             writeState(jobID: jobID, state: "failed", processed: 0, found: 0,
                        window: "Mail is not running", failures: existingFailureCount() + 1)
