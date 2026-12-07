@@ -2797,6 +2797,16 @@ mod tests {
         assert!(!respawn_eligible("running", 0, H24, 0));
     }
 
+    /// The eager bound is one number with the daemon's tick decision
+    /// (`daemon::MAX_EAGER_FAILURES`): the lazy spawn retries a failed
+    /// crawl below it and not at it.
+    #[test]
+    fn the_eager_bound_is_the_one_the_daemon_shares() {
+        let bound = crate::daemon::MAX_EAGER_FAILURES;
+        assert!(respawn_eligible("failed", 5_000, 24, bound - 1));
+        assert!(!respawn_eligible("failed", 5_000, 24, bound));
+    }
+
     #[test]
     fn auto_ingest_due_gate() {
         const THROTTLE: u64 = 30_000;
