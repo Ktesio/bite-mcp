@@ -170,6 +170,147 @@ fn elapsed(now_ms: u64, then_ms: Option<u64>, span_ms: u64) -> bool {
     }
 }
 
+/// What one tick did, the heaviest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Started a crawl.
+    Spawned,
+    /// Ingested staged batches.
+    Ingested,
+    /// Watched a live crawl; nothing else to do.
+    Waited,
+    /// Nothing to do.
+    None,
+}
+
+/// The last tick, as `bite index status` reads it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Heartbeat {
+    pub last_tick_ms: u64,
+    pub action: Action,
+    /// The daemon process that ticked.
+    pub pid: u32,
+    pub version: String,
+    /// When a daemon last started a crawl, as far as this heartbeat knows.
+    /// A worker that dies before writing any state leaves no other trace
+    /// of the attempt, so the next process reads it back from here.
+    pub crawl_started_ms: Option<u64>,
+    /// What the tick did: the crawl pid, the ingest numbers, or the error.
+    pub detail: serde_json::Value,
+}
+
+#[allow(dead_code)] // read by the run loop, a later task of the slice adds
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn heartbeat_path() -> std::path::PathBuf {
+    bite_core::config::data_dir().join("indexer-state.json")
+}
+
+/// Replace the heartbeat so a reader or a kill never sees a half-written
+/// file: a 0600 sibling, synced, then renamed over the destination.
+#[allow(dead_code)] // written by the run loop, a later task of the slice adds
+pub fn write_heartbeat(beat: &Heartbeat) -> std::io::Result<()> {
+    write_heartbeat_to(&heartbeat_path(), beat)
+}
+
+/// `write_heartbeat` into any path, so the write itself is testable
+/// without the data dir.
+#[cfg_attr(not(test), allow(dead_code))]
+fn write_heartbeat_to(path: &std::path::Path, beat: &Heartbeat) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(serde_json::to_string(beat)?.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+/// The heartbeat at `path`, when there is a readable one.
+pub fn read_heartbeat(path: &std::path::Path) -> Option<Heartbeat> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// The one word for what a tick did, the heaviest first.
+#[cfg_attr(not(test), allow(dead_code))] // named by the run loop, a later task of the slice
+pub fn action_of(crawl_started: bool, batches_ingested: usize, crawler_alive: bool) -> Action {
+    if crawl_started {
+        Action::Spawned
+    } else if batches_ingested > 0 {
+        Action::Ingested
+    } else if crawler_alive {
+        Action::Waited
+    } else {
+        Action::None
+    }
+}
+
+/// `indexer` for `bite index status`: the heartbeat's fields, its age and
+/// whether the daemon that wrote it is still up. Pure; the caller probes.
+pub fn indexer_json(beat: &Heartbeat, alive: bool, now_ms: u64) -> serde_json::Value {
+    use serde_json::json;
+
+    let mut out = json!({
+        "last_tick_ms": beat.last_tick_ms,
+        "age_ms": now_ms.saturating_sub(beat.last_tick_ms),
+        "action": beat.action,
+        "pid": beat.pid,
+        "version": beat.version,
+        "crawl_started_ms": beat.crawl_started_ms,
+        "alive": alive,
+    });
+    if !beat.detail.is_null() {
+        out["detail"] = beat.detail.clone();
+    }
+    out
+}
+
+/// Does this `ps -o command=` line belong to the indexer? The line is the
+/// bite binary's path followed by its arguments. An MCP server runs the
+/// same binary, so both words must appear among the arguments.
+pub fn daemon_command_line(ps_line: &str) -> bool {
+    let args: Vec<&str> = ps_line.split_whitespace().skip(1).collect();
+    args.contains(&"daemon") && args.contains(&"run")
+}
+
+/// Absolute `ps` candidates, in preference order: never PATH, the same
+/// hardening as the crawl liveness probe.
+const PS_CANDIDATES: [&str; 2] = ["/bin/ps", "/usr/bin/ps"];
+
+/// Is the daemon process that wrote `pid` still up? Fails safe (true)
+/// when no probe could run, as the crawl probe does.
+pub fn daemon_alive(pid: u32) -> bool {
+    if !crate::index::pid_alive(pid as i32) {
+        return false;
+    }
+    for ps in PS_CANDIDATES {
+        if let Ok(out) = std::process::Command::new(ps)
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+        {
+            return daemon_command_line(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +905,118 @@ mod tests {
         // A cap under the first step wins at once; no cap means no wait.
         assert_eq!(backoff_ms(9, 10 * MIN_MS), 10 * MIN_MS);
         assert_eq!(backoff_ms(5, 0), 0);
+    }
+
+    fn beat(action: Action, detail: serde_json::Value) -> Heartbeat {
+        Heartbeat {
+            last_tick_ms: 5_000,
+            action,
+            pid: 4242,
+            version: "0.0.0-test".to_string(),
+            crawl_started_ms: Some(4_000),
+            detail,
+        }
+    }
+
+    /// int-ahed10#ac4: each tick's heartbeat names one action, and what it
+    /// holds is what `bite index status` shows under `indexer`.
+    #[test]
+    fn action_names_the_heaviest_thing_a_tick_did() {
+        for (started, batches, alive, want) in [
+            (true, 0, false, Action::Spawned),
+            (true, 3, false, Action::Spawned),
+            (false, 3, false, Action::Ingested),
+            (false, 3, true, Action::Ingested),
+            (false, 0, true, Action::Waited),
+            (false, 0, false, Action::None),
+        ] {
+            assert_eq!(action_of(started, batches, alive), want);
+        }
+        assert_eq!(serde_json::to_value(Action::Spawned).unwrap(), "spawned");
+        assert_eq!(serde_json::to_value(Action::None).unwrap(), "none");
+    }
+
+    /// int-ahed10#ac4: each tick writes a heartbeat in the data dir, and
+    /// the file is never seen half-written.
+    #[test]
+    fn heartbeat_is_replaced_whole_and_private() {
+        let dir = tempfile::Builder::new()
+            .prefix("bite-test-heartbeat-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("indexer-state.json");
+        assert!(read_heartbeat(&path).is_none(), "nothing yet");
+
+        let first = beat(Action::Spawned, serde_json::json!({ "crawl_pid": 7 }));
+        write_heartbeat_to(&path, &first).unwrap();
+        let second = beat(
+            Action::Ingested,
+            serde_json::json!({ "batches_ingested": 2, "rows": 6 }),
+        );
+        write_heartbeat_to(&path, &second).unwrap();
+
+        assert_eq!(read_heartbeat(&path).as_ref(), Some(&second));
+        assert_eq!(second.crawl_started_ms, Some(4_000));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["indexer-state.json"], "no temporary left behind");
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(
+            read_heartbeat(&path).is_none(),
+            "an unreadable file is no heartbeat"
+        );
+    }
+
+    /// int-ahed10#ac4: `indexer` in `bite index status` carries the
+    /// heartbeat's fields, its age and whether that daemon is alive.
+    #[test]
+    fn indexer_json_carries_the_heartbeat_and_its_age() {
+        let b = beat(Action::Waited, serde_json::json!({ "crawl_pid": 9 }));
+        let v = indexer_json(&b, true, 65_000);
+        assert_eq!(v["last_tick_ms"], 5_000);
+        assert_eq!(v["age_ms"], 60_000);
+        assert_eq!(v["action"], "waited");
+        assert_eq!(v["pid"], 4242);
+        assert_eq!(v["version"], "0.0.0-test");
+        assert_eq!(v["alive"], true);
+        assert_eq!(v["crawl_started_ms"], 4_000);
+        assert_eq!(v["detail"], serde_json::json!({ "crawl_pid": 9 }));
+        // a clock that stepped back never shows a negative age
+        assert_eq!(indexer_json(&b, false, 4_000)["age_ms"], 0);
+        // no detail: no key. A daemon that never started a crawl: null,
+        // not a missing key, so readers see one shape.
+        let mut never_started = beat(Action::None, serde_json::Value::Null);
+        never_started.crawl_started_ms = None;
+        let bare = indexer_json(&never_started, false, 5_000);
+        assert!(bare.get("detail").is_none(), "got: {bare}");
+        assert_eq!(bare.as_object().unwrap().len(), 7);
+        assert!(bare["crawl_started_ms"].is_null());
+    }
+
+    /// int-ahed10#ac4: only a `bite daemon run` command line counts as the
+    /// indexer; the same binary running an MCP server does not.
+    #[test]
+    fn daemon_command_line_needs_both_words_as_arguments() {
+        for (line, want) in [
+            ("/Users/x/.cargo/bin/bite daemon run", true),
+            (
+                "/Users/x/.cargo/bin/bite daemon run --interval-secs 30",
+                true,
+            ),
+            ("bite daemon run", true),
+            ("/Applications/My App/bite daemon run", true),
+            ("/Users/x/.cargo/bin/bite mcp", false),
+            ("/Users/x/.cargo/bin/bite daemon status", false),
+            ("/opt/run/bite mcp", false),
+            ("/Users/x/daemon/bin/bite index status", false),
+            ("", false),
+        ] {
+            assert_eq!(daemon_command_line(line), want, "{line:?}");
+        }
     }
 }

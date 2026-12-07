@@ -623,15 +623,21 @@ pub fn status() -> Result<Value, BiteError> {
         let alive = live_crawler_pid_cached().is_some();
         let jobs = crate::jobs::snapshot();
         let last_errors = LAST_INDEX_ERRORS.lock().unwrap().clone();
-        let mut out = status_json(
-            &stats,
+        // The indexer's last tick, when a daemon ever wrote one. Only
+        // then, so healthy output stays key-stable.
+        let indexer = crate::daemon::read_heartbeat(&crate::daemon::heartbeat_path()).map(|beat| {
+            crate::daemon::indexer_json(&beat, crate::daemon::daemon_alive(beat.pid), now_ms())
+        });
+        let mut out = status_json(StatusParts {
+            stats: &stats,
             staged,
             quarantined,
             crawl,
             alive,
             jobs,
-            &last_errors,
-        );
+            last_errors: &last_errors,
+            indexer,
+        });
         // Recorded purge scopes: an agent wondering why a container never
         // indexes needs to see WHY here — otherwise durable skipping looks
         // exactly like a broken crawl. Only present when scopes exist.
@@ -650,19 +656,40 @@ pub fn status() -> Result<Value, BiteError> {
     })
 }
 
+/// The already-fetched pieces `status_json` assembles. Each is passed in
+/// separately so no probe runs inside the assembly, and every row of the
+/// output is table-testable.
+struct StatusParts<'a> {
+    stats: &'a bite_index::IndexStats,
+    /// Top-level staged batch files.
+    staged: usize,
+    /// Quarantined batch files.
+    quarantined: usize,
+    /// The crawl state as read from disk.
+    crawl: Value,
+    /// Whether a live crawler owns the pidfile.
+    alive: bool,
+    jobs: Value,
+    last_errors: &'a [String],
+    /// The indexer's last tick, when a daemon ever wrote one.
+    indexer: Option<Value>,
+}
+
 /// Pure assembly of the `index_status` JSON from already-fetched pieces
 /// (unit-testable; `alive` is passed in so no probe runs during tests).
 /// `last_errors` surfaces exactly when non-empty — healthy output stays
 /// key-stable.
-fn status_json(
-    stats: &bite_index::IndexStats,
-    staged: usize,
-    quarantined: usize,
-    crawl: Value,
-    alive: bool,
-    jobs: Value,
-    last_errors: &[String],
-) -> Value {
+fn status_json(parts: StatusParts<'_>) -> Value {
+    let StatusParts {
+        stats,
+        staged,
+        quarantined,
+        crawl,
+        alive,
+        jobs,
+        last_errors,
+        indexer,
+    } = parts;
     let pending = staged + quarantined;
     let state_str = crawl
         .get("state")
@@ -681,6 +708,11 @@ fn status_json(
         },
         "jobs": jobs,
     });
+    // int-ahed10#ac4: what a tick wrote is shown under `indexer`, and only
+    // when a tick ever wrote one
+    if let Some(indexer) = indexer {
+        base["indexer"] = indexer;
+    }
     if let Some(hint) = status_hint(state_str, staged, quarantined, failures) {
         base["hint"] = json!(hint);
     }
@@ -735,7 +767,7 @@ fn run_kill(args: &[&str]) -> Option<std::process::ExitStatus> {
     run_kill_from(&KILL_CANDIDATES, args)
 }
 
-fn pid_alive(pid: i32) -> bool {
+pub(crate) fn pid_alive(pid: i32) -> bool {
     // signal 0 = liveness probe, from an absolute path (never PATH).
     // If NO kill binary could be executed at all, fail SAFE and report
     // alive: mapping "no probe ran" onto "dead" would make
@@ -3412,7 +3444,17 @@ mod tests {
 
         // empty last_errors → NO last_errors key at all; the rest of the
         // payload (hint, pending counts, crawl alive) is unchanged
-        let v = status_json(&stats, 1, 2, crawl.clone(), false, jobs.clone(), &[]);
+        let parts = StatusParts {
+            stats: &stats,
+            staged: 1,
+            quarantined: 2,
+            crawl: crawl.clone(),
+            alive: false,
+            jobs: jobs.clone(),
+            last_errors: &[],
+            indexer: None,
+        };
+        let v = status_json(parts);
         assert_eq!(v["total"], 3);
         assert_eq!(v["pending_batches"], 3);
         assert_eq!(v["crawl"]["alive"], false);
@@ -3424,11 +3466,22 @@ mod tests {
             "auto-ingest: boom".to_string(),
             "fts-refresh: e1".to_string(),
         ];
-        let v = status_json(&stats, 0, 0, crawl, true, jobs, &errs);
+        let v = status_json(StatusParts {
+            stats: &stats,
+            staged: 0,
+            quarantined: 0,
+            crawl,
+            alive: true,
+            jobs,
+            last_errors: &errs,
+            indexer: None,
+        });
         assert_eq!(v["last_errors"], json!(errs));
         assert_eq!(v["crawl"]["alive"], true);
         // nothing else pending + done state → still no hint, only the errors
         assert!(v.get("hint").is_none(), "got: {v}");
+        // int-ahed10#ac4: no heartbeat on disk, no `indexer` key at all
+        assert!(v.get("indexer").is_none(), "got: {v}");
     }
 
     #[test]
