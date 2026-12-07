@@ -495,7 +495,7 @@ fn refresh_fts_if_crawl_settled(index: &bite_index::EntityIndex) {
 /// writer lock so the optimize serializes against concurrent ingests —
 /// Busy just means another writer (another process, or this server's own
 /// `ingest_pending`) owns the table right now and will get its own chance.
-fn refresh_fts_after_settled_crawl(index: &bite_index::EntityIndex) {
+pub(crate) fn refresh_fts_after_settled_crawl(index: &bite_index::EntityIndex) {
     if !fts_refresh_pending() {
         return;
     }
@@ -564,7 +564,7 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
 
 /// Top-level batch files — the ONLY ones auto-ingest reads (`ingest_staged`
 /// scans the staging dir's top level; `quarantine/` is never ingested).
-fn staged_batches() -> usize {
+pub(crate) fn staged_batches() -> usize {
     staged_batch_count_in(&staging())
 }
 
@@ -907,13 +907,13 @@ fn crawl_running_cached() -> bool {
     live_crawler_pid_cached().is_some()
 }
 
-fn crawl_running() -> bool {
+pub(crate) fn crawl_running() -> bool {
     live_crawler_pid().is_some()
 }
 
 /// Spawn the detached crawler. Safe to call when one already runs (returns
 /// already_running).
-fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
+pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     let bin = crawl_binary()?;
     if crawl_running() {
         return Ok(json!({ "already_running": true, "pid": crawl_pid() }));
