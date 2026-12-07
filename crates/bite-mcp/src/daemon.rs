@@ -8,6 +8,7 @@
 //! that drives them, `bite daemon run`, arrives with a later task of this
 //! slice; until then `bite index status` is the module's one caller.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Gap between ticks.
@@ -366,8 +367,88 @@ pub fn daemon_alive_cached(beat: &Heartbeat) -> bool {
     .is_some()
 }
 
+/// Set by the signal handler. Every wait and every step of a tick looks
+/// at it; nothing else is safe to do from a handler.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// The longest a wait sleeps before looking at the stop flag again.
+const WAIT_SLICE_MS: u64 = 100;
+
+#[allow(dead_code)] // registered by `install_signal_handlers`, a later task of the slice calls
+extern "C" fn on_signal(_signal: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Has a stop been asked for?
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn stopped() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// SIGTERM and SIGINT ask the daemon to stop.
+#[allow(dead_code)] // called by the run loop, a later task of the slice adds
+pub fn install_signal_handlers() {
+    // SAFETY: `signal` changes what two signals do and touches nothing
+    // else; the handler only stores to an atomic.
+    unsafe {
+        let handler: extern "C" fn(libc::c_int) = on_signal;
+        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
+    }
+}
+
+/// Sleep `ms` in slices. True the moment a stop is asked for.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn sleep_unstopped(ms: u64) -> bool {
+    let mut left = ms;
+    while left > 0 && !stopped() {
+        let slice = left.min(WAIT_SLICE_MS);
+        std::thread::sleep(std::time::Duration::from_millis(slice));
+        left -= slice;
+    }
+    stopped()
+}
+
+/// How a `wait_until` ended.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// `ready` held.
+    Satisfied,
+    /// The wait ran out first.
+    TimedOut,
+    /// A stop was asked for.
+    Stopped,
+}
+
+/// Look at `ready` every `step_ms` for up to `max_ms`, leaving at once
+/// when a stop is asked for. `ready` is looked at first, so a condition
+/// that already holds wins over a stop.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn wait_until(ready: impl Fn() -> bool, max_ms: u64, step_ms: u64) -> WaitOutcome {
+    let mut waited_ms = 0;
+    loop {
+        if ready() {
+            return WaitOutcome::Satisfied;
+        }
+        if stopped() {
+            return WaitOutcome::Stopped;
+        }
+        if waited_ms >= max_ms {
+            return WaitOutcome::TimedOut;
+        }
+        let slice = step_ms.min(max_ms - waited_ms);
+        if sleep_unstopped(slice) {
+            return WaitOutcome::Stopped;
+        }
+        waited_ms += slice;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     const MIN: i64 = 60_000;
@@ -1199,5 +1280,48 @@ mod tests {
         assert_eq!(live_daemon_pid_from(&PS_CANDIDATES, &always, 4242), None);
         // a pid that was never one is refused before any probe
         assert_eq!(live_daemon_pid_from(&["/nonexistent/ps"], &always, 0), None);
+    }
+
+    /// Puts the stop flag back for the other tests, panic or not.
+    struct Unstopped;
+
+    impl Drop for Unstopped {
+        fn drop(&mut self) {
+            STOP.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// int-ahed10#ac5: a stop ends every sleep and every wait at once. The
+    /// tests that touch the flag run in this one function, so none of them
+    /// sees another's stop.
+    #[test]
+    fn a_stop_ends_every_wait_at_once() {
+        let _unstopped = Unstopped;
+        STOP.store(false, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert_eq!(wait_until(|| true, 60_000, 250), WaitOutcome::Satisfied);
+        assert_eq!(wait_until(|| false, 120, 50), WaitOutcome::TimedOut);
+        assert!(!sleep_unstopped(30));
+        assert_eq!(wait_until(|| false, 0, 50), WaitOutcome::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        STOP.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert!(sleep_unstopped(3_600_000));
+        assert_eq!(wait_until(|| false, 3_600_000, 250), WaitOutcome::Stopped);
+        assert_eq!(wait_until(|| true, 60_000, 250), WaitOutcome::Satisfied);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// int-ahed10#ac5: a wait that outlives its crawl is cut short at the
+    /// bound, not a slice later.
+    #[test]
+    fn wait_until_stops_at_its_bound() {
+        let _unstopped = Unstopped;
+        STOP.store(false, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert_eq!(wait_until(|| false, 300, 250), WaitOutcome::TimedOut);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_millis(2_000));
     }
 }
