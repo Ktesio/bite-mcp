@@ -18,7 +18,7 @@ repository.workspace = true
 # Arrow types come from the `lancedb::arrow` re-export — never declare direct
 # arrow-array/arrow-schema deps here; a mismatched direct version splits the
 # crate graph and the store stops compiling (lancedb/lancedb#3575).
-lancedb = "0.41"
+lancedb = "0.42"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
