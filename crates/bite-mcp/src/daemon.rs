@@ -374,9 +374,19 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// The longest a wait sleeps before looking at the stop flag again.
 const WAIT_SLICE_MS: u64 = 100;
 
-#[allow(dead_code)] // registered by `install_signal_handlers`, a later task of the slice calls
-extern "C" fn on_signal(_signal: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+// Registered by `install_signal_handlers`, which a later task of the
+// slice calls.
+extern "C" fn on_signal(signal: libc::c_int) {
+    if STOP.swap(true, Ordering::SeqCst) {
+        // Asked for twice: the first ask is not being honoured quickly
+        // enough (a long step holds the tick). Put the default back and
+        // take the signal again, so a wedged daemon can still be ended.
+        // SAFETY: `signal` and `raise` are async-signal-safe.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
 }
 
 /// Has a stop been asked for?
@@ -385,19 +395,40 @@ pub fn stopped() -> bool {
     STOP.load(Ordering::SeqCst)
 }
 
-/// SIGTERM and SIGINT ask the daemon to stop.
+/// SIGTERM and SIGINT ask the daemon to stop. Fails only when the system
+/// refuses a handler; the process then keeps the default disposition and
+/// dies on the signal, the safe way to fail.
+///
+/// The handlers are installed with `SA_RESTART`, on purpose: a long system
+/// call a tick is in resumes after the signal instead of failing with
+/// `EINTR`, which the writes and ingests of a tick rely on. The C
+/// library's `signal` leaves that flag to the platform (glibc restarts,
+/// Darwin's does not), so this says it itself.
 #[allow(dead_code)] // called by the run loop, a later task of the slice adds
-pub fn install_signal_handlers() {
-    // SAFETY: `signal` changes what two signals do and touches nothing
-    // else; the handler only stores to an atomic.
+pub fn install_signal_handlers() -> std::io::Result<()> {
+    // SAFETY: a zeroed `sigaction` means no flags and an empty mask; every
+    // field is then set. `sigaction` changes what two signals do and
+    // touches nothing else; -1 is the checked failure path. The handler
+    // only touches an atomic and, when asked twice, async-signal-safe
+    // calls.
     unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
         let handler: extern "C" fn(libc::c_int) = on_signal;
-        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
+        action.sa_sigaction = handler as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
     }
+    Ok(())
 }
 
-/// Sleep `ms` in slices. True the moment a stop is asked for.
+/// Sleep `ms` in slices of at most `WAIT_SLICE_MS`, so a stop asked for
+/// during one slice is seen at its end. True when a stop has been asked
+/// for.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn sleep_unstopped(ms: u64) -> bool {
     let mut left = ms;
@@ -415,18 +446,20 @@ pub fn sleep_unstopped(ms: u64) -> bool {
 pub enum WaitOutcome {
     /// `ready` held.
     Satisfied,
-    /// The wait ran out first.
+    /// The sleep budget ran out first.
     TimedOut,
     /// A stop was asked for.
     Stopped,
 }
 
-/// Look at `ready` every `step_ms` for up to `max_ms`, leaving at once
-/// when a stop is asked for. `ready` is looked at first, so a condition
-/// that already holds wins over a stop.
+/// Look at `ready` every `step_ms` for up to `max_ms` of sleeping, leaving
+/// within one slice of a stop. `ready` is looked at first, so a condition
+/// that already holds wins over a stop. The bound counts sleeping, not
+/// the time `ready` itself takes.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn wait_until(ready: impl Fn() -> bool, max_ms: u64, step_ms: u64) -> WaitOutcome {
-    let mut waited_ms = 0;
+    let step_ms = step_ms.max(1);
+    let mut slept_ms = 0;
     loop {
         if ready() {
             return WaitOutcome::Satisfied;
@@ -434,21 +467,19 @@ pub fn wait_until(ready: impl Fn() -> bool, max_ms: u64, step_ms: u64) -> WaitOu
         if stopped() {
             return WaitOutcome::Stopped;
         }
-        if waited_ms >= max_ms {
+        if slept_ms >= max_ms {
             return WaitOutcome::TimedOut;
         }
-        let slice = step_ms.min(max_ms - waited_ms);
+        let slice = step_ms.min(max_ms - slept_ms);
         if sleep_unstopped(slice) {
             return WaitOutcome::Stopped;
         }
-        waited_ms += slice;
+        slept_ms += slice;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use super::*;
 
     const MIN: i64 = 60_000;
@@ -1291,37 +1322,102 @@ mod tests {
         }
     }
 
-    /// int-ahed10#ac5: a stop ends every sleep and every wait at once. The
-    /// tests that touch the flag run in this one function, so none of them
-    /// sees another's stop.
+    /// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or
+    /// SIGINT, also mid-tick. The waits a tick is built from end within one
+    /// slice of a stop, and no other way. Every test that touches the flag
+    /// is this one function, so none sees another's stop.
     #[test]
-    fn a_stop_ends_every_wait_at_once() {
+    fn a_stop_ends_every_wait_within_one_slice() {
         let _unstopped = Unstopped;
         STOP.store(false, Ordering::SeqCst);
         let started = std::time::Instant::now();
         assert_eq!(wait_until(|| true, 60_000, 250), WaitOutcome::Satisfied);
         assert_eq!(wait_until(|| false, 120, 50), WaitOutcome::TimedOut);
-        assert!(!sleep_unstopped(30));
         assert_eq!(wait_until(|| false, 0, 50), WaitOutcome::TimedOut);
+        assert!(!sleep_unstopped(30));
+        // The bound is kept when the step does not divide it: 300 ms of
+        // sleep, so not the 500 full steps would take.
+        let bound = std::time::Instant::now();
+        assert_eq!(wait_until(|| false, 300, 250), WaitOutcome::TimedOut);
+        assert!(bound.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(
+            bound.elapsed() < std::time::Duration::from_millis(450),
+            "overslept its bound: {:?}",
+            bound.elapsed()
+        );
+        // A step of zero would spin: it is treated as one millisecond.
+        assert_eq!(wait_until(|| false, 20, 0), WaitOutcome::TimedOut);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
-        STOP.store(true, Ordering::SeqCst);
-        let started = std::time::Instant::now();
+        // A stop asked for while a long sleep is under way ends it at the
+        // next slice: that loop is what sees a stop mid-tick.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            STOP.store(true, Ordering::SeqCst);
+        });
+        let during = std::time::Instant::now();
         assert!(sleep_unstopped(3_600_000));
+        assert!(during.elapsed() >= std::time::Duration::from_millis(50));
+        assert!(
+            during.elapsed() < std::time::Duration::from_millis(2_000),
+            "a stop mid-sleep was not seen within the slices: {:?}",
+            during.elapsed()
+        );
+
+        // With the flag already set nothing waits at all.
+        let at_once = std::time::Instant::now();
         assert_eq!(wait_until(|| false, 3_600_000, 250), WaitOutcome::Stopped);
         assert_eq!(wait_until(|| true, 60_000, 250), WaitOutcome::Satisfied);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(at_once.elapsed() < std::time::Duration::from_millis(900));
     }
 
-    /// int-ahed10#ac5: a wait that outlives its crawl is cut short at the
-    /// bound, not a slice later.
+    /// The handler itself, in a forked child so the test binary's own
+    /// dispositions are left alone: one SIGTERM sets the flag and the process
+    /// carries on; a second one, with the flag already set, ends it the
+    /// default way, so a wedged daemon can still be stopped.
     #[test]
-    fn wait_until_stops_at_its_bound() {
-        let _unstopped = Unstopped;
-        STOP.store(false, Ordering::SeqCst);
-        let started = std::time::Instant::now();
-        assert_eq!(wait_until(|| false, 300, 250), WaitOutcome::TimedOut);
-        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
-        assert!(started.elapsed() < std::time::Duration::from_millis(2_000));
+    fn one_signal_sets_the_flag_and_a_second_one_ends_the_process() {
+        // SAFETY: between `fork` and `_exit` the child touches an atomic and
+        // calls `signal`, `raise` and `_exit` only.
+        unsafe {
+            let first = libc::fork();
+            assert!(first >= 0, "fork");
+            if first == 0 {
+                STOP.store(false, Ordering::SeqCst);
+                if install_signal_handlers().is_err() {
+                    libc::_exit(3);
+                }
+                libc::raise(libc::SIGTERM);
+                libc::_exit(if stopped() { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(first, &mut status, 0), first);
+            assert!(
+                libc::WIFEXITED(status),
+                "the child carried on past one signal: {status}"
+            );
+            assert_eq!(libc::WEXITSTATUS(status), 0, "and saw the stop");
+
+            let second = libc::fork();
+            assert!(second >= 0, "fork");
+            if second == 0 {
+                STOP.store(false, Ordering::SeqCst);
+                if install_signal_handlers().is_err() {
+                    libc::_exit(3);
+                }
+                libc::raise(libc::SIGTERM);
+                libc::raise(libc::SIGTERM);
+                libc::_exit(2);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(second, &mut status, 0), second);
+            assert!(
+                libc::WIFSIGNALED(status),
+                "the second signal must end the child the default way: {status}"
+            );
+            assert_eq!(libc::WTERMSIG(status), libc::SIGTERM);
+        }
+        // the child set the flag in its own copy; this process is unstopped
+        assert!(!stopped());
     }
 }
