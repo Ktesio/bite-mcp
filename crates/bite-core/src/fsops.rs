@@ -117,12 +117,16 @@ pub fn enforce_private_data_dir(data_dir: &Path) -> io::Result<()> {
     // is written through `write_private` too; the sweep repairs a marker
     // left behind by a build that wrote it with plain `std::fs::write`
     // (0644 under the usual umask).
+    // indexer-state.json is the indexer daemon's heartbeat (see
+    // `bite daemon run`), written through `write_private` like the two
+    // above, and it can drift the same way.
     // `tighten_file` is a no-op while a file does not exist (fresh
     // installs, or before the first keyed `mail_send` writes the ledger).
     tighten_file(&data_dir.join("crawl-state.json")).ok();
     tighten_file(&data_dir.join("purge-scopes.json")).ok();
     tighten_file(&data_dir.join("idempotency-ledger.json")).ok();
     tighten_file(&data_dir.join("fts-refresh.json")).ok();
+    tighten_file(&data_dir.join("indexer-state.json")).ok();
     tighten_dir(&data_dir.join("index.lance")).ok();
     // batches/ itself (the old code tightened only its files — a dir created
     // by the Swift crawler with FileManager defaults stayed 0755), every
@@ -173,6 +177,7 @@ pub fn private_report(data_dir: &Path) -> Vec<(std::path::PathBuf, bool, bool)> 
     check(&data_dir.join("bin").join("bite-helper"), false);
     check(&data_dir.join("index.lance"), true);
     check(&data_dir.join("batches"), true);
+    check(&data_dir.join("indexer-state.json"), false);
     report
 }
 
@@ -271,11 +276,13 @@ mod tests {
         std::fs::write(dir.join("purge-scopes.json"), b"{}").unwrap();
         std::fs::write(dir.join("idempotency-ledger.json"), b"{}").unwrap();
         std::fs::write(dir.join("fts-refresh.json"), b"{}").unwrap();
+        std::fs::write(dir.join("indexer-state.json"), b"{}").unwrap();
         for name in [
             "crawl-state.json",
             "purge-scopes.json",
             "idempotency-ledger.json",
             "fts-refresh.json",
+            "indexer-state.json",
         ] {
             std::fs::set_permissions(dir.join(name), Permissions::from_mode(0o644)).unwrap();
         }
@@ -321,6 +328,11 @@ mod tests {
             mode(&dir.join("fts-refresh.json")),
             0o600,
             "fts-refresh.json"
+        );
+        assert_eq!(
+            mode(&dir.join("indexer-state.json")),
+            0o600,
+            "indexer-state.json"
         );
     }
 

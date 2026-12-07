@@ -4,8 +4,11 @@
 //! `index rebuild` does, ingests staged batches and writes a heartbeat.
 //!
 //! Everything that decides is a pure function of what a tick read, so the
-//! rules are table-tested with no process, clock or data dir. Until the
-//! run loop wires this module into the CLI, only tests reach it.
+//! rules are table-tested with no process, clock or data dir. The loop
+//! that drives them, `bite daemon run`, arrives with a later task of this
+//! slice; until then `bite index status` is the module's one caller.
+
+use std::sync::Mutex;
 
 /// Gap between ticks.
 #[allow(dead_code)] // read by the run loop, which a later task of the slice adds
@@ -57,9 +60,10 @@ pub struct TickInput<'a> {
     pub failure_backoff_ms: u64,
     /// Top-level staged batches waiting for ingest.
     pub staged: usize,
-    /// When this process last started a crawl, if it did. A worker that
-    /// dies before writing any state leaves the crawl state untouched, so
-    /// only the starter remembers the attempt.
+    /// When this process last started a crawl, if it did: its own memory,
+    /// or the stamp the heartbeat before it left. A worker that dies
+    /// before writing any state leaves the crawl state untouched, so the
+    /// attempt is remembered somewhere else than there.
     pub last_spawn_ms: Option<u64>,
 }
 
@@ -182,6 +186,11 @@ pub enum Action {
     Waited,
     /// Nothing to do.
     None,
+    /// An action this build does not know, written by a newer daemon.
+    /// Read in place, so an upgrade never hides the heartbeat from an
+    /// older reader.
+    #[serde(other)]
+    Other,
 }
 
 /// The last tick, as `bite index status` reads it.
@@ -194,18 +203,11 @@ pub struct Heartbeat {
     pub version: String,
     /// When a daemon last started a crawl, as far as this heartbeat knows.
     /// A worker that dies before writing any state leaves no other trace
-    /// of the attempt, so the next process reads it back from here.
+    /// of the attempt, so the next daemon reads it back from here.
     pub crawl_started_ms: Option<u64>,
     /// What the tick did: the crawl pid, the ingest numbers, or the error.
+    #[serde(default)]
     pub detail: serde_json::Value,
-}
-
-#[allow(dead_code)] // read by the run loop, a later task of the slice adds
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 pub fn heartbeat_path() -> std::path::PathBuf {
@@ -213,7 +215,9 @@ pub fn heartbeat_path() -> std::path::PathBuf {
 }
 
 /// Replace the heartbeat so a reader or a kill never sees a half-written
-/// file: a 0600 sibling, synced, then renamed over the destination.
+/// file: through `write_private`, which writes a unique 0600 temporary in
+/// the same directory, syncs it and renames it over the destination, and
+/// removes the temporary when anything fails.
 #[allow(dead_code)] // written by the run loop, a later task of the slice adds
 pub fn write_heartbeat(beat: &Heartbeat) -> std::io::Result<()> {
     write_heartbeat_to(&heartbeat_path(), beat)
@@ -221,26 +225,8 @@ pub fn write_heartbeat(beat: &Heartbeat) -> std::io::Result<()> {
 
 /// `write_heartbeat` into any path, so the write itself is testable
 /// without the data dir.
-#[cfg_attr(not(test), allow(dead_code))]
 fn write_heartbeat_to(path: &std::path::Path, beat: &Heartbeat) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(serde_json::to_string(beat)?.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    bite_core::fsops::write_private(path, &serde_json::to_vec(beat)?)
 }
 
 /// The heartbeat at `path`, when there is a readable one.
@@ -248,8 +234,18 @@ pub fn read_heartbeat(path: &std::path::Path) -> Option<Heartbeat> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// The crawl-start stamp a daemon may inherit from `beat`. One the clock
+/// has left behind, from a clock that was ahead when the crawl started,
+/// would hold every later daemon off a crawl until the clock passed it:
+/// further than one interval ahead of now it counts as nothing recorded.
+#[cfg_attr(not(test), allow(dead_code))] // read by the run loop, a later task of the slice adds
+pub fn trusted_crawl_started(beat: &Heartbeat, now_ms: u64) -> Option<u64> {
+    beat.crawl_started_ms
+        .filter(|started| *started <= now_ms.saturating_add(CRAWL_DUE_MS))
+}
+
 /// The one word for what a tick did, the heaviest first.
-#[cfg_attr(not(test), allow(dead_code))] // named by the run loop, a later task of the slice
+#[cfg_attr(not(test), allow(dead_code))] // named by the run loop, a later task of the slice adds
 pub fn action_of(crawl_started: bool, batches_ingested: usize, crawler_alive: bool) -> Action {
     if crawl_started {
         Action::Spawned
@@ -264,51 +260,110 @@ pub fn action_of(crawl_started: bool, batches_ingested: usize, crawler_alive: bo
 
 /// `indexer` for `bite index status`: the heartbeat's fields, its age and
 /// whether the daemon that wrote it is still up. Pure; the caller probes.
+/// Every key is always there, so a reader sees one shape.
 pub fn indexer_json(beat: &Heartbeat, alive: bool, now_ms: u64) -> serde_json::Value {
     use serde_json::json;
 
-    let mut out = json!({
+    json!({
         "last_tick_ms": beat.last_tick_ms,
         "age_ms": now_ms.saturating_sub(beat.last_tick_ms),
         "action": beat.action,
         "pid": beat.pid,
         "version": beat.version,
         "crawl_started_ms": beat.crawl_started_ms,
+        "detail": beat.detail,
         "alive": alive,
-    });
-    if !beat.detail.is_null() {
-        out["detail"] = beat.detail.clone();
-    }
-    out
+    })
 }
 
-/// Does this `ps -o command=` line belong to the indexer? The line is the
-/// bite binary's path followed by its arguments. An MCP server runs the
-/// same binary, so both words must appear among the arguments.
-pub fn daemon_command_line(ps_line: &str) -> bool {
-    let args: Vec<&str> = ps_line.split_whitespace().skip(1).collect();
-    args.contains(&"daemon") && args.contains(&"run")
+/// Is this `ps -o comm=` line the bite binary? The line is the
+/// executable's path; only its last component counts, so a path with
+/// spaces in it cannot mislead.
+pub fn executable_is_bite(comm_line: &str) -> bool {
+    comm_line.trim().rsplit('/').next() == Some("bite")
+}
+
+/// Do these two `ps` lines belong to the indexer: the bite binary, with
+/// `daemon run` as two adjacent arguments? An MCP server runs the same
+/// binary, another program's `daemon run` is not this one, and the words
+/// apart (`run --bin daemon`) do not count either.
+pub fn is_indexer_command(comm_line: &str, args_line: &str) -> bool {
+    if !executable_is_bite(comm_line) {
+        return false;
+    }
+    args_line
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .windows(2)
+        .any(|pair| pair == ["daemon", "run"])
 }
 
 /// Absolute `ps` candidates, in preference order: never PATH, the same
 /// hardening as the crawl liveness probe.
 const PS_CANDIDATES: [&str; 2] = ["/bin/ps", "/usr/bin/ps"];
 
-/// Is the daemon process that wrote `pid` still up? Fails safe (true)
-/// when no probe could run, as the crawl probe does.
+/// How long a daemon-alive verdict is reused on read paths. The crawl
+/// probe's five seconds, for the same reason: status is polled.
+const DAEMON_LIVENESS_TTL_MS: u64 = 5_000;
+
+static DAEMON_LIVENESS_CACHE: Mutex<Option<crate::index::LivenessHit>> = Mutex::new(None);
+
+/// Is the daemon process that wrote `pid` still up, and a `bite daemon
+/// run`? Fails safe (true) when no probe could run, as the crawl probe
+/// does. Uncached: read paths go through `daemon_alive_cached`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn daemon_alive(pid: u32) -> bool {
-    if !crate::index::pid_alive(pid as i32) {
-        return false;
+    live_daemon_pid(pid).is_some()
+}
+
+fn live_daemon_pid(pid: u32) -> Option<i32> {
+    live_daemon_pid_from(&PS_CANDIDATES, &crate::index::pid_alive, pid)
+}
+
+/// `daemon_alive` as the cached verdict takes it: the pid when it is a
+/// live indexer, else None. A pid read from disk, so only a real one
+/// reaches the probe (`kill -0` on 0 asks about the caller's own process
+/// group). When no `ps` candidate could run the answer is the safe one,
+/// alive.
+fn live_daemon_pid_from(
+    ps_candidates: &[&str],
+    pid_alive: &dyn Fn(i32) -> bool,
+    pid: u32,
+) -> Option<i32> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    if !pid_alive(pid) {
+        return None;
     }
-    for ps in PS_CANDIDATES {
-        if let Ok(out) = std::process::Command::new(ps)
-            .args(["-o", "command=", "-p", &pid.to_string()])
+    let read = |ps: &str, column: &str| {
+        std::process::Command::new(ps)
+            .args(["-o", column, "-p", &pid.to_string()])
             .output()
-        {
-            return daemon_command_line(&String::from_utf8_lossy(&out.stdout));
-        }
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    for ps in ps_candidates {
+        let (Some(comm), Some(args)) = (read(ps, "comm="), read(ps, "args=")) else {
+            continue;
+        };
+        return is_indexer_command(&comm, &args).then_some(pid);
     }
-    true
+    Some(pid)
+}
+
+/// Is the daemon that wrote `beat` still up? Cached the way the crawl
+/// probe is: the verdict is keyed on the heartbeat it was computed from,
+/// so a new tick (a new stamp or pid) is probed at once, and only an
+/// alive verdict is kept, so a daemon that died stops being reported
+/// alive within one TTL.
+pub fn daemon_alive_cached(beat: &Heartbeat) -> bool {
+    crate::index::cached_alive_verdict(
+        &DAEMON_LIVENESS_CACHE,
+        &format!("{}:{}", beat.last_tick_ms, beat.pid),
+        crate::index::now_ms(),
+        DAEMON_LIVENESS_TTL_MS,
+        &mut || live_daemon_pid(beat.pid),
+    )
+    .is_some()
 }
 
 #[cfg(test)]
@@ -918,8 +973,8 @@ mod tests {
         }
     }
 
-    /// int-ahed10#ac4: each tick's heartbeat names one action, and what it
-    /// holds is what `bite index status` shows under `indexer`.
+    /// The heartbeat's one word for what a tick did, the heaviest first,
+    /// and what each prints as.
     #[test]
     fn action_names_the_heaviest_thing_a_tick_did() {
         for (started, batches, alive, want) in [
@@ -932,12 +987,22 @@ mod tests {
         ] {
             assert_eq!(action_of(started, batches, alive), want);
         }
-        assert_eq!(serde_json::to_value(Action::Spawned).unwrap(), "spawned");
-        assert_eq!(serde_json::to_value(Action::None).unwrap(), "none");
+        for (action, text) in [
+            (Action::Spawned, "spawned"),
+            (Action::Ingested, "ingested"),
+            (Action::Waited, "waited"),
+            (Action::None, "none"),
+        ] {
+            assert_eq!(serde_json::to_value(action).unwrap(), text);
+        }
     }
 
-    /// int-ahed10#ac4: each tick writes a heartbeat in the data dir, and
-    /// the file is never seen half-written.
+    /// int-ahed10#ac4: a tick's heartbeat is a file with the tick's time
+    /// and action, and `bite index status` shows it under `indexer`. This
+    /// pins the file itself: written whole and private, read back as
+    /// written, a failed write leaving what was there and no temporary.
+    /// That a tick writes it where `heartbeat_path` says is pinned end to
+    /// end in tests/daemon.rs.
     #[test]
     fn heartbeat_is_replaced_whole_and_private() {
         let dir = tempfile::Builder::new()
@@ -957,14 +1022,45 @@ mod tests {
 
         assert_eq!(read_heartbeat(&path).as_ref(), Some(&second));
         assert_eq!(second.crawl_started_ms, Some(4_000));
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        let left: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, ["indexer-state.json"], "no temporary left behind");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let names = |dir: &std::path::Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(dir.path()),
+            ["indexer-state.json"],
+            "no temporary left behind"
+        );
+
+        // A write that cannot finish leaves what was there, and nothing else.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_heartbeat_to(&blocked, &first).is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(names(dir.path()), ["blocked", "indexer-state.json"]);
+
+        // A heartbeat from a newer daemon, with an action this build does
+        // not know and no detail, still reads: the rest is shown as written.
+        std::fs::write(
+            &path,
+            br#"{"last_tick_ms":9,"action":"teleported","pid":1,"version":"9.0.0","crawl_started_ms":null}"#,
+        )
+        .unwrap();
+        let newer = read_heartbeat(&path).expect("an unknown action is not an unreadable file");
+        assert_eq!(newer.action, Action::Other);
+        assert_eq!(newer.version, "9.0.0");
+        assert!(newer.detail.is_null());
+        assert_eq!(indexer_json(&newer, false, 9)["action"], "other");
+
         std::fs::write(&path, b"{not json").unwrap();
         assert!(
             read_heartbeat(&path).is_none(),
@@ -972,8 +1068,30 @@ mod tests {
         );
     }
 
+    /// A daemon inherits a crawl-start stamp from the heartbeat it found,
+    /// unless the clock has left that stamp behind.
+    #[test]
+    fn an_inherited_start_the_clock_left_behind_is_dropped() {
+        let mut b = beat(Action::None, serde_json::Value::Null);
+        b.crawl_started_ms = Some(2 * CRAWL_DUE_MS);
+        assert_eq!(
+            trusted_crawl_started(&b, 3 * CRAWL_DUE_MS),
+            Some(2 * CRAWL_DUE_MS)
+        );
+        // exactly one interval ahead: kept, the clock may have stepped
+        assert_eq!(
+            trusted_crawl_started(&b, CRAWL_DUE_MS),
+            Some(2 * CRAWL_DUE_MS)
+        );
+        // further: written by a clock that was ahead
+        assert_eq!(trusted_crawl_started(&b, CRAWL_DUE_MS - 1), None);
+        b.crawl_started_ms = None;
+        assert_eq!(trusted_crawl_started(&b, 3 * CRAWL_DUE_MS), None);
+    }
+
     /// int-ahed10#ac4: `indexer` in `bite index status` carries the
-    /// heartbeat's fields, its age and whether that daemon is alive.
+    /// heartbeat's fields, its age and whether that daemon is alive, and
+    /// always the same keys.
     #[test]
     fn indexer_json_carries_the_heartbeat_and_its_age() {
         let b = beat(Action::Waited, serde_json::json!({ "crawl_pid": 9 }));
@@ -988,35 +1106,98 @@ mod tests {
         assert_eq!(v["detail"], serde_json::json!({ "crawl_pid": 9 }));
         // a clock that stepped back never shows a negative age
         assert_eq!(indexer_json(&b, false, 4_000)["age_ms"], 0);
-        // no detail: no key. A daemon that never started a crawl: null,
-        // not a missing key, so readers see one shape.
-        let mut never_started = beat(Action::None, serde_json::Value::Null);
-        never_started.crawl_started_ms = None;
-        let bare = indexer_json(&never_started, false, 5_000);
-        assert!(bare.get("detail").is_none(), "got: {bare}");
-        assert_eq!(bare.as_object().unwrap().len(), 7);
+        // nothing done and nothing started: the same keys, null where
+        // there is nothing, so a reader sees one shape
+        let mut bare = beat(Action::None, serde_json::Value::Null);
+        bare.crawl_started_ms = None;
+        let bare = indexer_json(&bare, false, 5_000);
+        assert_eq!(bare.as_object().unwrap().len(), 8);
         assert!(bare["crawl_started_ms"].is_null());
+        assert!(bare["detail"].is_null());
     }
 
-    /// int-ahed10#ac4: only a `bite daemon run` command line counts as the
-    /// indexer; the same binary running an MCP server does not.
+    /// Only the bite binary with `daemon run` as two adjacent arguments
+    /// is the indexer: the executable is read from its path's last
+    /// component, and another program's `daemon run` is not this one.
     #[test]
-    fn daemon_command_line_needs_both_words_as_arguments() {
-        for (line, want) in [
-            ("/Users/x/.cargo/bin/bite daemon run", true),
+    fn only_bite_daemon_run_is_the_indexer() {
+        let bite = "/Users/x/.cargo/bin/bite";
+        for (comm, args, want) in [
+            (bite, "/Users/x/.cargo/bin/bite daemon run", true),
             (
+                bite,
                 "/Users/x/.cargo/bin/bite daemon run --interval-secs 30",
                 true,
             ),
-            ("bite daemon run", true),
-            ("/Applications/My App/bite daemon run", true),
-            ("/Users/x/.cargo/bin/bite mcp", false),
-            ("/Users/x/.cargo/bin/bite daemon status", false),
-            ("/opt/run/bite mcp", false),
-            ("/Users/x/daemon/bin/bite index status", false),
-            ("", false),
+            (
+                "/Applications/My App/bite",
+                "/Applications/My App/bite daemon run",
+                true,
+            ),
+            ("bite", "bite daemon run", true),
+            (bite, "/Users/x/.cargo/bin/bite mcp", false),
+            (bite, "/Users/x/.cargo/bin/bite daemon status", false),
+            (bite, "/Users/x/.cargo/bin/bite index run", false),
+            (bite, "/Users/x/.cargo/bin/bite run daemon", false),
+            (
+                "/target/debug/bite-crawl",
+                "/target/debug/bite-crawl --crawl-worker",
+                false,
+            ),
+            ("/usr/bin/docker", "docker run --name daemon foo", false),
+            ("/usr/bin/docker", "docker daemon run", false),
+            ("/usr/bin/vim", "vim daemon run", false),
+            ("/usr/bin/cargo", "cargo run --bin daemon", false),
+            ("", "", false),
         ] {
-            assert_eq!(daemon_command_line(line), want, "{line:?}");
+            assert_eq!(is_indexer_command(comm, args), want, "{comm} | {args}");
         }
+    }
+
+    /// The alive probe looks at the process behind the pid, not only at
+    /// whether the pid is taken: a live process that is not the indexer,
+    /// a pid that died, and a pid that was never one are all not alive.
+    #[test]
+    fn daemon_alive_sees_the_process_behind_the_pid() {
+        // This test binary is alive, and is not `bite daemon run`.
+        assert!(!daemon_alive(std::process::id()));
+        assert!(!daemon_alive(0));
+        assert!(!daemon_alive(u32::MAX));
+        assert!(!daemon_alive(i32::MAX as u32 + 1));
+
+        let mut sleep = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = sleep.id();
+        assert!(!daemon_alive(pid), "a live process that is not the indexer");
+        sleep.kill().expect("kill sleep");
+        sleep.wait().expect("reap sleep");
+        assert!(!daemon_alive(pid), "a pid that died");
+    }
+
+    /// The probe's pieces without a process: a dead pid is never the
+    /// indexer whatever the command line would say, and when no `ps`
+    /// candidate can run the answer is the safe one, alive (a recorded
+    /// decision), while a `ps` that ran and said no is a no.
+    #[test]
+    fn alive_probe_fails_safe_only_when_nothing_ran() {
+        let never = |_| false;
+        let always = |_| true;
+        // dead: no probe is even started
+        assert_eq!(
+            live_daemon_pid_from(&["/nonexistent/ps"], &never, 4242),
+            None
+        );
+        // alive, but no ps could run: fail safe
+        assert_eq!(
+            live_daemon_pid_from(&["/nonexistent/ps", "/also/missing/ps"], &always, 4242),
+            Some(4242)
+        );
+        // alive, a ps that says no: not the indexer
+        assert_eq!(live_daemon_pid_from(&PS_CANDIDATES, &always, 4242), None);
+        // a pid that was never one is refused before any probe
+        assert_eq!(live_daemon_pid_from(&["/nonexistent/ps"], &always, 0), None);
     }
 }

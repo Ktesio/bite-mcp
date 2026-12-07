@@ -32,10 +32,10 @@ const CRAWLER_LIVENESS_TTL_MS: u64 = 5_000;
 /// A cached alive verdict: the pidfile TEXT it was computed from (a
 /// rewritten pidfile means a new worker — the cache must miss), the pid it
 /// vouches for, and when it was taken.
-struct LivenessHit {
-    key: String,
-    pid: i32,
-    at_ms: u64,
+pub(crate) struct LivenessHit {
+    pub(crate) key: String,
+    pub(crate) pid: i32,
+    pub(crate) at_ms: u64,
 }
 
 static LIVENESS_CACHE: Mutex<Option<LivenessHit>> = Mutex::new(None);
@@ -109,7 +109,7 @@ fn staging() -> std::path::PathBuf {
     bite_core::config::data_dir().join("batches")
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -626,7 +626,7 @@ pub fn status() -> Result<Value, BiteError> {
         // The indexer's last tick, when a daemon ever wrote one. Only
         // then, so healthy output stays key-stable.
         let indexer = crate::daemon::read_heartbeat(&crate::daemon::heartbeat_path()).map(|beat| {
-            crate::daemon::indexer_json(&beat, crate::daemon::daemon_alive(beat.pid), now_ms())
+            crate::daemon::indexer_json(&beat, crate::daemon::daemon_alive_cached(&beat), now_ms())
         });
         let mut out = status_json(StatusParts {
             stats: &stats,
@@ -863,7 +863,7 @@ fn liveness_cache_usable(
 /// staleness run `fresh_probe` and cache ONLY an alive (Some) verdict — a
 /// dead (None) verdict must never be cached, so stale pidfiles keep
 /// getting cleared (that is what re-opens the eager auto-respawn).
-fn cached_alive_verdict(
+pub(crate) fn cached_alive_verdict(
     cache: &Mutex<Option<LivenessHit>>,
     key: &str,
     now_ms: u64,
@@ -1336,6 +1336,10 @@ pub fn wipe(confirm: bool) -> Result<Value, BiteError> {
         let _ = std::fs::remove_file(
             bite_core::config::data_dir().join(crate::idempotency::LEDGER_FILE),
         );
+        // The indexer's heartbeat too: it tells the next daemon when a
+        // crawl was last started and `index status` what the last tick
+        // did, and neither means anything over an index that is gone.
+        let _ = std::fs::remove_file(crate::daemon::heartbeat_path());
         Ok(json!({ "wiped": true }))
     })
 }
@@ -3444,44 +3448,64 @@ mod tests {
 
         // empty last_errors → NO last_errors key at all; the rest of the
         // payload (hint, pending counts, crawl alive) is unchanged
-        let parts = StatusParts {
-            stats: &stats,
-            staged: 1,
-            quarantined: 2,
-            crawl: crawl.clone(),
-            alive: false,
-            jobs: jobs.clone(),
-            last_errors: &[],
-            indexer: None,
-        };
-        let v = status_json(parts);
+        // int-ahed10#ac4: no heartbeat on disk, no `indexer` key at all
+        fn parts<'a>(
+            stats: &'a bite_index::IndexStats,
+            crawl: &Value,
+            jobs: &Value,
+            alive: bool,
+            errs: &'a [String],
+        ) -> StatusParts<'a> {
+            let (staged, quarantined) = if alive { (0, 0) } else { (1, 2) };
+            StatusParts {
+                stats,
+                staged,
+                quarantined,
+                crawl: crawl.clone(),
+                alive,
+                jobs: jobs.clone(),
+                last_errors: errs,
+                indexer: None,
+            }
+        }
+        let v = status_json(parts(&stats, &crawl, &jobs, false, &[]));
         assert_eq!(v["total"], 3);
         assert_eq!(v["pending_batches"], 3);
         assert_eq!(v["crawl"]["alive"], false);
         assert!(v["hint"].is_string(), "got: {v}");
         assert!(v.get("last_errors").is_none(), "got: {v}");
+        assert!(v.get("indexer").is_none(), "got: {v}");
 
         // non-empty → key present with the entries verbatim
         let errs = vec![
             "auto-ingest: boom".to_string(),
             "fts-refresh: e1".to_string(),
         ];
-        let v = status_json(StatusParts {
-            stats: &stats,
-            staged: 0,
-            quarantined: 0,
-            crawl,
-            alive: true,
-            jobs,
-            last_errors: &errs,
-            indexer: None,
-        });
+        let v = status_json(parts(&stats, &crawl, &jobs, true, &errs));
         assert_eq!(v["last_errors"], json!(errs));
         assert_eq!(v["crawl"]["alive"], true);
         // nothing else pending + done state → still no hint, only the errors
         assert!(v.get("hint").is_none(), "got: {v}");
-        // int-ahed10#ac4: no heartbeat on disk, no `indexer` key at all
-        assert!(v.get("indexer").is_none(), "got: {v}");
+
+        // int-ahed10#ac4: `bite index status` shows a tick's heartbeat
+        // under `indexer`, exactly as passed and beside every other key
+        let indexer = json!({
+            "last_tick_ms": 5_000,
+            "age_ms": 60_000,
+            "action": "waited",
+            "pid": 4242,
+            "version": "0.5.0",
+            "crawl_started_ms": 4_000,
+            "detail": null,
+            "alive": true,
+        });
+        let mut with = parts(&stats, &crawl, &jobs, true, &errs);
+        with.indexer = Some(indexer.clone());
+        let rest = status_json(with);
+        assert_eq!(rest["indexer"], indexer);
+        let mut rest = rest;
+        rest.as_object_mut().unwrap().remove("indexer");
+        assert_eq!(rest, v, "every other key as it was");
     }
 
     #[test]
