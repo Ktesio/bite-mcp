@@ -2,6 +2,12 @@
 //! against a temporary HOME, with launchctl replaced by a recording
 //! stand-in. No test asks anything of the real launchd or writes under the
 //! real `~/Library/LaunchAgents`.
+//!
+//! Only the test of a platform without launchd runs anywhere but macOS;
+//! the rest of this file, and its helpers, are macOS's.
+
+// On other platforms those helpers are compiled out with their tests.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
 #[allow(dead_code)] // each test binary takes the part of this it needs
 mod common;

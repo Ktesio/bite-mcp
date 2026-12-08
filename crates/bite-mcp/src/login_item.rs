@@ -231,14 +231,28 @@ pub fn trusted_program(program: &Path) -> Result<(), String> {
     crate::toolchain::trust_chain(target, Some(account))
 }
 
+/// `MNT_IGNORE_OWNERSHIP` from macOS's `sys/mount.h`, said here rather
+/// than taken from `libc`, which has it for macOS only.
+const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+
 /// Pure: do these `statfs` flags say the volume ignores ownership?
 fn ignores_ownership(flags: u32) -> bool {
-    flags & libc::MNT_IGNORE_OWNERSHIP as u32 != 0
+    flags & MNT_IGNORE_OWNERSHIP != 0
 }
 
 /// Whether the volume `folder` is on ignores ownership, with where it is
-/// mounted for the message. None when the volume cannot be asked.
+/// mounted for the message. None when the volume cannot be asked: which
+/// is everywhere but macOS, where `statfs` has neither the flag nor the
+/// mount point name, and where no login item is registered anyway.
 fn volume_ignores_ownership(folder: &Path) -> Option<(bool, String)> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    volume_ignores_ownership_on_macos(folder)
+}
+
+#[cfg(target_os = "macos")]
+fn volume_ignores_ownership_on_macos(folder: &Path) -> Option<(bool, String)> {
     // SAFETY: `statfs` only reads, into a buffer the size of its own
     // type, from a path built by this process; the mount point name in
     // the buffer is NUL-terminated by the kernel.
