@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-5j3jy9`: still true for these files as they are.
+id = "dec-5j3jy9"
+date = "2026-12-08"
+note = "Still first in crawl_due and never followed by the backoff branch; a cancel stamped further ahead than the longest backoff is read as nothing recorded (a wrong clock)"
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "9ccf46b1f8f8e4512a451f433694c8e2bf04b571"

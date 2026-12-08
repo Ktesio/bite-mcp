@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-vn80f8`: still true for these files as they are.
+id = "dec-vn80f8"
+date = "2026-12-08"
+note = "Still backoff_ms; counted from the later of the daemon's last start and the last failure in the crawl state, and a refused spawn is not a failure"
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "9ccf46b1f8f8e4512a451f433694c8e2bf04b571"

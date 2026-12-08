@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-d5nwnj`: still true for these files as they are.
+id = "dec-d5nwnj"
+date = "2026-12-08"
+note = "The definition for the later intents; this slice does not touch completeness"
+
+[files]
+"crates/bite-mcp/src/index.rs" = "ea824bf9e5c2d5895cb01ddd6e0eb81f5491d56c"

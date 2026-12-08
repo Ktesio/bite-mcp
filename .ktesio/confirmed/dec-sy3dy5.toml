@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-sy3dy5`: still true for these files as they are.
+id = "dec-sy3dy5"
+date = "2026-12-08"
+note = "Still CRAWL_WAIT_MS and a 250 ms step; the wait now asks the kernel about the daemon's own child, which is exact and collects the exit"
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "9ccf46b1f8f8e4512a451f433694c8e2bf04b571"
