@@ -11,3 +11,20 @@ reply = 2000     # max tokens in one tool reply
 fast = { model = "haiku", effort = "low" }
 balanced = { model = "sonnet", effort = "medium" }
 deep = { model = "opus", effort = "high" }
+
+# The format, lint and test lanes of ci.yml's `rust` and `changelog` jobs,
+# named one per line so a failure names its lane. The audit, MSRV and
+# MCP-inspector jobs run in CI only. Detected commands do not fit this
+# repo: `tests/` holds a plain script (run as a file in CI), not an
+# importable unittest package.
+[verify]
+commands = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --quiet --workspace",
+  "swift test --package-path crates/bite-mcp/swift",
+  "python3 scripts/check_changelog.py",
+  "python3 tests/test_check_changelog.py",
+]
+# A cold Lance-stack build takes longer than the default 15 minutes.
+timeout_s = 2400

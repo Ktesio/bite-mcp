@@ -25,7 +25,7 @@ precedence are all defined by code — this page mirrors `crates/bite-core/src/c
 | `default_mail_account` | string | none | Used as the `account` argument for **every** `mail.*` call (send, reply, search, …) when the request doesn't name an account. |
 | `timeout_secs` | number | `300` | Per-request bridge timeout: how long the Rust side waits for the Swift helper to answer one call. Slow Apple Event queries on large mailboxes can legitimately take a while. Also caps the short live attempt used when the mail index is still empty (`min(timeout_secs, 45 s)`) — a ceiling below 45 s shortens that degrade window too. |
 | `release_repo` | string | none | `owner/repo` reserved for prebuilt-helper downloads. Accepted and persisted, but currently **no code consumes it** — helper installation resolves locally (see below). Kept for the download path. |
-| `auto_refresh_hours` | number | `24` | How old the entity index may get before a background refresh crawl is spawned when you read mail through bite. File-only: `bite config set` does not accept this key. |
+| `auto_refresh_hours` | number | `24` | How old the entity index may get before a background refresh crawl is spawned when you read mail through bite. File-only: `bite config set` does not accept this key. `bite daemon run` does not use it to decide when a crawl is due (15 minutes); it caps the daemon's failure backoff, see [The indexer daemon](#the-indexer-daemon). |
 
 ## The `bite config` verb
 
@@ -73,4 +73,31 @@ the file only (or, for the helper paths, in the environment only).
 When a mail read finds the index older than `auto_refresh_hours`, bite
 spawns a background refresh crawl — unless one is already running. Checks
 are rate-limited to one every 15 minutes regardless of how many reads
-happen in between.
+happen in between. With `bite daemon run` (next) this is only a fallback:
+the daemon keeps the index current on its own.
+
+## The indexer daemon
+
+`bite daemon run` keeps the index current on a timer, so none of the above
+needs a client to trigger it: a tick every 60 s (`--interval-secs`, at
+least 1) starts a crawl when one is due, ingests staged batches, and
+writes a heartbeat to `indexer-state.json` in the data dir, which
+`bite index status` shows under `indexer`. `--once` runs a single tick
+and prints the heartbeat.
+
+A crawl is due when the last completed crawl is 15 minutes old or there
+is none, the crawl state is a whole interval old, the daemon has not
+started a crawl inside that interval, and a failing crawl has waited out
+its backoff: after five consecutive failures the interval doubles with
+each further one, up to `auto_refresh_hours`. That spacing is also the
+whole of a cancel's hold. A tick that starts a crawl waits up to 10 s
+for it, so a short crawl is indexed by the same tick; a longer one is
+left running for later ticks.
+
+One daemon runs per data dir: a second exits 1 at once and names the
+holder. SIGTERM or SIGINT stop it cleanly (exit 0), also mid-tick, and a
+second signal ends one that is stuck in a long step, so it can run under
+any supervisor that restarts it. `--once` exits 1 when the tick could
+not do what it decided, and 3 when it was stopped before it could
+finish. A heartbeat that cannot be written is reported on stderr and
+does not end the daemon.

@@ -13,6 +13,32 @@ it can ship.
 
 ### Added
 
+- `bite daemon run [--once] [--interval-secs N]` keeps the entity index
+  current with no MCP client open and no command run. Until now a crawl
+  started only when a Mail search reached an MCP server (at most once
+  per 15 minutes per server, once the crawl state was 24 h old) or when
+  someone ran `bite index rebuild`, and staged batches were ingested
+  only when a server touched the index, so with every client closed the
+  index went stale until a person rebuilt it by hand. The daemon is a
+  loop of ticks (every 60 s by default; `--once` runs one and prints its
+  heartbeat): it starts a crawl when one is due the way `index rebuild`
+  does, waits up to 10 s for it so a short crawl is ingested by the same
+  tick, ingests what is staged, folds the full-text index once the crawl
+  has settled, and writes a heartbeat, `indexer-state.json` in the data
+  dir. A crawl is due when the last completed crawl is 15 minutes old or
+  there is none, the crawl state is a whole interval old, the daemon has
+  not started a crawl inside that interval, and a failing crawl has
+  waited out its backoff: after five consecutive failures the interval
+  doubles with each further one, up to `auto_refresh_hours`, so an hour
+  of Mail being closed no longer costs a day of indexing. That spacing
+  is also the whole of a cancel's hold. A crawl that ends without
+  writing a terminal state counts as a failure. One daemon runs per
+  data dir: a second exits 1 at once and names the holder. SIGTERM and
+  SIGINT stop it cleanly (exit 0), also mid-tick; a second signal ends
+  a daemon that is stuck in a long step. `--once` exits 1 when the tick
+  could not do what it decided, and 3 when it was stopped before it
+  could finish. A heartbeat that cannot be written is reported on stderr
+  and does not end the daemon.
 - `bite index unforget --app <name> [--container <name>]` lifts the purge
   record of ONE scope, so a deliberately purged mailbox or container can
   be indexed again without `bite index wipe` dropping every other purge
@@ -143,6 +169,31 @@ it can ship.
 
 ### Changed
 
+- `index_status` gains `indexer` once a daemon has ticked: the last
+  tick's time and age, its action (`spawned`, `ingested`, `waited`,
+  `none`), the daemon's pid and bite version, when a daemon last started
+  a crawl, how many starts ended without a terminal state, what the tick
+  did, and `alive`, whether that pid is still a running `bite daemon
+  run` (the executable's name and the adjacent arguments `daemon run`
+  both checked through `ps` from absolute paths, and reported alive when
+  no probe could run). Until then the key is absent, so healthy output
+  is unchanged. `index_wipe` forgets the heartbeat.
+- The crawl liveness probe (`crawl.alive`, the live-mail gates,
+  `index_rebuild`'s already-running check) no longer mistakes two things
+  for a dead crawl or for a live one. A crawl that has finished but not
+  yet been collected by its parent is not a live crawler (on Linux it
+  kept its name, and a process that keeps running was waited on for
+  good). A pidfile written under two seconds ago is not cleared while
+  its pid is alive: until a new crawl's exec completes it shows the
+  spawner's name, and a probe in that window deleted the pidfile and
+  left a live crawl nobody could see. Two spawners no longer start two
+  crawls together (a lock, `.spawn.lock`, covers the check and the
+  start; bulk jobs take it too), a crawl whose pidfile cannot be written
+  is stopped again, `index_rebuild` reports an ingest it did itself
+  under `ingested` when it took batches, and a crawl starts in a process
+  group of its own, so it outlives the process that started it.
+- `crawl.pid`, `.daemon.lock`, `.spawn.lock` and `indexer-state.json`
+  are created 0600 and are covered by the data-dir privacy sweep.
 - Staged batch ingest no longer holds every parsed record of the crawl in
   memory before the first write. `ingest_staged` makes two passes over the
   staged `*.jsonl` files: a key pass that parses each line (so malformed

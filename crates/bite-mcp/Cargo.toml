@@ -33,14 +33,14 @@ jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 # Idempotency-key argument fingerprints: fixed-size SHA-256 digest. Already
 # in the dependency graph via bite-index (lancedb), so this adds no crate.
 sha2 = "0.11"
+# SIGTERM/SIGINT handling for `bite daemon run`, and (tests only) a dup2
+# fd-2 swap for the idempotency stderr-note tests: std exposes no dup2,
+# and libtest's capture never sees raw fd writes. Already in the graph
+# (fs2, tokio), so this adds no crate.
+libc = "0.2"
 
 [dev-dependencies]
 # self-cleaning test scratch dirs/files (Drop guard — panics can't leak them)
 tempfile = "3"
-# dup2-based fd-2 swap for the idempotency stderr-note tests: std exposes
-# no dup2, and libtest's macro-level capture never sees `writeln!(stderr())`
-# (raw fd writes), so the fd swap is the only in-process way to pin the
-# operator notes. Already in the graph (fs2/tokio) — zero added compile.
-libc = "0.2"
 
 [build-dependencies]

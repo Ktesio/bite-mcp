@@ -1,0 +1,696 @@
+//! End-to-end tests of the resident indexer's tick, `bite daemon run`: the
+//! real `bite` binary against a temporary HOME with a stand-in crawl
+//! worker. Never the real data dir.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+/// The fake helper is a bin of bite-bridge; locate it in the shared target
+/// dir (the same lookup as mcp_smoke.rs).
+fn fake_helper_path() -> PathBuf {
+    let exe = std::env::current_exe().expect("test exe");
+    let dir = exe.parent().expect("test exe dir");
+    let candidate = profile_dir_from(dir).join("bite-fake-helper");
+    assert!(
+        candidate.exists(),
+        "bite-fake-helper not built at {} — run `cargo test --workspace`",
+        candidate.display()
+    );
+    candidate
+}
+
+/// `target/<profile>/` from the directory the test binary runs from
+/// (Cargo ≤1.99: `deps/`; Cargo 1.100: `build/<package>/<hash>/out/`).
+fn profile_dir_from(dir: &Path) -> PathBuf {
+    if dir.ends_with("out") {
+        let mut profile = dir.to_path_buf();
+        profile.pop();
+        profile.pop();
+        profile.pop();
+        if profile.ends_with("build") {
+            profile.pop();
+            return profile;
+        }
+    }
+    dir.ancestors().nth(1).expect("target dir").to_path_buf()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn rfc3339(ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms as i64)
+        .expect("timestamp")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes; the pid came from this test's children.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn kill(pid: i32) {
+    // SAFETY: a plain SIGTERM to a process this test started.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+/// A temporary HOME with the stand-in crawl worker installed where the
+/// control plane looks for `bite-crawl`, so its liveness probe, which
+/// checks the process name, sees it.
+struct Home {
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // End whatever crawl the ticks here started, however the test
+        // ended: nothing outlives the HOME it was started in.
+        if let Some(pid) = self.crawl_pid() {
+            kill(pid);
+        }
+    }
+}
+
+impl Home {
+    fn new() -> Self {
+        let home = Home {
+            dir: tempfile::tempdir().expect("temp HOME"),
+        };
+        std::fs::create_dir_all(home.data().join("bin")).expect("bin dir");
+        std::fs::copy(
+            fake_helper_path(),
+            home.data().join("bin").join("bite-crawl"),
+        )
+        .expect("install the stand-in crawl worker");
+        home
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn data(&self) -> PathBuf {
+        self.path().join("Library/Application Support/bite")
+    }
+
+    fn heartbeat(&self) -> PathBuf {
+        self.data().join("indexer-state.json")
+    }
+
+    /// `bite` against this HOME. The fake helper stands in for the real one,
+    /// so no verb compiles or starts it.
+    fn bite(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
+        cmd.env("HOME", self.path())
+            .env("BITE_HELPER_BIN", fake_helper_path())
+            .env_remove("BITE_FAKE_SCENARIO")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `bite daemon run`, with the stand-in crawl worker in `behaviour`.
+    fn daemon(&self, behaviour: &str, args: &[&str]) -> Command {
+        let mut cmd = self.bite();
+        cmd.env("BITE_FAKE_CRAWL", behaviour)
+            .env("BITE_FAKE_CRAWL_DIR", self.data())
+            .arg("daemon")
+            .arg("run")
+            .args(args);
+        cmd
+    }
+
+    fn status(&self) -> Value {
+        let out = self
+            .bite()
+            .args(["index", "status", "--json"])
+            .output()
+            .expect("run bite index status");
+        json_of(&out, "bite index status")
+    }
+
+    /// How often the stand-in crawl worker was started.
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.data().join("fake-crawl-calls"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// The pid of the first crawl the stand-in ran, once its record can
+    /// be read.
+    fn first_crawl_pid(&self) -> Option<i32> {
+        first_crawl_pid_in(&self.data())
+    }
+
+    fn crawl_pid(&self) -> Option<i32> {
+        std::fs::read_to_string(self.data().join("crawl.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// A finished crawl written `ago`, watermark included.
+    fn seed_done(&self, ago: Duration) {
+        let ms = now_ms() - ago.as_millis() as u64;
+        let state = json!({
+            "job_id": "seed",
+            "state": "done",
+            "processed": 0,
+            "found": 0,
+            "window": "seed",
+            "skipped": 0,
+            "failures": 0,
+            "updated_at": rfc3339(ms),
+            "mail_completed_at": ms,
+        });
+        std::fs::create_dir_all(self.data()).expect("data dir");
+        std::fs::write(
+            self.data().join("crawl-state.json"),
+            serde_json::to_vec(&state).expect("seed state"),
+        )
+        .expect("seed crawl state");
+    }
+
+    /// Move the crawl state's timestamp back, as if `ago` had passed since
+    /// it was written.
+    fn age_crawl_state(&self, ago: Duration) {
+        let path = self.data().join("crawl-state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).expect("crawl state"))
+            .expect("state JSON");
+        state["updated_at"] = json!(rfc3339(now_ms() - ago.as_millis() as u64));
+        std::fs::write(&path, serde_json::to_vec(&state).expect("state JSON"))
+            .expect("crawl state");
+    }
+
+    /// Move the heartbeat's times back, as if `ago` had passed since that
+    /// tick and since it started a crawl: a daemon reads the start back
+    /// from here, and keeps the spacing it records.
+    fn age_heartbeat(&self, ago: Duration) {
+        let path = self.heartbeat();
+        let mut beat: Value = serde_json::from_slice(&std::fs::read(&path).expect("heartbeat"))
+            .expect("heartbeat JSON");
+        let then = now_ms() - ago.as_millis() as u64;
+        beat["last_tick_ms"] = json!(then);
+        if let Some(started) = beat["crawl_started_ms"].as_u64() {
+            beat["crawl_started_ms"] = json!(started.min(then));
+        }
+        std::fs::write(&path, serde_json::to_vec(&beat).expect("heartbeat JSON"))
+            .expect("heartbeat");
+    }
+
+    /// Wait until `ready` holds, for at most `secs`.
+    fn wait_for(&self, what: &str, secs: u64, ready: impl Fn(&Path) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !ready(&self.data()) {
+            let seen: Vec<String> = std::fs::read_dir(self.data())
+                .map(|it| {
+                    it.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; data dir holds {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// End whatever crawl the ticks here started, so nothing outlives the
+    /// test.
+    fn end_the_crawl(&self) {
+        if let Some(pid) = self.crawl_pid() {
+            kill(pid);
+            self.wait_for("the crawl to be gone", 10, |_| !pid_alive(pid));
+        }
+    }
+}
+
+/// The last tick's action, as the heartbeat on disk records it.
+fn last_action(data: &Path) -> Option<String> {
+    last_heartbeat(data)?["action"].as_str().map(str::to_string)
+}
+
+/// The last tick's heartbeat on disk.
+fn last_heartbeat(data: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(data.join("indexer-state.json")).ok()?).ok()
+}
+
+/// The pid of the first crawl the stand-in ran under `data`, once its
+/// record can be read. The stand-in appends `<pid> <behaviour>` per run
+/// and creates the file a moment before the first line is in it, so the
+/// file existing is not the record being there.
+fn first_crawl_pid_in(data: &Path) -> Option<i32> {
+    let text = std::fs::read_to_string(data.join("fake-crawl-calls")).ok()?;
+    text.lines().next()?.split_whitespace().next()?.parse().ok()
+}
+
+/// The JSON a successful `bite` command printed.
+fn json_of(out: &Output, what: &str) -> Value {
+    assert!(
+        out.status.success(),
+        "{what}: exit {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{what}: not JSON ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+fn tick(home: &Home, behaviour: &str, what: &str) -> Value {
+    json_of(
+        &home
+            .daemon(behaviour, &["--once", "--json"])
+            .output()
+            .expect("run one tick"),
+        what,
+    )
+}
+
+/// SIGTERM the daemon and wait for it: it must be gone well within `secs`.
+fn stop(daemon: Daemon, secs: u64) -> std::process::ExitStatus {
+    stop_with(daemon, secs, libc::SIGTERM)
+}
+
+/// Send `signal` to the daemon and wait for it: it must be gone well
+/// within `secs`.
+fn stop_with(daemon: Daemon, secs: u64, signal: i32) -> std::process::ExitStatus {
+    let mut child = daemon.end();
+    let pid = child.id() as i32;
+    // SAFETY: a plain signal to a process this test started.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(waited) => waited.expect("wait for the daemon"),
+        Err(_) => {
+            // SAFETY: this test started it; leave nothing behind.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            panic!("the daemon did not stop within {secs} s of SIGTERM");
+        }
+    }
+}
+
+/// A daemon a test started. It ends when the test lets go of it, however
+/// the test ends: a panic must not leave a daemon ticking for good.
+struct Daemon(Option<Child>);
+
+impl Daemon {
+    fn start(mut cmd: Command) -> Self {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        Daemon(Some(cmd.spawn().expect("start the daemon")))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("the daemon was ended").id()
+    }
+
+    /// Hand the process over to be ended by hand.
+    fn end(mut self) -> Child {
+        self.0.take().expect("the daemon was ended")
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// int-ahed10#ac1: with a stand-in `bite-crawl` under a temporary HOME that
+/// writes one staged batch and a `done` crawl state, `bite daemon run
+/// --once` exits 0, the batch's rows are in the index and `bite index
+/// status` reports `pending_batches` 0.
+///
+/// int-ahed10#ac4: each tick writes a heartbeat in the data dir with the
+/// tick time and its action, and `bite index status` shows it under
+/// `indexer`.
+#[test]
+fn one_tick_indexes_a_finished_crawl() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    let beat = tick(&home, "done", "one tick");
+    assert_eq!(beat["action"], "spawned", "tick: {beat}");
+    // The crawl finished inside the tick and its three rows went in: with
+    // the spawn's own ingest of staged batches, or with the tick's, or
+    // split between them (which one depends on timing).
+    let rows = |key: &str| beat["detail"][key]["rows"].as_u64().unwrap_or(0);
+    assert_eq!(
+        rows("ingested_at_start") + rows("ingest"),
+        3,
+        "the crawl finished inside the tick and was ingested: {beat}"
+    );
+    let written = std::fs::read(home.heartbeat()).expect("a heartbeat in the data dir");
+    let on_disk: Value = serde_json::from_slice(&written).expect("whole JSON");
+    assert_eq!(on_disk, beat, "what the tick printed is what it wrote");
+
+    let status = home.status();
+    assert_eq!(status["pending_batches"], 0, "status: {status}");
+    assert_eq!(status["total"], 3, "status: {status}");
+    assert_eq!(status["fts_indexed"], true, "status: {status}");
+    assert_eq!(status["indexer"]["action"], "spawned");
+    assert_eq!(status["indexer"]["pid"], beat["pid"]);
+    assert_eq!(
+        status["indexer"]["crawl_started_ms"],
+        beat["crawl_started_ms"]
+    );
+    assert_eq!(status["indexer"]["alive"], false, "that process has exited");
+}
+
+/// int-ahed10#ac2: with no crawler alive and the last completed crawl older
+/// than the refresh interval, one tick starts exactly one crawl; while a
+/// crawl is alive a tick starts none. A crawl that died is replaced by
+/// exactly one more once a whole interval has passed.
+#[test]
+fn one_crawl_at_a_time() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+
+    let first = tick(&home, "sleep:60", "first tick");
+    assert_eq!(first["action"], "spawned", "tick: {first}");
+    assert_eq!(home.calls(), 1, "exactly one crawl started");
+    let crawl = home.crawl_pid().expect("the crawl's pidfile");
+
+    // The crawl is alive: a tick starts none and only watches it.
+    let second = tick(&home, "sleep:60", "second tick");
+    assert_eq!(second["action"], "waited", "tick: {second}");
+    assert_eq!(home.calls(), 1, "no second crawl beside a live one");
+    assert_eq!(
+        home.crawl_pid(),
+        Some(crawl),
+        "the live crawl keeps its pidfile"
+    );
+
+    // It dies. A whole interval later the next tick starts exactly one
+    // more, and not before.
+    kill(crawl);
+    home.wait_for("the crawl to be gone", 10, |_| !pid_alive(crawl));
+    let too_soon = tick(&home, "sleep:60", "tick right after the crawl died");
+    assert_eq!(too_soon["action"], "none", "tick: {too_soon}");
+    assert_eq!(home.calls(), 1, "the spacing holds after a death too");
+
+    home.age_crawl_state(Duration::from_secs(16 * 60));
+    home.age_heartbeat(Duration::from_secs(16 * 60));
+    let third = tick(&home, "done", "third tick");
+    assert_eq!(third["action"], "spawned", "tick: {third}");
+    assert_eq!(home.calls(), 2, "one more crawl, no more");
+    home.end_the_crawl();
+}
+
+/// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or SIGINT,
+/// also mid-tick, leaving no half-written heartbeat.
+#[test]
+fn stops_between_ticks_with_a_whole_heartbeat() {
+    let home = Home::new();
+    home.seed_done(Duration::ZERO);
+    let child = Daemon::start(home.daemon("fail", &["--interval-secs", "60"]));
+    home.wait_for("the first tick's heartbeat", 90, |data| {
+        data.join("indexer-state.json").exists()
+    });
+
+    assert!(stop(child, 2).success(), "a clean exit on SIGTERM");
+    let written = std::fs::read(home.heartbeat()).expect("the heartbeat");
+    let beat: Value = serde_json::from_slice(&written).expect("a whole heartbeat");
+    assert_eq!(beat["action"], "none", "nothing was due: {beat}");
+    assert_eq!(home.calls(), 0, "nothing due, so nothing started");
+}
+
+/// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or SIGINT,
+/// also mid-tick, leaving no half-written heartbeat. This one sends the
+/// SIGINT a terminal's Ctrl-C delivers.
+#[test]
+fn stops_mid_tick_with_no_half_written_heartbeat() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    let child = Daemon::start(home.daemon("sleep:60", &["--once"]));
+    // The crawl has started: the tick is in its wait on the crawl, which
+    // would last ten seconds.
+    home.wait_for("the crawl to start", 90, |data| {
+        data.join("fake-crawl-calls").exists()
+    });
+
+    let started = Instant::now();
+    let status = stop_with(child, 2, libc::SIGINT);
+    assert_eq!(
+        status.code(),
+        Some(3),
+        "stopped before its tick could finish: not a failed tick (1), not a tick that ran (0); after {:?}",
+        started.elapsed()
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(home.data())
+        .expect("data dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("indexer-state.json."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no temporary left behind: {leftovers:?}"
+    );
+    // The tick had started a crawl, so it says so before it goes: that
+    // start is what spaces the next one.
+    let written = std::fs::read(home.heartbeat()).expect("the heartbeat of the stopped tick");
+    let beat: Value = serde_json::from_slice(&written).expect("a heartbeat that parses");
+    assert_eq!(beat["action"], "spawned", "beat: {beat}");
+    assert!(beat["detail"]["crawl_pid"].is_u64(), "beat: {beat}");
+    assert!(
+        beat["detail"].get("ingest").is_none(),
+        "the ingest was cut short: {beat}"
+    );
+    // The crawl outlives the tick that started it: end it here.
+    home.end_the_crawl();
+}
+
+/// int-ahed10#ac2: with no crawler alive and no crawl ever completed, one
+/// tick starts exactly one crawl: a fresh install's first.
+#[test]
+fn a_never_crawled_index_gets_its_first_crawl() {
+    let home = Home::new();
+    let beat = tick(&home, "done", "the first tick");
+    assert_eq!(beat["action"], "spawned", "tick: {beat}");
+    assert_eq!(home.calls(), 1, "exactly one crawl started");
+    assert_eq!(home.status()["total"], 3);
+}
+
+/// A stray `BITE_FAKE_CRAWL` in the environment and the real `$HOME` do
+/// not make the stand-in write anywhere: it needs its binary named
+/// `bite-crawl` and a directory named for it.
+#[test]
+fn the_stand_in_never_writes_into_the_real_home() {
+    let real_home = std::env::var("HOME").expect("HOME");
+    let lookalike = tempfile::tempdir().expect("a directory that is not the real data dir");
+    let out = std::process::Command::new(fake_helper_path())
+        .env("BITE_FAKE_CRAWL", "done")
+        .env("HOME", lookalike.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the fake helper under its own name");
+    // It ran as a helper, read nothing from stdin and exited.
+    assert!(out.status.success(), "{out:?}");
+    let entries: Vec<_> = std::fs::read_dir(lookalike.path())
+        .expect("the look-alike HOME")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "nothing was written under the look-alike HOME: {entries:?}"
+    );
+    assert_ne!(real_home, lookalike.path().to_string_lossy());
+}
+
+/// A second `bite daemon run` beside a live one exits 1 at once and names
+/// the holder, so a manual run cannot double-tick beside a supervisor's.
+#[test]
+fn a_second_daemon_is_refused() {
+    let home = Home::new();
+    home.seed_done(Duration::ZERO);
+    let first = Daemon::start(home.daemon("fail", &["--interval-secs", "60"]));
+    home.wait_for("the first tick's heartbeat", 90, |data| {
+        data.join("indexer-state.json").exists()
+    });
+
+    let out = home
+        .daemon("fail", &["--once", "--json"])
+        .output()
+        .expect("second daemon");
+    assert_eq!(out.status.code(), Some(1), "refused, not started");
+    let refused: Value = serde_json::from_slice(&out.stdout).expect("refusal JSON");
+    assert_eq!(
+        refused,
+        json!({ "running_elsewhere": true, "pid": first.id() as u64 })
+    );
+
+    assert!(stop(first, 2).success(), "the holder stops cleanly");
+}
+
+/// The lock dies with its holder: after a crash the next daemon starts.
+#[test]
+fn the_lock_is_released_when_the_holder_dies() {
+    let home = Home::new();
+    home.seed_done(Duration::ZERO);
+    let first = Daemon::start(home.daemon("fail", &["--interval-secs", "60"]));
+    home.wait_for("the first tick's heartbeat", 90, |data| {
+        data.join("indexer-state.json").exists()
+    });
+    // SIGKILL: no clean exit, as after a crash.
+    let mut first = first.end();
+    // SAFETY: this test started it.
+    unsafe {
+        libc::kill(first.id() as i32, libc::SIGKILL);
+    }
+    assert!(!first.wait().expect("reap").success());
+
+    assert_eq!(
+        tick(&home, "fail", "tick after the holder died")["action"],
+        "none"
+    );
+}
+
+/// A tick that cannot do what it decided says so and exits 1: with no crawl
+/// worker installed there is nothing to start.
+#[test]
+fn a_tick_that_cannot_crawl_reports_it() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    std::fs::remove_file(home.data().join("bin").join("bite-crawl")).expect("no worker");
+
+    let out = home
+        .daemon("done", &["--once", "--json"])
+        .output()
+        .expect("run one tick");
+    assert_eq!(out.status.code(), Some(1), "the tick could not run");
+    let beat: Value = serde_json::from_slice(&out.stdout).expect("a heartbeat with the error");
+    assert_eq!(beat["action"], "none", "nothing started: {beat}");
+    assert!(
+        beat["detail"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("bite-crawl")),
+        "the error names what is missing: {beat}"
+    );
+    let status = home.status();
+    assert_eq!(
+        status["indexer"]["detail"]["error"],
+        beat["detail"]["error"]
+    );
+
+    // In a loop the same thing is on disk after the first tick, and a
+    // daemon asked to stop still exits 0: its ticks' troubles are in the
+    // heartbeat, not in the way it ends. A fresh HOME, so the start the
+    // first tick above recorded does not space this one's first tick.
+    let looped = Home::new();
+    looped.seed_done(Duration::from_secs(20 * 60));
+    std::fs::remove_file(looped.data().join("bin").join("bite-crawl")).expect("no worker");
+    let child = Daemon::start(looped.daemon("done", &["--interval-secs", "1"]));
+    looped.wait_for("the failed tick on disk", 90, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(child.id())))
+    });
+    let failed = last_heartbeat(&looped.data()).expect("the heartbeat");
+    assert!(
+        failed["detail"]["error"].is_string(),
+        "the first tick's error: {failed}"
+    );
+    assert!(
+        stop(child, 2).success(),
+        "a stop exits 0 whatever the ticks ran into"
+    );
+}
+
+/// A crawl that finishes while the daemon lives is let go: it must not
+/// linger as an exited process that still answers `kill -0`, or every
+/// later tick would wait on it for good and no second crawl would ever
+/// start.
+#[test]
+fn a_finished_crawl_does_not_linger_as_a_live_one() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    let child = Daemon::start(home.daemon("done", &["--interval-secs", "1"]));
+    // The crawl's own record gives its pid. The heartbeat cannot be
+    // looked to for it: with a one-second interval the tick after the
+    // first overwrites its heartbeat at once, so "spawned" may never be
+    // seen at all.
+    home.wait_for("the crawl to be started", 90, |data| {
+        first_crawl_pid_in(data).is_some()
+    });
+    let crawl = home.first_crawl_pid().expect("the crawl the stand-in ran");
+
+    // The ticks after it have nothing to wait on: none of them says
+    // "waited".
+    home.wait_for("a tick with nothing to wait for", 90, |data| {
+        last_action(data).as_deref() == Some("none")
+    });
+    assert!(
+        !pid_alive(crawl),
+        "the finished crawl was collected, not left behind as a zombie"
+    );
+    assert_eq!(home.calls(), 1, "and no second crawl was started for it");
+    assert_eq!(home.status()["total"], 3);
+    assert!(stop(child, 2).success());
+}
+
+/// A crawl that outlives the tick's wait is ingested and folded by a later
+/// tick, with nobody asking.
+#[test]
+fn a_long_crawl_is_ingested_and_folded_by_a_later_tick() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    // Twenty-five seconds, so the crawl outlives the tick's ten-second
+    // wait by a wide margin on a slow disk too.
+    let child = Daemon::start(home.daemon("sleep:25", &["--interval-secs", "1"]));
+    // The first tick starts the crawl and waits its ten seconds; its
+    // heartbeat lives only until the next tick a second later overwrites
+    // it, so what is looked for is that the crawl was started at all.
+    home.wait_for("the crawl to be started", 90, |data| {
+        data.join("fake-crawl-calls").exists()
+    });
+    assert_eq!(
+        home.status()["total"],
+        0,
+        "nothing is indexed while the crawl runs"
+    );
+    home.wait_for("a tick watching the crawl", 90, |data| {
+        last_action(data).as_deref() == Some("waited")
+    });
+
+    // The crawl ends about twenty-five seconds in; the next tick ingests
+    // its batch, and the full-text index is folded after it.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let status = home.status();
+        if status["total"] == 3 {
+            assert_eq!(status["fts_indexed"], true, "status: {status}");
+            assert_eq!(status["pending_batches"], 0, "status: {status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the long crawl was never indexed: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(stop(child, 2).success());
+}
