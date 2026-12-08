@@ -366,7 +366,15 @@ it can ship.
 
 ### Security
 
-- `Cargo.lock` pinned `url` 2.5.8, which carries the published RustSec
+- `Cargo.lock` pinned `serde_json` 1.0.154, which carries two published
+  RustSec advisories: RUSTSEC-2026-0649 (deserializing `RawValue` from a
+  map skips JSON validation) and RUSTSEC-2026-0650 (parsing a `Value`
+  from untrusted input can overflow the stack). Unlike the quinn pins
+  below, `serde_json` is a direct dependency of four workspace crates,
+  so the unpatched code is in every shipped binary, and the advisories
+  had turned the audit lane red on `main`. The lock now pins
+  serde_json 1.0.157, the patched release.
+
   advisory RUSTSEC-2026-0592: a stack overflow in `Url::origin()` on
   nested `blob:` URLs (advisory dated 2026-11-20). No workspace crate
   calls `Url::origin()` (or constructs a `url::Url` at all) — but unlike
