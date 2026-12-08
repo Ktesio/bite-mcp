@@ -992,7 +992,7 @@ fn indexer_status_json(parts: &StatusParts<'_>, input: &crate::daemon::TickInput
         .and_then(|beat| beat.detail.get("error"))
         .is_some_and(|error| !error.is_null());
     indexer["installed"] = json!(agent.installed);
-    indexer["by_hand"] = json!(agent.alive && !beat.is_some_and(|beat| beat.by_launchd));
+    indexer["by_hand"] = json!(crate::login_item::run_by_hand(agent.alive, beat));
     indexer["state"] = match agent.state {
         State::Unavailable => json!("unavailable"),
         State::NotInstalled => json!("not_installed"),
@@ -4186,6 +4186,7 @@ mod tests {
                 alive,
                 pid: alive.then_some(pid),
                 version: alive.then(|| "0.6.0".to_string()),
+                by_hand: false,
                 state,
                 label: Some(crate::login_item::LABEL),
                 plist: None,

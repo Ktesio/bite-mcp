@@ -192,7 +192,8 @@ pub enum IndexCmd {
         #[arg(long)]
         no_body: bool,
     },
-    /// Index state: rows, freshness, pending crawl batches
+    /// What the index holds and what is missing: the crawl now, coverage per
+    /// source, the indexer and what to do next, as JSON
     Status,
     /// Cancel a running crawl
     Cancel,

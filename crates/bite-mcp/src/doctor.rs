@@ -863,6 +863,20 @@ fn indexer_lines(indexer: &AgentStatus, uid: u32) -> String {
                  run `bite daemon install`",
             ),
         },
+        // The daemon that is alive was not started by launchd, so
+        // launchd's own copy gives way to it every few seconds: a problem,
+        // like an agent with no daemon at all.
+        State::Running if indexer.by_hand => format!(
+            "{}\n        {DIM}→ stop it, or run `bite daemon uninstall`; launchd starts \
+             its own copy every few seconds and that one gives way to it{RESET}",
+            status_line(
+                false,
+                &format!(
+                    "indexer ({label}, pid {}, run by hand, not by launchd)",
+                    indexer.pid.unwrap_or_default()
+                )
+            )
+        ),
         State::Running => {
             // `agent_status_from` sets both whenever the daemon is alive.
             debug_assert!(
@@ -1077,6 +1091,7 @@ mod tests {
             alive: state == State::Running,
             pid: (state == State::Running).then_some(4242),
             version: (state == State::Running).then(|| "0.6.0".to_string()),
+            by_hand: false,
             state,
             label: (state != State::Unavailable).then_some(crate::login_item::LABEL),
             plist: (state != State::Unavailable)
@@ -1443,6 +1458,30 @@ mod tests {
             "got: {text}"
         );
         assert!(text.contains("2 issue(s) found"), "got: {text}");
+    }
+
+    /// int-6e1r07 (dec-tezz3e): a daemon run by hand under a registered
+    /// agent is counted and named, with what to do.
+    #[test]
+    fn a_daemon_by_hand_under_a_registered_agent_is_a_problem() {
+        let mut r = sample_report();
+        r.indexer = AgentStatus {
+            by_hand: true,
+            ..indexer_in(State::Running)
+        };
+        r.problems = problems_with_indexer(1, &r.indexer);
+        assert_eq!(r.problems, 2);
+        let text = render_human(&r);
+        assert!(
+            text.contains(&format!(
+                "{RED}✗{RESET} indexer (dev.ktesio.bite.indexer, pid 4242, run by hand, not by launchd)"
+            )),
+            "got: {text}"
+        );
+        assert!(text.contains("`bite daemon uninstall`"), "got: {text}");
+        assert!(text.contains("2 issue(s) found"), "got: {text}");
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["indexer"]["by_hand"], true);
     }
 
     #[test]

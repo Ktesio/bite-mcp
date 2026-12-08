@@ -997,6 +997,9 @@ pub struct AgentStatus {
     pub pid: Option<u32>,
     /// The version of the daemon that is alive, when one is.
     pub version: Option<String>,
+    /// The daemon that is alive was not started by launchd: someone ran
+    /// `bite daemon run` themselves. False with none alive.
+    pub by_hand: bool,
     pub state: State,
     pub label: Option<&'static str>,
     /// Where the agent's plist is, or would be.
@@ -1008,12 +1011,14 @@ pub struct AgentStatus {
 }
 
 impl AgentStatus {
-    /// The state `bite doctor` counts as a problem: an agent that is
-    /// registered and has no daemon. Not installed is a warning, the way
-    /// an agent CLI that is detected and not registered is: without the
-    /// agent the lazy spawn still refreshes the index.
+    /// What `bite doctor` counts as a problem: an agent that is registered
+    /// and has no daemon, or one whose daemon is run by hand, so launchd's
+    /// own copy gives way to it every few seconds. Not installed is a
+    /// warning, the way an agent CLI that is detected and not registered
+    /// is: without the agent the lazy spawn still refreshes the index, and
+    /// a daemon run by hand under no agent has nothing racing it.
     pub fn is_problem(&self) -> bool {
-        self.state == State::NotRunning
+        self.state == State::NotRunning || (self.installed && self.by_hand)
     }
 }
 
@@ -1037,6 +1042,13 @@ pub fn agent_state(
     }
 }
 
+/// Whether the daemon that is alive was run by hand: its heartbeat says
+/// launchd did not start it. False with none alive. The one rule behind
+/// `by_hand` in `bite daemon status`, `bite doctor` and `bite index status`.
+pub fn run_by_hand(alive: bool, beat: Option<&Heartbeat>) -> bool {
+    alive && beat.is_some_and(|beat| !beat.by_launchd)
+}
+
 /// The status from what was read. Pure; the caller reads and probes.
 pub fn agent_status_from(
     available: bool,
@@ -1053,6 +1065,7 @@ pub fn agent_status_from(
         alive,
         pid: beat.filter(|_| alive).map(|beat| beat.pid),
         version: beat.filter(|_| alive).map(|beat| beat.version.clone()),
+        by_hand: run_by_hand(alive, beat),
         state: agent_state(available, installed, plist_age_ms, alive),
         label: available.then_some(LABEL),
         plist,
@@ -1288,7 +1301,7 @@ mod tests {
             crawl_started_ms: None,
             silent_failures: 0,
             detail: serde_json::Value::Null,
-            by_launchd: false,
+            by_launchd: true,
         };
         let plist = Some("/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string());
         let status = |installed, age, beat: Option<&Heartbeat>, alive| {
@@ -1310,6 +1323,7 @@ mod tests {
                 "alive": true,
                 "pid": 4242,
                 "version": "0.6.0",
+                "by_hand": false,
                 "state": "running",
                 "label": LABEL,
                 "plist": "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
@@ -1321,6 +1335,7 @@ mod tests {
             "alive": false,
             "pid": null,
             "version": null,
+            "by_hand": false,
             "state": "not_running",
             "label": LABEL,
             "plist": "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
@@ -1330,14 +1345,19 @@ mod tests {
         assert_eq!(status(true, Some(60_000), Some(&beat), false), not_running);
         assert_eq!(status(true, Some(60_000), None, false), not_running);
         // A daemon by hand, under no agent.
+        let by_hand = Heartbeat {
+            by_launchd: false,
+            ..beat.clone()
+        };
         assert_eq!(
-            status(false, None, Some(&beat), true),
+            status(false, None, Some(&by_hand), true),
             json!({
                 "available": true,
                 "installed": false,
                 "alive": true,
                 "pid": 4242,
                 "version": "0.6.0",
+                "by_hand": true,
                 "state": "not_installed",
                 "label": LABEL,
                 "plist": "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
@@ -1351,12 +1371,49 @@ mod tests {
                 alive: false,
                 pid: None,
                 version: None,
+                by_hand: false,
                 state: State::Unavailable,
                 label: None,
                 plist: None,
                 tick_age_ms: None,
             }
         );
+    }
+
+    /// int-6e1r07 (dec-tezz3e): a registered agent whose daemon is run by
+    /// hand is a problem too; under no agent it stays a warning.
+    #[test]
+    fn a_daemon_by_hand_under_a_registered_agent_is_a_problem() {
+        let beat = |by_launchd| Heartbeat {
+            last_tick_ms: 7,
+            action: Action::None,
+            pid: 4242,
+            version: "0.6.0".to_string(),
+            crawl_started_ms: None,
+            silent_failures: 0,
+            detail: serde_json::Value::Null,
+            by_launchd,
+        };
+        let status = |installed, by_launchd| {
+            agent_status_from(
+                true,
+                None,
+                installed,
+                Some(60_000),
+                Some(&beat(by_launchd)),
+                true,
+            )
+        };
+        assert!(status(true, false).by_hand);
+        assert!(status(true, false).is_problem());
+        assert!(!status(true, true).by_hand);
+        assert!(!status(true, true).is_problem());
+        // Nothing races a daemon run by hand when no agent is registered.
+        assert!(status(false, false).by_hand);
+        assert!(!status(false, false).is_problem());
+        // None alive: nothing is by hand, whatever the heartbeat says.
+        assert!(!run_by_hand(false, Some(&beat(false))));
+        assert!(!run_by_hand(true, None));
     }
 
     #[test]
@@ -1367,6 +1424,7 @@ mod tests {
             alive: state == State::Running,
             pid: None,
             version: None,
+            by_hand: false,
             state,
             label: Some(LABEL),
             plist: None,
