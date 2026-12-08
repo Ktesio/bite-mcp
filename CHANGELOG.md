@@ -188,9 +188,10 @@ it can ship.
   spawner's name, and a probe in that window deleted the pidfile and
   left a live crawl nobody could see. Two spawners no longer start two
   crawls together (a lock, `.spawn.lock`, covers the check and the
-  start), a crawl whose pidfile cannot be written is stopped again, and
-  `index_rebuild` reports an ingest it did itself under `ingested` when
-  it took batches.
+  start; bulk jobs take it too), a crawl whose pidfile cannot be written
+  is stopped again, `index_rebuild` reports an ingest it did itself
+  under `ingested` when it took batches, and a crawl starts in a process
+  group of its own, so it outlives the process that started it.
 - `crawl.pid`, `.daemon.lock`, `.spawn.lock` and `indexer-state.json`
   are created 0600 and are covered by the data-dir privacy sweep.
 - Staged batch ingest no longer holds every parsed record of the crawl in

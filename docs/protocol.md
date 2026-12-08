@@ -422,8 +422,9 @@ records are not.
 jobs, so `index_crawl_cancel` cancels a running bulk op too. It sends
 SIGTERM, polls up to 3 s for exit, then honestly reports a survivor. The
 worker never deletes its own pidfile; stale entries are removed lazily by
-the control plane's identity-checked liveness probe (a pid is trusted only
-while `ps` confirms it is a bite-crawl process) — don't `kill $(cat
+the control plane's identity-checked liveness probe (a pid is trusted while
+`ps` confirms it is a live bite-crawl process, or while the pidfile was
+written under two seconds ago) — don't `kill $(cat
 crawl.pid)` blindly.
 
 Auto-refresh respawn (15-min cooldown per process) is eager only for

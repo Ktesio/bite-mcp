@@ -14,19 +14,23 @@
 //! A queue entry of `{"exit": true}` kills the helper instead of replying —
 //! for testing call abandonment when the process dies mid-call.
 //!
-//! With `BITE_FAKE_CRAWL` set, this binary is not a helper but a stand-in
-//! for the `bite-crawl` worker: a test copies it to `<data dir>/bin/bite-crawl`,
-//! so the control plane's liveness probe sees a process named bite-crawl. It
-//! writes what the real worker writes (`batches/*.jsonl`, `crawl-state.json`)
-//! under `$HOME/Library/Application Support/bite`, and appends one line per
-//! run to `fake-crawl-calls` there, so a test can count how often it started.
-//! `BITE_FAKE_CRAWL` picks the behaviour:
+//! Copied to `<data dir>/bin/bite-crawl`, this binary can stand in for the
+//! `bite-crawl` worker, so the control plane's liveness probe sees a process
+//! named bite-crawl. It writes what the real worker writes
+//! (`batches/*.jsonl`, `crawl-state.json`) and appends one line per run to
+//! `fake-crawl-calls`, so a test can count how often it started. The mode
+//! needs three things to agree, so a stray variable in a shell cannot turn
+//! a test run into writes in a real data dir: `BITE_FAKE_CRAWL` (the
+//! behaviour), `BITE_FAKE_CRAWL_DIR` (the data dir to write in, never
+//! `$HOME`), and the binary's own name being `bite-crawl`. `BITE_FAKE_CRAWL`
+//! picks the behaviour:
 //! - `done`        stage one batch of three mail records, report `done`
 //! - `sleep:<s>`   report `running`, sleep s seconds, then as `done`
 //! - `fail`        report `failed` with the failure count raised, stage nothing
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use serde_json::Value;
@@ -34,8 +38,13 @@ use serde_json::Value;
 fn main() {
     // The crawl stand-in shares this binary and nothing else: it never
     // speaks the helper protocol.
-    if let Ok(mode) = std::env::var("BITE_FAKE_CRAWL") {
-        fake_crawl(&mode);
+    if let (Ok(mode), Ok(dir)) = (
+        std::env::var("BITE_FAKE_CRAWL"),
+        std::env::var("BITE_FAKE_CRAWL_DIR"),
+    ) {
+        if executable_is_named_bite_crawl() {
+            fake_crawl(&mode, PathBuf::from(dir));
+        }
     }
     let args: Vec<String> = std::env::args().collect();
     // Scenario source: argv[1] when spawned with one, else the
@@ -186,10 +195,17 @@ static PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Stand in for `bite-crawl`. Same files as the real worker writes
 /// (`batches/*.jsonl`, `crawl-state.json`), written the same way: born
 /// 0600, through a temporary and a rename. Never returns.
-fn fake_crawl(mode: &str) -> ! {
+/// Is this binary running under the name a test gives the crawl worker?
+fn executable_is_named_bite_crawl() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|name| name == "bite-crawl"))
+        .unwrap_or(false)
+}
+
+fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn now_ms() -> u64 {
@@ -274,9 +290,6 @@ fn fake_crawl(mode: &str) -> ! {
             .unwrap_or(0)
     }
 
-    let data = std::env::var("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/bite"))
-        .expect("fake crawl: HOME");
     let staging = data.join("batches");
     std::fs::create_dir_all(&staging).expect("fake crawl: create the data dir");
     // Mail payloads land here, so the directories are not listable by others.

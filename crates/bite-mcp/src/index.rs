@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use std::os::unix::process::CommandExt;
+
 use bite_bridge::BridgeError;
 use bite_core::error::cli_error;
 use bite_core::BiteError;
@@ -255,6 +257,21 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
     // optimize serializes against concurrent ingests
     refresh_fts_if_crawl_settled(index);
     crate::jobs::set_pending_batches(pending_batches());
+}
+
+/// How many background index failures are recorded. A caller that runs
+/// work which records failures without failing (the FTS fold, the
+/// opportunistic ingest) takes this before and reads the rest after.
+pub(crate) fn index_error_count() -> usize {
+    LAST_INDEX_ERRORS.lock().unwrap().len()
+}
+
+/// The background index failures recorded since `since` were counted.
+pub(crate) fn index_errors_since(since: usize) -> Vec<String> {
+    // One lock, held once: the count is taken under it, since taking it
+    // through `index_error_count` would lock the same mutex twice.
+    let errors = LAST_INDEX_ERRORS.lock().unwrap();
+    errors[since.min(errors.len())..].to_vec()
 }
 
 /// Record a background index failure for `index_status`'s `last_errors`.
@@ -555,7 +572,7 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
         if skipped_malformed > 0 {
             out["skipped_malformed"] = json!(skipped_malformed);
         }
-        // the callers discard this output (`let _ =` / `.ok()`), so the
+        // most callers discard this output (`let _ =` / `.ok()`), so the
         // skip must ALSO reach `index_status` `last_errors`
         note_skipped_malformed(skipped_malformed);
         Ok(out)
@@ -868,13 +885,43 @@ fn live_crawler_pid() -> Option<i32> {
                 .ok()
                 .map(|since| since.as_millis() as u64)
         });
-    if pid_alive(pid)
-        && (crawl_process_matches(pid)
-            || pidfile_is_starting(written_at_ms, now_ms(), CRAWL_STARTING_MS))
-    {
+    let pidfile_fresh = pidfile_is_starting(written_at_ms, now_ms(), CRAWL_STARTING_MS);
+    if pid_alive(pid) && (crawl_process_matches(pid) || crawl_is_starting(pid, pidfile_fresh)) {
         return Some(pid);
     }
     let _ = std::fs::remove_file(&pidfile);
+    None
+}
+
+/// Is the pid a crawl still starting? A pidfile written moments ago says
+/// so, and so does a parent that is a bite process (the daemon, an MCP
+/// server, the CLI): until a new crawl's exec completes it still shows
+/// the spawner's name, and on a loaded machine that can take longer than
+/// any fixed window. When no probe could run the answer is no: the fresh
+/// pidfile alone decides then.
+fn crawl_is_starting(pid: i32, pidfile_fresh: bool) -> bool {
+    pidfile_fresh || parent_is_bite(pid).unwrap_or(false)
+}
+
+/// Is the process that started `pid` a bite process?
+fn parent_is_bite(pid: i32) -> Option<bool> {
+    for ps in ["/bin/ps", "/usr/bin/ps"] {
+        let read = |column: &str, pid: i32| {
+            std::process::Command::new(ps)
+                .args(["-o", column, "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let Some(parent) = read("ppid=", pid).and_then(|text| text.trim().parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Some(comm) = read("comm=", parent) else {
+            continue;
+        };
+        return Some(crate::daemon::executable_is_bite(&comm));
+    }
     None
 }
 
@@ -970,6 +1017,11 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     }
 
     let mut cmd = std::process::Command::new(&bin);
+    // A process group of its own: a crawl is detached by design, and must
+    // outlive whatever started it. In the spawner's group it died with it
+    // (a supervisor's restart, a crash, a Ctrl-C in a terminal), writing
+    // `cancelled` for nobody's cancel or leaving `running` behind.
+    cmd.process_group(0);
     if let Some(days) = params.get("window_days").and_then(|v| v.as_i64()) {
         cmd.args(["--window-days", &days.to_string()]);
     }
@@ -1035,23 +1087,45 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
 
 /// Hold `<data dir>/.spawn.lock` for as long as one spawn is under way.
 /// `None` when another spawner holds it: that one is starting the crawl.
+/// Only a plain file is locked and the open refuses to follow a symlink,
+/// as for the daemon's own lock; and only "would block" means another
+/// spawner, since anything else (a filesystem without flock) is a failure
+/// to lock, and saying a crawl is starting when none is would hold every
+/// spawn back for good.
 fn take_spawn_lock() -> Result<Option<std::fs::File>, BiteError> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = bite_core::config::data_dir().join(".spawn.lock");
+    let lock_error = |what: &str, e: std::io::Error| {
+        BiteError::from(BridgeError::new(
+            "index_error",
+            format!("cannot {what} the spawn lock {}: {e}", path.display()),
+        ))
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            return Err(BiteError::from(BridgeError::new(
+                "index_error",
+                format!(
+                    "{} is not a plain file, so it cannot be the spawn lock",
+                    path.display()
+                ),
+            )));
+        }
+    }
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
-        .map_err(|e| {
-            BiteError::from(BridgeError::new(
-                "index_error",
-                format!("cannot open the spawn lock: {e}"),
-            ))
-        })?;
-    Ok(fs2::FileExt::try_lock_exclusive(&lock).ok().map(|()| lock))
+        .map_err(|e| lock_error("open", e))?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(lock_error("lock", e)),
+    }
 }
 
 // ── index-backed search (fast path) ──
@@ -1335,7 +1409,7 @@ fn auto_refresh_if_stale() {
 /// (additive contract — absent means 0).
 fn respawn_eligible(state: &str, age_ms: u64, threshold_hours: u64, failures: u64) -> bool {
     state == "never_run"
-        || (state == "failed" && failures < 5)
+        || (state == "failed" && failures < crate::daemon::MAX_EAGER_FAILURES)
         || stale_after_ms(age_ms, threshold_hours)
 }
 
@@ -2053,6 +2127,16 @@ fn bulk_spawn(name: &str, params: &Value) -> Result<Value, BiteError> {
     }
 
     let bin = crawl_binary()?;
+    // The spawners' lock, as for a crawl: a bulk job and a crawl started
+    // together would each write the pidfile over the other's, and one
+    // worker would be invisible to cancel, to the busy check and to the
+    // daemon.
+    let Some(_spawn_lock) = take_spawn_lock()? else {
+        return Err(BiteError::from(BridgeError::new(
+            "already_running",
+            "another crawl/bulk job is running — cancel it first or wait",
+        )));
+    };
     if crawl_running() {
         return Err(BiteError::from(BridgeError::new(
             "already_running",
@@ -2061,6 +2145,7 @@ fn bulk_spawn(name: &str, params: &Value) -> Result<Value, BiteError> {
     }
 
     let mut cmd = std::process::Command::new(&bin);
+    cmd.process_group(0);
     cmd.args(["--bulk-op", op, "--bulk-mailbox", &mailbox]);
     if let Some(to) = to_mailbox {
         cmd.args(["--to-mailbox", to.as_str()]);
@@ -2094,18 +2179,25 @@ fn bulk_spawn(name: &str, params: &Value) -> Result<Value, BiteError> {
             cmd.args(["--set-junk", s.as_str()]);
         }
     }
-    let child = cmd
+    let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| BridgeError::new("index_error", format!("cannot spawn bulk worker: {e}")))?;
     let pid = child.id();
     // 0600 from the start, like the rest of the data dir's state
-    bite_core::fsops::write_private(
+    if let Err(e) = bite_core::fsops::write_private(
         &bite_core::config::data_dir().join("crawl.pid"),
         pid.to_string().as_bytes(),
-    )
-    .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
+    ) {
+        // A worker nobody can see is worse than none: take it back.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BiteError::from(BridgeError::new(
+            "index_error",
+            format!("cannot record the bulk job's pid, job stopped again: {e}"),
+        )));
+    }
     Ok(json!({
         "started": true,
         "job": name,
@@ -3169,6 +3261,39 @@ mod tests {
                 "{name} must not use the TTL-cached liveness probe"
             );
         }
+    }
+
+    /// A caller that runs work recording failures without failing (the
+    /// daemon's fold) reads the list before and after. On its own thread
+    /// with a deadline: the first version locked the list twice.
+    #[test]
+    fn a_caller_sees_the_background_failures_recorded_during_its_work() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let before = index_error_count();
+            record_index_error("daemon-test", "a failure during the caller's own work");
+            tx.send(index_errors_since(before))
+                .expect("the caller is waiting");
+        });
+        let seen = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the accessors must answer, not deadlock");
+        assert!(
+            seen.iter()
+                .any(|e| e == "daemon-test: a failure during the caller's own work"),
+            "got {seen:?}"
+        );
+        assert!(index_errors_since(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_pidfile_or_a_bite_parent_means_a_crawl_still_starting() {
+        assert!(crawl_is_starting(4242, true));
+        // No fresh pidfile and a parent that is not a bite process (this
+        // test binary's is cargo or a shell): not a crawl.
+        assert!(!crawl_is_starting(std::process::id() as i32, false));
+        // a pid that was never one: nothing can be said
+        assert_eq!(parent_is_bite(-1), None);
     }
 
     #[test]
