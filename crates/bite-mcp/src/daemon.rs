@@ -587,6 +587,8 @@ static DAEMON_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// never started, or that it stopped. `once` runs a single tick. A tick
 /// that could not do what it decided exits 1 under `--once`. A stop
 /// exits 0, or 3 under `--once` when it came before the tick could finish.
+/// A daemon whose bite was replaced on disk exits 0 at its next tick, so
+/// launchd starts the new one (`--once` exits 3: its tick never ran).
 pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
     let interval_ms = interval_secs.max(MIN_INTERVAL_SECS).saturating_mul(1000);
     // First of all, so a stop that arrives while the daemon is still
@@ -599,6 +601,13 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
             return Ok((1, json!({ "running_elsewhere": true, "pid": holder })));
         }
     }
+    // What this daemon started from, so it can tell when the bite on disk
+    // is no longer that file (see `step_aside`).
+    let started_from = started_from(
+        std::env::current_exe().ok(),
+        std::env::args_os().next(),
+        &file_identity,
+    );
     // A daemon that restarted, or a `--once` with no memory of its own,
     // keeps what the daemon before it knew: when it last started a crawl,
     // and how many starts ended silently.
@@ -618,10 +627,29 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
         }
     }
 
+    // How many daemons in a row stepped aside before any of them ticked,
+    // as the heartbeat before this one says. Three, and this one stays up
+    // (see `MAX_STEP_ASIDES`).
+    let mut step_asides = previous_step_asides();
+    let mut said_staying = false;
     let mut unclean = false;
     loop {
         if stopped() {
             break;
+        }
+        if step_asides >= MAX_STEP_ASIDES {
+            if !said_staying {
+                eprintln!(
+                    "bite daemon: {MAX_STEP_ASIDES} indexers in a row stepped aside before any tick; staying up and ticking regardless"
+                );
+                said_staying = true;
+            }
+        } else if let Some(path) = replaced(&started_from, &file_identity) {
+            let stepped_aside = step_aside(&path, step_asides + 1);
+            return Ok((
+                stepped_aside_exit(once),
+                json!({ "stopped": true, "stepped_aside": stepped_aside }),
+            ));
         }
         let started_ms = crate::index::now_ms();
         let Tick::Done(done) = tick() else {
@@ -634,6 +662,8 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
             // thing that catches up when the disk is freed.
             eprintln!("bite daemon: cannot write the heartbeat: {e}");
         }
+        // A tick ran: whatever was inherited is history.
+        step_asides = 0;
         unclean |= !done.clean || written.is_err();
         if once {
             return match written {
@@ -1002,6 +1032,148 @@ fn tick() -> Tick {
     })
 }
 
+/// What identifies a file on disk: where it is and when it was last
+/// written. Another file, or the same path written again, has another
+/// identity. Read through `file_identity`, compared with `bite_on_disk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+/// The identity of the file at `path`, following a symlink as a process
+/// start does.
+pub fn file_identity(path: &std::path::Path) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    })
+}
+
+/// What the bite on disk is, next to the one this daemon started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDisk {
+    /// This daemon never learned what it started from: nothing to compare.
+    Unknown,
+    /// Gone, and nothing took its place. There is no new bite to start,
+    /// and launchd would fail to relaunch one every few seconds, so a
+    /// daemon whose bite was deleted keeps running.
+    Missing,
+    /// The same file.
+    Same,
+    /// Another file: a newer bite was installed in its place.
+    Replaced,
+}
+
+/// Pure. A read that fails for any reason other than a missing file (a
+/// busy volume, a moment of `EACCES`) is no verdict: `Unknown`, and the
+/// next tick asks again.
+pub fn bite_on_disk(started: Option<FileIdentity>, now: std::io::Result<FileIdentity>) -> OnDisk {
+    match (started, now) {
+        (None, _) => OnDisk::Unknown,
+        (Some(_), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Missing,
+        (Some(_), Err(_)) => OnDisk::Unknown,
+        (Some(started), Ok(now)) if started == now => OnDisk::Same,
+        (Some(_), Ok(_)) => OnDisk::Replaced,
+    }
+}
+
+/// The files this daemon started from, to notice a change in any of them
+/// (see `step_aside`): its executable, and the path it was started by
+/// when that is another absolute path. On Linux `current_exe` is
+/// `/proc/self/exe`, with symlinks resolved, so a package manager's
+/// `bin/bite` is only in the second; on macOS the two are one. Pure but
+/// for `read`, which is passed in so the rule is a test.
+pub fn started_from(
+    exe: Option<std::path::PathBuf>,
+    started_by: Option<std::ffi::OsString>,
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<FileIdentity>,
+) -> Vec<(std::path::PathBuf, FileIdentity)> {
+    let by_name = started_by
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && Some(path) != exe.as_ref());
+    exe.into_iter()
+        .chain(by_name)
+        .filter_map(|path| read(&path).ok().map(|identity| (path, identity)))
+        .collect()
+}
+
+/// How many daemons in a row may step aside before any of them ticked
+/// before the check is left alone for the next one. On a filesystem that
+/// reports unstable file numbers every daemon would read its bite as
+/// replaced at once, and launchd would restart the indexer every few
+/// seconds for good.
+pub const MAX_STEP_ASIDES: u64 = 3;
+
+/// What the heartbeat before this one says about stepping aside, read
+/// before it is replaced.
+fn previous_step_asides() -> u64 {
+    read_heartbeat(&heartbeat_path())
+        .and_then(|beat| beat.detail.get("stepped_aside")?.get("count")?.as_u64())
+        .unwrap_or(0)
+}
+
+/// The first of the files this daemon started from that is another file
+/// now. Pure but for `read`, which is passed in so the rule is a test.
+pub fn replaced(
+    started_from: &[(std::path::PathBuf, FileIdentity)],
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<FileIdentity>,
+) -> Option<std::path::PathBuf> {
+    started_from.iter().find_map(|(path, identity)| {
+        (bite_on_disk(Some(*identity), read(path)) == OnDisk::Replaced).then(|| path.clone())
+    })
+}
+
+/// How a daemon that stepped aside exits: cleanly, so a supervisor that
+/// restarts it does; under `--once`, as one stopped before its tick.
+pub fn stepped_aside_exit(once: bool) -> i32 {
+    if once {
+        3
+    } else {
+        0
+    }
+}
+
+/// This tick is the daemon's last: the bite on disk at `path` is another
+/// file. A daemon runs the code it started with, so an upgraded `bite` is
+/// not in use until the old daemon makes way, and launchd (`KeepAlive`)
+/// starts the new one at once. The heartbeat says what happened, counts
+/// it (`count`, so three in a row are recognised), and names the version
+/// that wrote it; it names no path, because `index_status` hands `detail`
+/// to every client. What the next daemon inherits from it, the last start
+/// and the silent failures, passes through untouched. The path is said on
+/// stdout, for whoever runs the daemon by hand.
+fn step_aside(path: &std::path::Path, count: u64) -> Value {
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    let beat = Heartbeat {
+        last_tick_ms: crate::index::now_ms(),
+        action: Action::None,
+        pid: std::process::id(),
+        version: version.clone(),
+        crawl_started_ms: last_spawn_ms(),
+        silent_failures: SILENT_FAILURES.load(Ordering::SeqCst),
+        detail: json!({
+            "stepped_aside": {
+                "reason": "the bite on disk is not the one this daemon started from",
+                "count": count,
+            },
+        }),
+    };
+    if let Err(e) = write_heartbeat(&beat) {
+        // The reason to go stands whatever this says.
+        eprintln!("bite daemon: cannot write the heartbeat: {e}");
+    }
+    json!({ "program": path.display().to_string(), "version": version })
+}
+
 /// Who holds the data dir's daemon lock.
 enum DaemonLock {
     /// This process does, until it exits.
@@ -1146,6 +1318,135 @@ mod tests {
     /// An epoch-ms stamp `ago` before NOW; a negative `ago` is after it.
     fn stamp(ago: i64) -> Option<u64> {
         Some((NOW as i64 - ago) as u64)
+    }
+
+    /// int-wnwg1w#ac6: when the `bite` on disk is not the one the daemon
+    /// started (version or content differs), the daemon can tell, and can
+    /// tell that from the same file, from a deleted one and from knowing
+    /// nothing.
+    #[test]
+    fn a_replaced_bite_is_told_from_the_same_one_from_none_and_from_a_deleted_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("bite");
+        std::fs::write(&path, "one").expect("write the bite");
+        let started = file_identity(&path).expect("the bite's identity");
+
+        assert_eq!(
+            bite_on_disk(Some(started), file_identity(&path)),
+            OnDisk::Same
+        );
+
+        // Written again in place.
+        std::fs::write(&path, "one, and more").expect("rewrite the bite");
+        assert_eq!(
+            bite_on_disk(Some(started), file_identity(&path)),
+            OnDisk::Replaced
+        );
+
+        // Another file renamed over it, the way an installer does it.
+        let started = file_identity(&path).expect("the second identity");
+        let newer = dir.path().join("bite.new");
+        std::fs::copy(&path, &newer).expect("a copy of the same bytes");
+        std::fs::rename(&newer, &path).expect("put it in the bite's place");
+        assert_eq!(
+            bite_on_disk(Some(started), file_identity(&path)),
+            OnDisk::Replaced,
+            "the same bytes in another file are another bite"
+        );
+
+        // Deleted, with nothing in its place.
+        std::fs::remove_file(&path).expect("delete the bite");
+        assert_eq!(
+            bite_on_disk(Some(started), file_identity(&path)),
+            OnDisk::Missing
+        );
+
+        // Knowing nothing, or unable to read now.
+        assert_eq!(bite_on_disk(None, file_identity(&path)), OnDisk::Unknown);
+        let refused = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(bite_on_disk(Some(started), refused), OnDisk::Unknown);
+    }
+
+    /// int-wnwg1w#ac6: the daemon exits at its next tick, cleanly, so
+    /// launchd starts the new one; a `--once` that never got to its tick
+    /// exits as one that was stopped.
+    #[test]
+    fn a_daemon_that_stepped_aside_exits_cleanly() {
+        assert_eq!(stepped_aside_exit(false), 0);
+        assert_eq!(stepped_aside_exit(true), 3);
+    }
+
+    /// int-wnwg1w#ac6: the files watched are the executable and, when it
+    /// is another absolute path, the one it was started by; a relative
+    /// one is ignored.
+    #[test]
+    fn the_files_watched_are_the_executable_and_the_absolute_name_it_was_started_by() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("bite");
+        let link = dir.path().join("bin").join("bite");
+        std::fs::write(&exe, "one").expect("the executable");
+        std::fs::create_dir_all(link.parent().expect("bin")).expect("bin dir");
+        std::os::unix::fs::symlink(&exe, &link).expect("the link it was started by");
+        let names = |started_by: Option<&str>| {
+            started_from(
+                Some(exe.clone()),
+                started_by.map(std::ffi::OsString::from),
+                &file_identity,
+            )
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(names(None), vec![exe.clone()]);
+        assert_eq!(
+            names(Some(exe.to_str().unwrap())),
+            vec![exe.clone()],
+            "the same path, however it was started by, is one file"
+        );
+        assert_eq!(
+            names(Some("bite")),
+            vec![exe.clone()],
+            "a relative name is no path to watch"
+        );
+        assert_eq!(
+            names(Some(link.to_str().unwrap())),
+            vec![exe.clone(), link.clone()],
+            "another absolute path is watched too"
+        );
+    }
+
+    /// int-wnwg1w#ac6: a change in either file the daemon started from
+    /// makes it step aside, and it names that one; a file that was
+    /// deleted does not.
+    #[test]
+    fn a_change_in_either_file_the_daemon_started_from_counts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("bite");
+        let link = dir.path().join("bin").join("bite");
+        std::fs::write(&exe, "one").expect("the executable");
+        std::fs::create_dir_all(link.parent().expect("bin")).expect("bin dir");
+        std::os::unix::fs::symlink(&exe, &link).expect("the link it was started by");
+        let started = vec![
+            (exe.clone(), file_identity(&exe).expect("read")),
+            (link.clone(), file_identity(&link).expect("read")),
+        ];
+        assert_eq!(replaced(&started, &file_identity), None);
+
+        // The link now leads to another file.
+        let newer = dir.path().join("bite.new");
+        std::fs::write(&newer, "two").expect("a new file");
+        let staging = dir.path().join("bin").join("staging");
+        std::os::unix::fs::symlink(&newer, &staging).expect("a new link");
+        std::fs::rename(&staging, &link).expect("retarget the link");
+        assert_eq!(
+            replaced(&started, &file_identity),
+            Some(link.clone()),
+            "the path the daemon was started by is the one named"
+        );
+
+        // Deleted, with nothing in its place: no change that matters.
+        std::fs::remove_file(&link).expect("delete the link");
+        assert_eq!(replaced(&started, &file_identity), None);
     }
 
     /// One row: what the tick read, and what it should do. Unnamed fields

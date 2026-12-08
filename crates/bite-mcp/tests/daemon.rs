@@ -8,35 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-/// The fake helper is a bin of bite-bridge; locate it in the shared target
-/// dir (the same lookup as mcp_smoke.rs).
-fn fake_helper_path() -> PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    let dir = exe.parent().expect("test exe dir");
-    let candidate = profile_dir_from(dir).join("bite-fake-helper");
-    assert!(
-        candidate.exists(),
-        "bite-fake-helper not built at {} — run `cargo test --workspace`",
-        candidate.display()
-    );
-    candidate
-}
+#[allow(dead_code)] // each test binary takes the part of this it needs
+mod common;
 
-/// `target/<profile>/` from the directory the test binary runs from
-/// (Cargo ≤1.99: `deps/`; Cargo 1.100: `build/<package>/<hash>/out/`).
-fn profile_dir_from(dir: &Path) -> PathBuf {
-    if dir.ends_with("out") {
-        let mut profile = dir.to_path_buf();
-        profile.pop();
-        profile.pop();
-        profile.pop();
-        if profile.ends_with("build") {
-            profile.pop();
-            return profile;
-        }
-    }
-    dir.ancestors().nth(1).expect("target dir").to_path_buf()
-}
+use common::fake_helper_path;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -122,6 +97,23 @@ impl Home {
         let mut cmd = self.bite();
         cmd.env("BITE_FAKE_CRAWL", behaviour)
             .env("BITE_FAKE_CRAWL_DIR", self.data())
+            .arg("daemon")
+            .arg("run")
+            .args(args);
+        cmd
+    }
+
+    /// `bite daemon run` from `program`, with the stand-in crawl worker in
+    /// `behaviour`: for a daemon that has to run from a path the test can
+    /// change.
+    fn daemon_from(&self, program: &Path, behaviour: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("HOME", self.path())
+            .env("BITE_HELPER_BIN", fake_helper_path())
+            .env_remove("BITE_FAKE_SCENARIO")
+            .env("BITE_FAKE_CRAWL", behaviour)
+            .env("BITE_FAKE_CRAWL_DIR", self.data())
+            .stdin(Stdio::null())
             .arg("daemon")
             .arg("run")
             .args(args);
@@ -319,6 +311,11 @@ struct Daemon(Option<Child>);
 impl Daemon {
     fn start(mut cmd: Command) -> Self {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        Daemon(Some(cmd.spawn().expect("start the daemon")))
+    }
+
+    /// Start it with its output left as the caller set it.
+    fn start_as(mut cmd: Command) -> Self {
         Daemon(Some(cmd.spawn().expect("start the daemon")))
     }
 
@@ -677,20 +674,117 @@ fn a_long_crawl_is_ingested_and_folded_by_a_later_tick() {
     });
 
     // The crawl ends about twenty-five seconds in; the next tick ingests
-    // its batch, and the full-text index is folded after it.
+    // its batch, and the full-text index is folded after it. A reader can
+    // land inside that tick, with the rows in and their batch not yet
+    // cleared, so what is waited for is the whole of it.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let status = home.status();
-        if status["total"] == 3 {
-            assert_eq!(status["fts_indexed"], true, "status: {status}");
-            assert_eq!(status["pending_batches"], 0, "status: {status}");
+        if status["total"] == 3
+            && status["fts_indexed"] == json!(true)
+            && status["pending_batches"] == json!(0)
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the long crawl was never indexed: {status}"
+            "the long crawl was never indexed and folded: {status}"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
     assert!(stop(child, 2).success());
+}
+
+/// int-wnwg1w#ac6: when the `bite` on disk is not the one the daemon
+/// started (version or content differs), the daemon exits at its next tick
+/// so launchd starts the new one, and the heartbeat names the version that
+/// wrote it. A bite that was deleted, with nothing in its place, does not
+/// end the daemon.
+#[test]
+fn a_replaced_bite_makes_the_daemon_step_aside_at_its_next_tick() {
+    let home = Home::new();
+    let exe = home.path().join("bite");
+    // A second name for the bite under test, in a place the test can
+    // change: the build's own file stays as it is.
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_bite"), &exe).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_bite"), &exe).expect("a copy of the bite under test");
+    }
+    let out = home.path().join("daemon.out");
+    let mut cmd = home.daemon_from(&exe, "done", &["--interval-secs", "1", "--json"]);
+    cmd.stdout(std::fs::File::create(&out).expect("the daemon's output"));
+    let daemon = Daemon::start_as(cmd);
+    let pid = daemon.id();
+    home.wait_for("the daemon's first tick", 90, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(pid)))
+    });
+
+    // Deleted, with nothing in its place: the daemon keeps ticking.
+    let ticked_at = last_heartbeat(&home.data())
+        .and_then(|beat| beat["last_tick_ms"].as_u64())
+        .expect("the first heartbeat");
+    std::fs::remove_file(&exe).expect("delete the bite");
+    home.wait_for("a tick after the bite was deleted", 90, |data| {
+        last_heartbeat(data)
+            .and_then(|beat| beat["last_tick_ms"].as_u64())
+            .is_some_and(|at| at > ticked_at)
+    });
+    assert!(
+        pid_alive(pid as i32),
+        "a deleted bite does not end the daemon"
+    );
+
+    // Another file in its place: the next tick is its last.
+    std::fs::write(home.path().join("bite.new"), "#!/bin/sh\nexit 0\n").expect("a new file");
+    std::fs::rename(home.path().join("bite.new"), &exe).expect("put it in the bite's place");
+    let mut child = daemon.end();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let status = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(waited) => waited.expect("wait for the daemon"),
+        Err(_) => {
+            // SAFETY: this test started it; leave nothing behind.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            panic!("the daemon did not step aside within 60 s of its bite being replaced");
+        }
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "it makes way cleanly, as a supervisor that restarts it expects"
+    );
+    let printed: Value = serde_json::from_slice(&std::fs::read(&out).expect("the daemon's output"))
+        .expect("one JSON object on stdout");
+    assert_eq!(printed["stopped"], json!(true));
+    assert_eq!(
+        printed["stepped_aside"]["program"],
+        json!(exe.to_str().unwrap())
+    );
+    assert_eq!(
+        printed["stepped_aside"]["version"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
+    let beat = last_heartbeat(&home.data()).expect("the last heartbeat");
+    assert_eq!(
+        beat["version"],
+        json!(env!("CARGO_PKG_VERSION")),
+        "the heartbeat names the version that wrote it: {beat}"
+    );
+    assert_eq!(beat["pid"].as_u64(), Some(u64::from(pid)));
+    assert_eq!(
+        beat["action"],
+        json!("none"),
+        "nothing was done to the index"
+    );
+    assert_eq!(
+        beat["detail"]["stepped_aside"],
+        json!({
+            "reason": "the bite on disk is not the one this daemon started from",
+            "count": 1,
+        }),
+        "the heartbeat says why, counts it, and names no path: {beat}"
+    );
 }
