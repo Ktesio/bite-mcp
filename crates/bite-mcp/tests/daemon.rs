@@ -144,11 +144,10 @@ impl Home {
             .unwrap_or(0)
     }
 
-    /// The pid of the first crawl the stand-in ran, once it ran: it
-    /// records `<pid> <behaviour>` per run.
+    /// The pid of the first crawl the stand-in ran, once its record can
+    /// be read.
     fn first_crawl_pid(&self) -> Option<i32> {
-        let text = std::fs::read_to_string(self.data().join("fake-crawl-calls")).ok()?;
-        text.lines().next()?.split_whitespace().next()?.parse().ok()
+        first_crawl_pid_in(&self.data())
     }
 
     fn crawl_pid(&self) -> Option<i32> {
@@ -245,6 +244,15 @@ fn last_action(data: &Path) -> Option<String> {
 /// The last tick's heartbeat on disk.
 fn last_heartbeat(data: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(data.join("indexer-state.json")).ok()?).ok()
+}
+
+/// The pid of the first crawl the stand-in ran under `data`, once its
+/// record can be read. The stand-in appends `<pid> <behaviour>` per run
+/// and creates the file a moment before the first line is in it, so the
+/// file existing is not the record being there.
+fn first_crawl_pid_in(data: &Path) -> Option<i32> {
+    let text = std::fs::read_to_string(data.join("fake-crawl-calls")).ok()?;
+    text.lines().next()?.split_whitespace().next()?.parse().ok()
 }
 
 /// The JSON a successful `bite` command printed.
@@ -626,7 +634,7 @@ fn a_finished_crawl_does_not_linger_as_a_live_one() {
     // first overwrites its heartbeat at once, so "spawned" may never be
     // seen at all.
     home.wait_for("the crawl to be started", 90, |data| {
-        data.join("fake-crawl-calls").exists()
+        first_crawl_pid_in(data).is_some()
     });
     let crawl = home.first_crawl_pid().expect("the crawl the stand-in ran");
 
