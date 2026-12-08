@@ -6,12 +6,16 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::{json, Value};
 
+#[allow(dead_code)] // each test binary takes the part of this it needs
+mod common;
+
 /// The fake helper is a bin of bite-bridge; locate it in the shared target dir.
 fn fake_helper_path() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("test exe");
     let dir = exe.parent().expect("test exe dir");
     let debug_dir = profile_dir_from(dir);
     let candidate = debug_dir.join("bite-fake-helper");
+    common::ensure_fake_helper(&candidate);
     assert!(
         candidate.exists(),
         "bite-fake-helper not built at {} — run `cargo test --workspace`",
@@ -102,13 +106,6 @@ impl McpProc {
     /// Start with an explicit helper scenario and extra env for the server
     /// process (e.g. `BITE_TIMEOUT_SECS` to bound per-call budgets).
     fn start_scenario(scenario: Value, extra_env: &[(&str, &str)]) -> Self {
-        let mut scenario_file = tempfile::Builder::new()
-            .prefix("bite-mcp-smoke-")
-            .suffix(".json")
-            .tempfile()
-            .expect("scenario temp file");
-        write!(scenario_file, "{}", scenario).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
         // Isolated data dir: the durable idempotency ledger lives under
         // the data dir (HOME on macOS, XDG_DATA_HOME on Linux), and keyed
         // smoke tests must never read or write the developer's real
@@ -118,6 +115,20 @@ impl McpProc {
             .prefix("bite-mcp-smoke-data-")
             .tempdir()
             .expect("isolated data dir");
+        Self::start_in(data_dir, scenario, extra_env)
+    }
+
+    /// Start against `data_dir`, a data dir the test prepared first: what
+    /// the server has to find there (a stand-in crawl worker) is in place
+    /// before the first request.
+    fn start_in(data_dir: tempfile::TempDir, scenario: Value, extra_env: &[(&str, &str)]) -> Self {
+        let mut scenario_file = tempfile::Builder::new()
+            .prefix("bite-mcp-smoke-")
+            .suffix(".json")
+            .tempfile()
+            .expect("scenario temp file");
+        write!(scenario_file, "{}", scenario).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
         cmd.args(["mcp"])
             .env("BITE_HELPER_BIN", fake_helper_path())
             .env("BITE_FAKE_SCENARIO", scenario_file.path())
@@ -208,6 +219,233 @@ impl Drop for McpProc {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// What `ps` says of `pid`: its state letter, then its executable's
+/// name. Empty when there is no such process. `Z` is one that exited and
+/// waits to be collected.
+fn ps_line(pid: i32) -> String {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat= -o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Ends the crawl a test's server started, however the test ends. The
+/// stand-in worker leaves on its own, but nothing may outlive the HOME it
+/// was started in.
+struct Crawl(std::path::PathBuf);
+
+impl Drop for Crawl {
+    fn drop(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.0.join("crawl.pid")) else {
+            return;
+        };
+        let Ok(pid) = text.trim().parse::<i32>() else {
+            return;
+        };
+        // A pid read from disk is signalled only when `ps` shows the
+        // stand-in's name and a process that has not exited: the number
+        // can be anyone's by now, and a finished one still answers
+        // `kill -0` until its parent collects it.
+        let line = ps_line(pid);
+        let mut columns = line.splitn(2, char::is_whitespace);
+        let state = columns.next().unwrap_or("");
+        let name = columns.next().unwrap_or("");
+        // The whole path, under this test's HOME: the developer's own
+        // indexer runs a worker of the same name.
+        let ours = name == self.0.join("bin").join("bite-crawl").display().to_string();
+        if state.is_empty() || state.starts_with('Z') || !ours {
+            return;
+        }
+        // SAFETY: a plain SIGTERM to a process this test's server started.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let line = ps_line(pid);
+            let gone = line.is_empty() || line.starts_with('Z');
+            if gone || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn wait_until(what: &str, secs: u64, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// int-wnwg1w#ac5: while the indexer is on duty, a Mail search through
+/// `bite mcp` starts no crawl. It is on duty while it is registered as a
+/// login item and its daemon is alive, or it was registered a moment ago.
+/// Registered with no daemon it is not, and the same search starts a
+/// crawl, as it does with nothing registered. The agent is registered
+/// the way a person would, with launchctl replaced by the stand-in.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mail_search_lazy_spawn_stands_down_while_the_indexer_is_on_duty() {
+    let data_dir = tempfile::Builder::new()
+        .prefix("bite-mcp-smoke-home-")
+        .tempdir()
+        .expect("isolated HOME");
+    let home = data_dir.path().to_path_buf();
+    let bite_data = home.join("Library/Application Support/bite");
+    std::fs::create_dir_all(bite_data.join("bin")).expect("bin dir");
+    std::fs::copy(fake_helper_path(), bite_data.join("bin").join("bite-crawl"))
+        .expect("install the stand-in crawl worker");
+    let crawl_dir = bite_data.display().to_string();
+    let mut mcp = McpProc::start_in(
+        data_dir,
+        json!({ "echo": true }),
+        &[
+            ("BITE_FAKE_CRAWL", "done"),
+            ("BITE_FAKE_CRAWL_DIR", &crawl_dir),
+        ],
+    );
+    let _crawl = Crawl(bite_data.clone());
+    let calls = bite_data.join("fake-crawl-calls");
+    let starts = || {
+        std::fs::read_to_string(&calls)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    };
+    let launchctl = common::stand_in(&home);
+    let plist = home
+        .join("Library/LaunchAgents")
+        .join(format!("{}.plist", common::LABEL));
+    let agent = |verb: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
+        cmd.env("HOME", &home)
+            .env("BITE_HELPER_BIN", fake_helper_path())
+            .stdin(Stdio::null());
+        common::stand_in_env(&mut cmd, &launchctl, &home);
+        let out = cmd
+            .args(["daemon", verb, "--json"])
+            .output()
+            .expect("run bite daemon");
+        assert!(
+            out.status.success(),
+            "bite daemon {verb}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // The plist's time is this test's to set: dated to now, the agent
+    // reads as starting; dated long ago, as registered with no daemon
+    // unless one is alive.
+    let date_plist = |ago: std::time::Duration| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&plist)
+            .expect("the plist")
+            .set_modified(std::time::SystemTime::now() - ago)
+            .expect("date the plist");
+    };
+    // One Mail search, as a client sends it: the index is asked for
+    // first. A crawl the server started is recorded before it answers.
+    let search = |mcp: &mut McpProc| {
+        mcp.request(
+            "tools/call",
+            json!({ "name": "index_status", "arguments": {} }),
+        );
+        mcp.request(
+            "tools/call",
+            json!({ "name": "mail_messages_search", "arguments": { "query": "quarterly" } }),
+        );
+    };
+    // What a spawn by the server leaves at once: it writes `crawl.pid`
+    // before it answers. The worker's own record comes later, so that is
+    // looked at too, after a moment.
+    let pid_file = bite_data.join("crawl.pid");
+    let pid_stamp = || {
+        std::fs::metadata(&pid_file)
+            .ok()
+            .and_then(|m| m.modified().ok())
+    };
+    let no_spawn_by_the_server = |before: Option<std::time::SystemTime>, why: &str| {
+        let after = pid_stamp();
+        assert!(
+            after == before || (before.is_some() && after.is_none()),
+            "{why}: the server wrote {after:?} where there was {before:?}"
+        );
+    };
+    let recorded = |n: usize, why: &str| {
+        std::thread::sleep(std::time::Duration::from_millis(2_000));
+        assert_eq!(starts(), n, "{why}");
+    };
+
+    // Registered a moment ago: the daemon's job, so the server starts
+    // nothing.
+    agent("install");
+    let before = pid_stamp();
+    search(&mut mcp);
+    no_spawn_by_the_server(
+        before,
+        "a registered agent leaves the crawls to the daemon, but the server started one",
+    );
+    recorded(0, "and no worker was started");
+
+    // Registered long ago, its daemon alive: still the daemon's job. The
+    // daemon starts a crawl of its own first, since nothing was ever
+    // crawled: it is made to fail, so it stages no rows and a search from
+    // the index is still a search that could start one. That crawl is
+    // counted, and it is the only one.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
+    cmd.env("HOME", &home)
+        .env("BITE_FAKE_CRAWL", "fail")
+        .env("BITE_FAKE_CRAWL_DIR", &crawl_dir)
+        .args(["daemon", "run", "--interval-secs", "1", "--json"])
+        .stdin(Stdio::null());
+    let daemon = common::Started::start(cmd);
+    // The daemon is alive to a reader from its first heartbeat on.
+    let heartbeat = bite_data.join("indexer-state.json");
+    wait_until("the daemon's first tick", 90, || {
+        std::fs::read(&heartbeat)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(daemon.id())))
+    });
+    let crawl_state = bite_data.join("crawl-state.json");
+    wait_until("the daemon's first crawl", 90, || {
+        std::fs::read(&crawl_state)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|state| state["state"] == json!("failed"))
+    });
+    assert_eq!(starts(), 1, "the daemon's crawl, and only that one");
+    // Make a crawl due again without the daemon starting one: it spaces
+    // its own starts, so from here only a server could.
+    let _ = std::fs::remove_file(&crawl_state);
+    let _ = std::fs::remove_file(bite_data.join("crawl.pid"));
+    date_plist(std::time::Duration::from_secs(3_600));
+    let before = pid_stamp();
+    search(&mut mcp);
+    no_spawn_by_the_server(
+        before,
+        "a live daemon leaves no crawl to the server, but the server started one",
+    );
+    recorded(1, "the daemon's crawl is still the only one");
+
+    // Registered, with no daemon: as with nothing registered, the search
+    // starts one. The server keeps an alive verdict for five seconds, so
+    // it is searched again until that has passed and the gate opens.
+    daemon.stop(10);
+    date_plist(std::time::Duration::from_secs(3_600));
+    wait_until("the lazy spawn's crawl", 60, || {
+        search(&mut mcp);
+        starts() == 2
+    });
 }
 
 #[test]
