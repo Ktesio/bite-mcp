@@ -273,8 +273,8 @@ A pre-start SIGTERM writes no state at all — a never-crawled install that is
 cancelled immediately stays `never_run` (and so stays eagerly
 respawn-eligible).
 
-`mirrors` is how the mirrors of the latest crawl pass went, the record
-`bite index status` reads each source's coverage from:
+`mirrors` is how the mirrors of the latest crawl pass went: the record
+`bite index status` reads each mirror's coverage from.
 
 ```json
 {
@@ -287,17 +287,28 @@ respawn-eligible).
 }
 ```
 
-A crawl pass begins with every mirror `pending`, stamped when the pass
-began, and a mirror overwrites its own entry when its run ended: `synced`
-with the records it staged, or not synced with the reason. `needs_permission`
-is the framework refusing access; `timeout` is the mirror not answering
-within its 300 s deadline (a permission dialog nobody answered holds it);
+`job_id` is the crawl pass the record describes. It equals the file's own
+`job_id` until a bulk job replaces that, so it is how a reader tells a
+record the bulk job carried forward from one that belongs to the file's
+pass. Each entry has the same four keys: `synced`; `reason`, null only
+when synced; `at_ms`, when the entry was written (for `pending` the start
+of the pass, for `timeout` the deadline, since the mirror is not waited
+for past it); and `rows`, the records staged, set only when synced, so
+`null` is not a count and `0` is a mirror with nothing to stage.
+
+A crawl pass begins with every mirror `pending`, and a mirror overwrites
+its own entry when its run has ended: synced, or not synced with the
+reason. `needs_permission` is EventKit or Contacts refusing access;
+`timeout` is the mirror not answering within its 300 s deadline, which may
+be a permission dialog nobody answered or a slow read; `read_failed` is a
+read that did not get through, which used to pass as an empty list; and
 `write_failed` is a batch that could not be written, which also fails the
-job. Every later state write carries the record, so it is whole in the
-terminal state; a pass that ended before the mirrors (failed, cancelled, or
-still waiting for Mail) leaves them `pending`. A bulk job runs no mirrors
-and carries the record it found untouched. The record is additive: a reader
-that meets no `mirrors` key was left one by a worker that wrote none.
+job. The state is written after every mirror, so the file says at once how
+it went. A pass that has not reached the mirrors (failed, cancelled, still
+waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
+job runs no mirrors and carries the record it found untouched. The record
+is additive: a state file with no `mirrors` key was last written by a
+worker that predates the record.
 
 ### Batch files
 

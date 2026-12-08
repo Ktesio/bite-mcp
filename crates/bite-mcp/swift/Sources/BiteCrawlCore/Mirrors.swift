@@ -12,37 +12,46 @@ public final class SeqCounter {
     public init(_ v: Int = 0) { value = v }
 }
 
-/// How a mirror's run in one pass ended. One case per way it can go, so
-/// `bite index status` can say what is missing without guessing.
+/// How a mirror's run in a pass went, or that it has not run. One case
+/// per way it can go, so `bite index status` can say what is missing
+/// without guessing.
 public enum MirrorOutcome {
     /// The pass has not reached this mirror.
     case pending
-    /// The framework refused access: a permission a person has to grant.
+    /// EventKit or Contacts refused access: a permission a person has to
+    /// grant.
     case denied
-    /// The deadline passed before the mirror answered (a pending permission
-    /// dialog holds it).
+    /// The deadline passed before the mirror answered.
     case timedOut
     /// A batch could not be written.
     case writeFailed
+    /// The read itself failed, so what was staged is not the whole of it.
+    case readFailed
     /// Read and staged: `rows` records, every batch written.
     case synced(rows: Int)
 }
 
-/// What each mirror did in the pass under way, kept in crawl-state.json
+/// The mirrors a crawl pass runs: the keys of the `mirrors` record.
+public enum MirrorSource: String, CaseIterable {
+    case calendar, reminders, contacts
+}
+
+/// What each mirror did in the latest crawl pass, kept in crawl-state.json
 /// under `mirrors`: `{job_id, <source>: {synced, reason, at_ms, rows}}`.
 /// A crawl pass begins with every mirror `pending` and a mirror overwrites
-/// its own entry when it has run, so a pass that ended before the mirrors
-/// is seen for what it is. Every state write carries the record, and a job
-/// that runs no mirrors (a bulk job) leaves the one it found alone.
+/// its own entry when its run has ended, so a pass that has not reached the
+/// mirrors is seen for what it is. Every state write carries the record,
+/// and a job that runs no mirrors (a bulk job) carries the record it found
+/// untouched.
 public final class MirrorLog {
     public static let shared = MirrorLog()
 
-    /// The mirrors a full pass runs, in the order it runs them.
-    public static let sources = ["calendar", "reminders", "contacts"]
+    /// The mirrors a crawl pass runs, in the order it runs them.
+    public static let sources: [MirrorSource] = MirrorSource.allCases
 
     private let lock = NSLock()
-    /// The record as this process last wrote it: nil until a pass begins,
-    /// or a write asks for the record the state file holds.
+    /// The record as this process last wrote it: nil until a pass begins
+    /// here, or a state write loads the one the state file holds.
     private var record: [String: Any]?
     private let statePath: () -> URL
 
@@ -53,18 +62,20 @@ public final class MirrorLog {
     /// A crawl pass begins: every mirror is pending until it has run.
     public func begin(jobID: String, atMs: Int64) {
         lock.lock(); defer { lock.unlock() }
-        var record: [String: Any] = ["job_id": jobID]
-        for source in MirrorLog.sources {
-            record[source] = MirrorLog.entry(atMs: atMs, outcome: .pending)
-        }
-        self.record = record
+        record = MirrorLog.passBeginning(jobID: jobID, atMs: atMs)
     }
 
-    /// How one mirror's run ended.
-    public func set(_ source: String, atMs: Int64, outcome: MirrorOutcome) {
+    /// How one mirror's run went.
+    public func set(_ source: MirrorSource, atMs: Int64, outcome: MirrorOutcome) {
         lock.lock(); defer { lock.unlock() }
-        var current = (record ?? MirrorLog.existing(at: statePath())) ?? [:]
-        current[source] = MirrorLog.entry(atMs: atMs, outcome: outcome)
+        // A mirror that reports before any pass began here (which the
+        // worker never lets happen) gets a record of a pass that is not
+        // named, not a graft onto the one the state file holds: that one
+        // describes another pass.
+        var current = record
+            ?? MirrorLog.existing(at: statePath())
+            ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs)
+        current[source.rawValue] = MirrorLog.entry(atMs: atMs, outcome: outcome)
         record = current
     }
 
@@ -90,9 +101,18 @@ public final class MirrorLog {
         return obj["mirrors"] as? [String: Any]
     }
 
+    /// The record of a pass that begins: every mirror pending, stamped
+    /// `atMs`.
+    private static func passBeginning(jobID: Any, atMs: Int64) -> [String: Any] {
+        var record: [String: Any] = ["job_id": jobID]
+        for source in sources {
+            record[source.rawValue] = entry(atMs: atMs, outcome: .pending)
+        }
+        return record
+    }
+
     /// One mirror's entry, the same four keys whatever happened: `reason` is
-    /// null only when synced, and `rows` is set only when every batch was
-    /// written.
+    /// null only when synced, and `rows` is set only when synced.
     public static func entry(atMs: Int64, outcome: MirrorOutcome) -> [String: Any] {
         var entry: [String: Any] = [
             "synced": false, "reason": NSNull(), "at_ms": NSNull(), "rows": NSNull(),
@@ -106,6 +126,8 @@ public final class MirrorLog {
             entry["reason"] = "timeout"
         case .writeFailed:
             entry["reason"] = "write_failed"
+        case .readFailed:
+            entry["reason"] = "read_failed"
         case .synced(let rows):
             entry["synced"] = true
             entry["rows"] = rows
@@ -149,27 +171,39 @@ public enum Mirrors {
         Int64(Date().timeIntervalSince1970 * 1000)
     }
 
-    /// Run one mirror and record how it went under `source` in the pass's
-    /// `mirrors` record. A mirror that was refused access, or that did not
-    /// answer within the deadline, is skipped as it always was; only a
-    /// batch that could not be written fails the job (false).
-    private static func run(_ source: String, progress: @escaping (String, Int, Int) -> Void,
-                            body: @escaping () -> MirrorOutcome) -> Bool {
-        let outcome = withDeadline(deadlineSeconds, body: body) ?? .timedOut
+    /// Run one mirror and record how its run went under `source` in the
+    /// pass's `mirrors` record. A mirror that was refused access, cut off
+    /// by its deadline or read only partly is skipped without failing the
+    /// job, as a timeout always was; only a batch that could not be
+    /// written fails it (false).
+    static func run(_ source: MirrorSource,
+                    deadline: TimeInterval = deadlineSeconds,
+                    progress: @escaping (String, Int, Int) -> Void,
+                    body: @escaping () -> MirrorOutcome) -> Bool {
+        let outcome = withDeadline(deadline, body: body) ?? .timedOut
         MirrorLog.shared.set(source, atMs: nowMs(), outcome: outcome)
+        // One heartbeat after every mirror, written once the record is
+        // set, so the state file says at once how the mirror went: the
+        // next mirror may take its whole deadline, and a worker that is
+        // killed writes nothing more. The skip is said in `state` too, as
+        // before: that is what a person watches while the pass runs.
+        let snapshot = CrawlState.shared.snapshot
         if case .timedOut = outcome {
-            // Said in the state's window too, as before: that is what a
-            // person watches while the pass runs.
-            progress("mirror_skipped:\(source)", CrawlState.shared.snapshot.processed, CrawlState.shared.snapshot.found)
+            progress("mirror_skipped:\(source.rawValue)", snapshot.processed, snapshot.found)
+        } else if case .synced(let rows) = outcome {
+            progress("running", snapshot.processed, rows)
+        } else {
+            progress("running", snapshot.processed, snapshot.found)
         }
         if case .writeFailed = outcome { return false }
         return true
     }
 
     /// Calendar mirror: events from -90d to +180d across all calendars.
+    /// Returns false only when a batch write failed.
     @discardableResult
     public static func calendar(staging: URL, jobID: String, seq: SeqCounter, progress: @escaping (String, Int, Int) -> Void) -> Bool {
-        return run("calendar", progress: progress) {
+        return run(.calendar, progress: progress) {
             var writesOK = true
             var staged = 0
             func stage(_ records: inout [CrawlRecord]) {
@@ -217,15 +251,15 @@ public enum Mirrors {
                 }
             }
             stage(&records)
-            progress("running", CrawlState.shared.snapshot.processed, events.count)
             return writesOK ? .synced(rows: staged) : .writeFailed
         }
     }
 
     /// Reminders mirror: all lists, completed + incomplete.
+    /// Returns false only when a batch write failed.
     @discardableResult
     public static func reminders(staging: URL, jobID: String, seq: SeqCounter, progress: @escaping (String, Int, Int) -> Void) -> Bool {
-        return run("reminders", progress: progress) {
+        return run(.reminders, progress: progress) {
             var writesOK = true
             var staged = 0
             func stage(_ records: inout [CrawlRecord]) {
@@ -245,13 +279,16 @@ public enum Mirrors {
             guard granted else { return .denied }
 
             let lists = store.calendars(for: .reminder)
-            var all: [EKReminder] = []
+            var fetched: [EKReminder]?
             let done = DispatchSemaphore(value: 0)
             store.fetchReminders(matching: store.predicateForReminders(in: lists)) { items in
-                all = items ?? []
+                fetched = items
                 done.signal()
             }
             done.wait()
+            // No list came back: the read failed, and an empty one would
+            // look like nothing to sync.
+            guard let all = fetched else { return .readFailed }
 
             var records: [CrawlRecord] = []
             for r in all {
@@ -276,15 +313,15 @@ public enum Mirrors {
                 }
             }
             stage(&records)
-            progress("running", CrawlState.shared.snapshot.processed, all.count)
             return writesOK ? .synced(rows: staged) : .writeFailed
         }
     }
 
     /// Contacts mirror: all contacts in all containers.
+    /// Returns false only when a batch write failed.
     @discardableResult
     public static func contacts(staging: URL, jobID: String, seq: SeqCounter, progress: @escaping (String, Int, Int) -> Void) -> Bool {
-        return run("contacts", progress: progress) {
+        return run(.contacts, progress: progress) {
             var writesOK = true
             var staged = 0
             func stage(_ records: inout [CrawlRecord]) {
@@ -310,30 +347,36 @@ public enum Mirrors {
             var records: [CrawlRecord] = []
             let request = CNContactFetchRequest(keysToFetch: keys)
             request.keysToFetch = keys
-            try? store.enumerateContacts(with: request) { c, _ in
-                let emails = c.emailAddresses.map { $0.value as String }.prefix(10)
-                let phones = c.phoneNumbers.map { $0.value.stringValue }.prefix(10)
-                let name = [c.givenName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
-                records.append(CrawlRecord(
-                    app: "contacts",
-                    id: c.identifier,
-                    account: nil,
-                    container: nil,
-                    title: name.isEmpty ? c.organizationName : name,
-                    content: c.organizationName.isEmpty ? nil : c.organizationName,
-                    participants: emails.isEmpty && phones.isEmpty
-                        ? nil
-                        : (emails + phones).joined(separator: ", "),
-                    start_ms: nil, end_ms: nil, updated_ms: nil,
-                    read: nil, flagged: nil, junk: nil, completed: nil,
-                    priority: nil, props: nil
-                ))
-                if records.count >= 500 {
-                    stage(&records)
+            // The enumeration throws when it does not get through them
+            // all. That answer used to be dropped, and a read that stopped
+            // halfway looked like a short address book.
+            do {
+                try store.enumerateContacts(with: request) { c, _ in
+                    let emails = c.emailAddresses.map { $0.value as String }.prefix(10)
+                    let phones = c.phoneNumbers.map { $0.value.stringValue }.prefix(10)
+                    let name = [c.givenName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
+                        records.append(CrawlRecord(
+                            app: "contacts",
+                            id: c.identifier,
+                            account: nil,
+                            container: nil,
+                            title: name.isEmpty ? c.organizationName : name,
+                            content: c.organizationName.isEmpty ? nil : c.organizationName,
+                            participants: emails.isEmpty && phones.isEmpty
+                                ? nil
+                                : (emails + phones).joined(separator: ", "),
+                            start_ms: nil, end_ms: nil, updated_ms: nil,
+                            read: nil, flagged: nil, junk: nil, completed: nil,
+                            priority: nil, props: nil
+                        ))
+                        if records.count >= 500 {
+                            stage(&records)
+                        }
                 }
+            } catch {
+                return .readFailed
             }
             stage(&records)
-            progress("running", CrawlState.shared.snapshot.processed, staged)
             return writesOK ? .synced(rows: staged) : .writeFailed
         }
     }
