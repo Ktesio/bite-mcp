@@ -93,6 +93,10 @@ bite-crawl (Swift, detached worker): Mail crawl → staged JSONL batches
      │  batches/*.jsonl
      ▼
 bite (Rust) ingests them into the entity index (LanceDB) — instant local search
+
+bite daemon run (Rust, optional): ticks every minute, starts a crawl when
+      one is due and ingests staged batches, so the index stays current
+      with no MCP client open
 ```
 
 - **Native, not `osascript`.** Every call goes through Apple's own APIs
@@ -134,6 +138,8 @@ bite (Rust) ingests them into the entity index (LanceDB) — instant local searc
    [docs/permissions.md](docs/permissions.md).
 3. Denied something? `bite doctor --fix` opens the right System Settings panes
    (`bite doctor --json` for scripts — same report, same exit codes).
+4. `bite daemon run` keeps the index current on its own, with no client
+   open — see [docs/configuration.md](docs/configuration.md).
 
 ## Development
 

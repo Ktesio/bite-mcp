@@ -444,8 +444,22 @@ live bite-crawl process owns the pidfile). `crawl.alive` may serve a
 cached verdict on read-only status surfaces (`index_status`, the
 deferred-mail hints): up to ~5 s after a worker exits it can still report
 alive; crawl spawn and cancel always probe fresh. `waiting_mail` or
-`running` with `alive: false` means the worker is gone — run
-`bite index rebuild` to respawn immediately.
+`running` with `alive: false` means the worker is gone — `bite index
+rebuild` respawns it at once, and `bite daemon run` does so once its
+spacing allows. A crawl that has finished but not yet been collected by
+its parent does not count as alive, and a pidfile written under two
+seconds ago is kept while its pid is: a crawl that is still starting
+shows the spawner's name until its exec completes.
+
+Once a daemon has ticked, `index_status` also carries `indexer`: what the
+last tick wrote to `indexer-state.json`, with its age — `last_tick_ms`,
+`age_ms`, `action` (`spawned`, `ingested`, `waited`, `none`), `pid`,
+`version`, `crawl_started_ms` (when a daemon last started a crawl),
+`silent_failures` (how many starts ended without writing a terminal
+state) and a `detail` object — plus `alive`, whether that pid is still a
+running `bite daemon run` (read through `ps` from absolute paths, the
+executable's name and the arguments `daemon run` both required, and
+reported alive when no probe could run). The key is absent until then.
 
 Skipped mailboxes are not persisted per-mailbox: the reason lives transiently
 in `window` and `skipped` is a cumulative count, so zero-yield mailboxes are
