@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-cr94ew`: still true for these files as they are.
+id = "dec-cr94ew"
+date = "2026-12-08"
+note = "Still true after the login item slice: the tick rules are untouched; the run loop only gained the step-aside check in front of each tick."
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "03ada019361f726a78b0e5b9ae0c165735d40f7b"
