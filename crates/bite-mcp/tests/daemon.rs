@@ -144,6 +144,13 @@ impl Home {
             .unwrap_or(0)
     }
 
+    /// The pid of the first crawl the stand-in ran, once it ran: it
+    /// records `<pid> <behaviour>` per run.
+    fn first_crawl_pid(&self) -> Option<i32> {
+        let text = std::fs::read_to_string(self.data().join("fake-crawl-calls")).ok()?;
+        text.lines().next()?.split_whitespace().next()?.parse().ok()
+    }
+
     fn crawl_pid(&self) -> Option<i32> {
         std::fs::read_to_string(self.data().join("crawl.pid"))
             .ok()?
@@ -413,7 +420,7 @@ fn stops_between_ticks_with_a_whole_heartbeat() {
     let home = Home::new();
     home.seed_done(Duration::ZERO);
     let child = Daemon::start(home.daemon("fail", &["--interval-secs", "60"]));
-    home.wait_for("the first tick's heartbeat", 30, |data| {
+    home.wait_for("the first tick's heartbeat", 90, |data| {
         data.join("indexer-state.json").exists()
     });
 
@@ -434,7 +441,7 @@ fn stops_mid_tick_with_no_half_written_heartbeat() {
     let child = Daemon::start(home.daemon("sleep:60", &["--once"]));
     // The crawl has started: the tick is in its wait on the crawl, which
     // would last ten seconds.
-    home.wait_for("the crawl to start", 30, |data| {
+    home.wait_for("the crawl to start", 90, |data| {
         data.join("fake-crawl-calls").exists()
     });
 
@@ -515,7 +522,7 @@ fn a_second_daemon_is_refused() {
     let home = Home::new();
     home.seed_done(Duration::ZERO);
     let first = Daemon::start(home.daemon("fail", &["--interval-secs", "60"]));
-    home.wait_for("the first tick's heartbeat", 30, |data| {
+    home.wait_for("the first tick's heartbeat", 90, |data| {
         data.join("indexer-state.json").exists()
     });
 
@@ -539,7 +546,7 @@ fn the_lock_is_released_when_the_holder_dies() {
     let home = Home::new();
     home.seed_done(Duration::ZERO);
     let first = Daemon::start(home.daemon("fail", &["--interval-secs", "60"]));
-    home.wait_for("the first tick's heartbeat", 30, |data| {
+    home.wait_for("the first tick's heartbeat", 90, |data| {
         data.join("indexer-state.json").exists()
     });
     // SIGKILL: no clean exit, as after a crash.
@@ -591,7 +598,7 @@ fn a_tick_that_cannot_crawl_reports_it() {
     looped.seed_done(Duration::from_secs(20 * 60));
     std::fs::remove_file(looped.data().join("bin").join("bite-crawl")).expect("no worker");
     let child = Daemon::start(looped.daemon("done", &["--interval-secs", "1"]));
-    looped.wait_for("the failed tick on disk", 30, |data| {
+    looped.wait_for("the failed tick on disk", 90, |data| {
         last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(child.id())))
     });
     let failed = last_heartbeat(&looped.data()).expect("the heartbeat");
@@ -614,15 +621,18 @@ fn a_finished_crawl_does_not_linger_as_a_live_one() {
     let home = Home::new();
     home.seed_done(Duration::from_secs(20 * 60));
     let child = Daemon::start(home.daemon("done", &["--interval-secs", "1"]));
-    home.wait_for("the tick that started the crawl", 30, |data| {
-        last_action(data).as_deref() == Some("spawned")
+    // The crawl's own record gives its pid. The heartbeat cannot be
+    // looked to for it: with a one-second interval the tick after the
+    // first overwrites its heartbeat at once, so "spawned" may never be
+    // seen at all.
+    home.wait_for("the crawl to be started", 90, |data| {
+        data.join("fake-crawl-calls").exists()
     });
-    let crawl = last_heartbeat(&home.data()).expect("the heartbeat")["detail"]["crawl_pid"]
-        .as_u64()
-        .expect("the crawl's pid") as i32;
+    let crawl = home.first_crawl_pid().expect("the crawl the stand-in ran");
 
-    // The ticks after it have nothing to wait on.
-    home.wait_for("a tick with nothing to wait for", 15, |data| {
+    // The ticks after it have nothing to wait on: none of them says
+    // "waited".
+    home.wait_for("a tick with nothing to wait for", 90, |data| {
         last_action(data).as_deref() == Some("none")
     });
     assert!(
@@ -640,11 +650,13 @@ fn a_finished_crawl_does_not_linger_as_a_live_one() {
 fn a_long_crawl_is_ingested_and_folded_by_a_later_tick() {
     let home = Home::new();
     home.seed_done(Duration::from_secs(20 * 60));
-    let child = Daemon::start(home.daemon("sleep:12", &["--interval-secs", "1"]));
+    // Twenty-five seconds, so the crawl outlives the tick's ten-second
+    // wait by a wide margin on a slow disk too.
+    let child = Daemon::start(home.daemon("sleep:25", &["--interval-secs", "1"]));
     // The first tick starts the crawl and waits its ten seconds; its
     // heartbeat lives only until the next tick a second later overwrites
     // it, so what is looked for is that the crawl was started at all.
-    home.wait_for("the crawl to be started", 30, |data| {
+    home.wait_for("the crawl to be started", 90, |data| {
         data.join("fake-crawl-calls").exists()
     });
     assert_eq!(
@@ -652,13 +664,13 @@ fn a_long_crawl_is_ingested_and_folded_by_a_later_tick() {
         0,
         "nothing is indexed while the crawl runs"
     );
-    home.wait_for("a tick watching the crawl", 15, |data| {
+    home.wait_for("a tick watching the crawl", 90, |data| {
         last_action(data).as_deref() == Some("waited")
     });
 
-    // The crawl ends about twelve seconds in; the next tick ingests its
-    // batch, and the full-text index is folded after it.
-    let deadline = Instant::now() + Duration::from_secs(40);
+    // The crawl ends about twenty-five seconds in; the next tick ingests
+    // its batch, and the full-text index is folded after it.
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let status = home.status();
         if status["total"] == 3 {

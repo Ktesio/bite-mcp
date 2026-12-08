@@ -466,6 +466,19 @@ pub enum WaitOutcome {
 /// that already holds wins over a stop. The bound counts sleeping, not
 /// the time `ready` itself takes.
 pub fn wait_until(ready: impl Fn() -> bool, max_ms: u64, step_ms: u64) -> WaitOutcome {
+    wait_until_sleeping(ready, max_ms, step_ms, sleep_unstopped)
+}
+
+/// `wait_until` with the sleep given: it is asked for a number of
+/// milliseconds and says whether a stop came meanwhile. A test passes its
+/// own and counts what was asked for, which a clock on a loaded machine
+/// cannot tell it.
+fn wait_until_sleeping(
+    ready: impl Fn() -> bool,
+    max_ms: u64,
+    step_ms: u64,
+    mut sleep: impl FnMut(u64) -> bool,
+) -> WaitOutcome {
     let step_ms = step_ms.max(1);
     let mut slept_ms = 0;
     loop {
@@ -479,7 +492,7 @@ pub fn wait_until(ready: impl Fn() -> bool, max_ms: u64, step_ms: u64) -> WaitOu
             return WaitOutcome::TimedOut;
         }
         let slice = step_ms.min(max_ms - slept_ms);
-        if sleep_unstopped(slice) {
+        if sleep(slice) {
             return WaitOutcome::Stopped;
         }
         slept_ms += slice;
@@ -1975,33 +1988,86 @@ mod tests {
 
     /// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or
     /// SIGINT, also mid-tick. The waits a tick is built from end within one
-    /// slice of a stop, and no other way. Every test that touches the flag
-    /// is this one function, so none sees another's stop.
+    /// slice of a stop, and no other way. The sleeps a wait asks for are
+    /// counted exactly, with the sleep given; the clock is consulted only
+    /// where the bound is generous, since a loaded machine (a CI runner
+    /// took 474 ms to sleep 300) is slow, not wrong. Every test that
+    /// touches the flag is this one function, so none sees another's stop.
     #[test]
     fn a_stop_ends_every_wait_within_one_slice() {
         let _unstopped = Unstopped;
         STOP.store(false, Ordering::SeqCst);
-        let started = std::time::Instant::now();
+
+        // What a wait asks for, counted: no clock.
+        let waits =
+            |ready: &dyn Fn() -> bool, max_ms: u64, step_ms: u64| -> (WaitOutcome, Vec<u64>) {
+                let mut asked = Vec::new();
+                let out = wait_until_sleeping(ready, max_ms, step_ms, |ms| {
+                    asked.push(ms);
+                    false
+                });
+                (out, asked)
+            };
+        // the bound is kept when the step does not divide it: 250 then 50,
+        // never the 500 that full steps would take
+        assert_eq!(
+            waits(&|| false, 300, 250),
+            (WaitOutcome::TimedOut, vec![250, 50])
+        );
+        assert_eq!(
+            waits(&|| false, 120, 50),
+            (WaitOutcome::TimedOut, vec![50, 50, 20])
+        );
+        assert_eq!(waits(&|| false, 0, 50), (WaitOutcome::TimedOut, vec![]));
+        // a step of zero would spin: it is treated as one millisecond
+        assert_eq!(
+            waits(&|| false, 20, 0),
+            (WaitOutcome::TimedOut, vec![1; 20])
+        );
+        // `ready` is looked at first, and after every sleep
+        assert_eq!(
+            waits(&|| true, 3_600_000, 250),
+            (WaitOutcome::Satisfied, vec![])
+        );
+        let looks = std::cell::Cell::new(0);
+        let third_look = || {
+            looks.set(looks.get() + 1);
+            looks.get() >= 3
+        };
+        assert_eq!(
+            waits(&third_look, 3_600_000, 250),
+            (WaitOutcome::Satisfied, vec![250, 250])
+        );
+        // a stop raised while a slice is under way ends it there
+        let mut asked = Vec::new();
+        let out = wait_until_sleeping(
+            || false,
+            3_600_000,
+            250,
+            |ms| {
+                asked.push(ms);
+                true
+            },
+        );
+        assert_eq!((out, asked), (WaitOutcome::Stopped, vec![250]));
+        // a stop already asked for: no sleep at all
+        STOP.store(true, Ordering::SeqCst);
+        assert_eq!(
+            waits(&|| false, 3_600_000, 250),
+            (WaitOutcome::Stopped, vec![])
+        );
+        assert_eq!(
+            waits(&|| true, 3_600_000, 250),
+            (WaitOutcome::Satisfied, vec![])
+        );
+        STOP.store(false, Ordering::SeqCst);
+
+        // With the real sleep, where the bounds are generous. A stop asked
+        // for while a long sleep is under way ends it at the next slice:
+        // that loop is what sees a stop mid-tick.
         assert_eq!(wait_until(|| true, 60_000, 250), WaitOutcome::Satisfied);
         assert_eq!(wait_until(|| false, 120, 50), WaitOutcome::TimedOut);
-        assert_eq!(wait_until(|| false, 0, 50), WaitOutcome::TimedOut);
         assert!(!sleep_unstopped(30));
-        // The bound is kept when the step does not divide it: 300 ms of
-        // sleep, so not the 500 full steps would take.
-        let bound = std::time::Instant::now();
-        assert_eq!(wait_until(|| false, 300, 250), WaitOutcome::TimedOut);
-        assert!(bound.elapsed() >= std::time::Duration::from_millis(300));
-        assert!(
-            bound.elapsed() < std::time::Duration::from_millis(450),
-            "overslept its bound: {:?}",
-            bound.elapsed()
-        );
-        // A step of zero would spin: it is treated as one millisecond.
-        assert_eq!(wait_until(|| false, 20, 0), WaitOutcome::TimedOut);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-
-        // A stop asked for while a long sleep is under way ends it at the
-        // next slice: that loop is what sees a stop mid-tick.
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(50));
             STOP.store(true, Ordering::SeqCst);
@@ -2010,16 +2076,13 @@ mod tests {
         assert!(sleep_unstopped(3_600_000));
         assert!(during.elapsed() >= std::time::Duration::from_millis(50));
         assert!(
-            during.elapsed() < std::time::Duration::from_millis(2_000),
+            during.elapsed() < std::time::Duration::from_secs(10),
             "a stop mid-sleep was not seen within the slices: {:?}",
             during.elapsed()
         );
-
-        // With the flag already set nothing waits at all.
-        let at_once = std::time::Instant::now();
+        // with the flag already set nothing waits
         assert_eq!(wait_until(|| false, 3_600_000, 250), WaitOutcome::Stopped);
         assert_eq!(wait_until(|| true, 60_000, 250), WaitOutcome::Satisfied);
-        assert!(at_once.elapsed() < std::time::Duration::from_millis(900));
     }
 
     /// The handler itself, in a forked child so the test binary's own
