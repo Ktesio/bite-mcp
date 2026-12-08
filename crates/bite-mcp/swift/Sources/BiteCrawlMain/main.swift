@@ -143,6 +143,11 @@ let progress: (String, Int, Int) -> Void = { state, processed, found in
 }
 
 // ── run ──
+// A crawl pass begins with every mirror pending; each one records how its
+// run ended. A bulk job runs no mirrors and leaves the record it finds.
+if workerMode == "crawl" {
+    MirrorLog.shared.begin(jobID: jobID, atMs: Int64(Date().timeIntervalSince1970 * 1000))
+}
 MailCrawler.writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil)
 
 switch workerMode {

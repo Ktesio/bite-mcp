@@ -349,6 +349,13 @@ public enum MailCrawler {
         } else {
             dict["mail_completed_at"] = existingMailCompletedAtMs() ?? NSNull()
         }
+        // How the mirrors of the pass went (see MirrorLog): every write
+        // carries the record, so it survives the heartbeats written while
+        // the Mail walk runs and the terminal writes after it. A job that
+        // began no pass (a bulk job) carries the record it found, as it was.
+        if let mirrors = MirrorLog.shared.current() {
+            dict["mirrors"] = mirrors
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) else { return }
         stateLock.lock()
         defer { stateLock.unlock() }

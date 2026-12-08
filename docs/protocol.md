@@ -273,6 +273,32 @@ A pre-start SIGTERM writes no state at all — a never-crawled install that is
 cancelled immediately stays `never_run` (and so stays eagerly
 respawn-eligible).
 
+`mirrors` is how the mirrors of the latest crawl pass went, the record
+`bite index status` reads each source's coverage from:
+
+```json
+{
+  "mirrors": {
+    "job_id": "crawl-1733700000",
+    "calendar":  { "synced": true,  "reason": null,               "at_ms": 1733700412000, "rows": 812 },
+    "reminders": { "synced": false, "reason": "needs_permission", "at_ms": 1733700413000, "rows": null },
+    "contacts":  { "synced": false, "reason": "pending",          "at_ms": 1733700000000, "rows": null }
+  }
+}
+```
+
+A crawl pass begins with every mirror `pending`, stamped when the pass
+began, and a mirror overwrites its own entry when its run ended: `synced`
+with the records it staged, or not synced with the reason. `needs_permission`
+is the framework refusing access; `timeout` is the mirror not answering
+within its 300 s deadline (a permission dialog nobody answered holds it);
+`write_failed` is a batch that could not be written, which also fails the
+job. Every later state write carries the record, so it is whole in the
+terminal state; a pass that ended before the mirrors (failed, cancelled, or
+still waiting for Mail) leaves them `pending`. A bulk job runs no mirrors
+and carries the record it found untouched. The record is additive: a reader
+that meets no `mirrors` key was left one by a worker that wrote none.
+
 ### Batch files
 
 `<data-dir>/batches/<jobID>-<seq>.jsonl` (job IDs look like
