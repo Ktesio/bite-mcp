@@ -221,6 +221,7 @@ impl Drop for McpProc {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// What `ps` says of `pid`: its state letter, then its executable's
 /// name. Empty when there is no such process. `Z` is one that exited and
 /// waits to be collected.
@@ -233,11 +234,13 @@ fn ps_line(pid: i32) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "macos")]
 /// Ends the crawl a test's server started, however the test ends. The
 /// stand-in worker leaves on its own, but nothing may outlive the HOME it
 /// was started in.
 struct Crawl(std::path::PathBuf);
 
+#[cfg(target_os = "macos")]
 impl Drop for Crawl {
     fn drop(&mut self) {
         let Ok(text) = std::fs::read_to_string(self.0.join("crawl.pid")) else {
@@ -276,6 +279,7 @@ impl Drop for Crawl {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn wait_until(what: &str, secs: u64, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while !ready() {
