@@ -27,7 +27,7 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the MCP stdio server (this is what agent CLIs launch)
     Mcp,
-    /// Interactive onboarding: install helper, check permissions, configure agent CLIs
+    /// Interactive onboarding: helper, indexer login item, permissions, agent CLIs
     Setup {
         /// Configure every detected client without asking
         #[arg(long)]
@@ -104,7 +104,7 @@ pub enum Cmd {
         cmd: IndexCmd,
     },
     // ── Resident indexer ──
-    /// Keep the index current on a timer, with no MCP client open
+    /// Keep the index current with no client open: run it, or install it at login
     Daemon {
         #[command(subcommand)]
         cmd: DaemonCmd,
@@ -241,6 +241,12 @@ pub enum DaemonCmd {
         #[arg(long, default_value_t = crate::daemon::TICK_MS / 1000)]
         interval_secs: u64,
     },
+    /// Install the indexer as a login item that launchd starts and keeps running
+    Install,
+    /// Remove the login item and stop the indexer it ran
+    Uninstall,
+    /// Whether the indexer is installed and running, as JSON
+    Status,
 }
 
 #[derive(Subcommand, Debug)]

@@ -2,6 +2,7 @@
 
 use crate::clients;
 use crate::helper::BridgeHandle;
+use crate::login_item::{AgentStatus, State};
 
 const RESET: &str = "\x1b[0m";
 const GREEN: &str = "\x1b[32m";
@@ -26,6 +27,9 @@ pub struct DoctorReport {
     pub apps: Vec<AppStatus>,
     /// Crawler Mail-automation probe; None when `bite-crawl` isn't installed.
     pub crawler_mail: Option<CrawlerMailStatus>,
+    /// The indexer as a login item: registered, and whether its daemon is
+    /// alive. The object `bite daemon status` prints.
+    pub indexer: AgentStatus,
     pub storage: StorageReport,
     /// Build-tree usage — Some only when this exe sits under a cargo
     /// workspace `target/` (a dev checkout); None for installed copies.
@@ -295,6 +299,15 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
     // production can't silently stop counting while the suite stays green.
     problems = problems_with_crawler(problems, &crawler_mail);
 
+    // ── Indexer (login item) ──
+    // Read from the plist, the heartbeat and `ps`; doctor asks nothing of
+    // launchd. Not installed is a warning that names the command, the way
+    // an agent CLI that is detected but not configured is shown: without
+    // the login item the lazy spawn still refreshes the index. Registered
+    // with no daemon is a problem: something that should work does not.
+    let indexer = crate::login_item::agent_status();
+    problems = problems_with_indexer(problems, &indexer);
+
     // ── Storage ──
     let storage = collect_storage();
     let dev_target = collect_dev_target();
@@ -316,6 +329,7 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         helper,
         apps,
         crawler_mail,
+        indexer,
         storage,
         dev_target,
         clients: client_status,
@@ -470,7 +484,7 @@ fn collect_dev_target() -> Option<DevTarget> {
 }
 
 /// Same detection with an explicit exe path (unit-testable).
-fn detect_dev_target_at(exe: &std::path::Path) -> Option<DevTarget> {
+pub(crate) fn detect_dev_target_at(exe: &std::path::Path) -> Option<DevTarget> {
     let profile = exe.parent()?; // …/target/<profile>
     if !matches!(profile.file_name()?.to_str()?, "debug" | "release") {
         return None;
@@ -545,6 +559,9 @@ fn render_human(report: &DoctorReport) -> String {
         // plain `bite doctor` runs with a red ✗ and no next step
         line!("        {DIM}→ run: bite install-helper --force{RESET}");
     }
+
+    // ── Indexer (login item) ──
+    line!("{}", indexer_lines(&report.indexer, uid()));
 
     // ── Per-app permission probes ──
     line!("");
@@ -804,6 +821,72 @@ fn status_line(ok: bool, label: &str) -> String {
     format!("  {color}{icon}{RESET} {label}")
 }
 
+/// The account doctor runs for, to name the service in launchd.
+fn uid() -> u32 {
+    crate::login_item::euid()
+}
+
+/// Pure and extracted like `problems_with_crawler`, so production cannot
+/// stop counting while the suite stays green: only an agent that is
+/// registered with no daemon is a problem.
+fn problems_with_indexer(base: usize, indexer: &AgentStatus) -> usize {
+    if indexer.is_problem() {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// The indexer's lines in the human report: one status line, and the next
+/// step under it when there is one. Each state is a test.
+fn indexer_lines(indexer: &AgentStatus, uid: u32) -> String {
+    let label = indexer.label.unwrap_or(crate::login_item::LABEL);
+    match indexer.state {
+        State::Unavailable => {
+            format!("        {DIM}indexer: needs launchd, which this system does not have{RESET}")
+        }
+        State::NotInstalled => match indexer.pid {
+            // A daemon someone runs by hand. Registering the indexer
+            // beside it would have launchd start a second one every few
+            // seconds, each giving way to the first.
+            Some(pid) => warning_line(
+                "indexer",
+                &format!(
+                    "not installed, and a daemon someone runs by hand is alive (pid {pid}): \
+                     stop it before `bite daemon install`, or launchd keeps starting a \
+                     second one that gives way to it"
+                ),
+            ),
+            None => warning_line(
+                "indexer",
+                "not installed — the index is refreshed only when a client reads mail; \
+                 run `bite daemon install`",
+            ),
+        },
+        State::Running => {
+            // `agent_status_from` sets both whenever the daemon is alive.
+            debug_assert!(
+                indexer.pid.is_some() && indexer.version.is_some(),
+                "a running indexer names its daemon: {indexer:?}"
+            );
+            status_line(
+                true,
+                &format!(
+                    "indexer ({label}, pid {}, bite {})",
+                    indexer.pid.unwrap_or_default(),
+                    indexer.version.as_deref().unwrap_or("?")
+                ),
+            )
+        }
+        State::Starting => status_line(true, &format!("indexer ({label}, starting)")),
+        State::NotRunning => format!(
+            "{}\n        {DIM}→ `launchctl print gui/{uid}/{label}` says why; then \
+             `bite daemon uninstall` and `bite daemon install`{RESET}",
+            status_line(false, &format!("indexer ({label}, not running)"))
+        ),
+    }
+}
+
 /// Warning variant of the `status_line` family: yellow ○ + a DIM note on
 /// the next line. Warnings are honest-but-not-failing — they never count
 /// toward `problems`/exit 2, so the icon must not read as an error (a red
@@ -985,6 +1068,23 @@ mod tests {
         );
     }
 
+    /// The indexer in `state`, as a report carries it.
+    fn indexer_in(state: State) -> AgentStatus {
+        let registered = matches!(state, State::Starting | State::Running | State::NotRunning);
+        AgentStatus {
+            available: state != State::Unavailable,
+            installed: registered,
+            alive: state == State::Running,
+            pid: (state == State::Running).then_some(4242),
+            version: (state == State::Running).then(|| "0.6.0".to_string()),
+            state,
+            label: (state != State::Unavailable).then_some(crate::login_item::LABEL),
+            plist: (state != State::Unavailable)
+                .then(|| "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string()),
+            tick_age_ms: None,
+        }
+    }
+
     fn sample_report() -> DoctorReport {
         DoctorReport {
             os: Some("macOS 15 (major 15)".to_string()),
@@ -1013,6 +1113,7 @@ mod tests {
                 state: "denied".to_string(),
                 detail: Some("not authorized".to_string()),
             }),
+            indexer: indexer_in(State::NotInstalled),
             storage: StorageReport {
                 data_dir: "/x/bite".to_string(),
                 total_bytes: 4096,
@@ -1061,12 +1162,16 @@ mod tests {
             "helper",
             "apps",
             "crawler_mail",
+            "indexer",
             "storage",
             "clients",
             "problems",
         ] {
             assert!(v.get(key).is_some(), "missing top-level key {key}");
         }
+        // the indexer is the object `bite daemon status` prints
+        assert_eq!(v["indexer"]["state"], "not_installed");
+        assert_eq!(v["indexer"]["installed"], false);
         // helper shape: path + capabilities when up
         assert_eq!(v["helper"]["path"], "/x/bite/bin/bite-helper");
         assert_eq!(v["helper"]["capabilities"][0], "calendar");
@@ -1271,6 +1376,117 @@ mod tests {
         assert_eq!(problems_with_crawler(3, &status("failed")), 3);
         // no probe at all (bite-crawl not installed) → no count either
         assert_eq!(problems_with_crawler(3, &None), 3);
+    }
+
+    /// int-wnwg1w#ac4: `bite doctor` lists the indexer with its state and
+    /// names `bite daemon install` when it is not installed. Not installed
+    /// is a warning in the yellow an unregistered agent CLI gets, and it
+    /// is not counted.
+    #[test]
+    fn an_indexer_that_is_not_installed_is_a_warning_naming_the_command() {
+        let mut r = sample_report();
+        r.problems = 0;
+        let text = render_human(&r);
+        assert!(
+            text.contains(&format!("{YELLOW}○{RESET} indexer")),
+            "got: {text}"
+        );
+        assert!(text.contains("run `bite daemon install`"), "got: {text}");
+        assert!(text.contains("all checks passed"), "got: {text}");
+        assert_eq!(
+            problems_with_indexer(3, &indexer_in(State::NotInstalled)),
+            3
+        );
+    }
+
+    #[test]
+    fn a_daemon_by_hand_under_no_login_item_is_named() {
+        let mut r = sample_report();
+        r.problems = 0;
+        r.indexer = AgentStatus {
+            installed: false,
+            alive: true,
+            pid: Some(4242),
+            version: Some("0.6.0".to_string()),
+            ..indexer_in(State::NotInstalled)
+        };
+        let text = render_human(&r);
+        assert!(
+            text.contains("a daemon someone runs by hand is alive (pid 4242)"),
+            "got: {text}"
+        );
+        assert!(!text.contains("run `bite daemon install`"), "got: {text}");
+        assert_eq!(problems_with_indexer(0, &r.indexer), 0);
+    }
+
+    /// int-wnwg1w#ac4: registered with no daemon is a problem, and the fix
+    /// says where to look.
+    #[test]
+    fn an_installed_indexer_without_a_daemon_is_a_problem() {
+        let mut r = sample_report();
+        r.indexer = indexer_in(State::NotRunning);
+        r.problems = problems_with_indexer(1, &r.indexer);
+        assert_eq!(r.problems, 2);
+        let text = render_human(&r);
+        assert!(
+            text.contains(&format!(
+                "{RED}✗{RESET} indexer (dev.ktesio.bite.indexer, not running)"
+            )),
+            "got: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "`launchctl print gui/{}/{}` says why",
+                uid(),
+                crate::login_item::LABEL
+            )),
+            "got: {text}"
+        );
+        assert!(text.contains("2 issue(s) found"), "got: {text}");
+    }
+
+    #[test]
+    fn a_running_or_starting_indexer_is_clean() {
+        for state in [State::Running, State::Starting] {
+            let indexer = indexer_in(state);
+            assert_eq!(problems_with_indexer(3, &indexer), 3, "{state:?}");
+        }
+        let mut r = sample_report();
+        r.problems = 0;
+        r.indexer = indexer_in(State::Running);
+        let text = render_human(&r);
+        assert!(
+            text.contains(&format!(
+                "{GREEN}✓{RESET} indexer (dev.ktesio.bite.indexer, pid 4242, bite 0.6.0)"
+            )),
+            "got: {text}"
+        );
+        r.indexer = indexer_in(State::Starting);
+        let text = render_human(&r);
+        assert!(
+            text.contains(&format!(
+                "{GREEN}✓{RESET} indexer (dev.ktesio.bite.indexer, starting)"
+            )),
+            "got: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_indexer_is_not_counted() {
+        let mut r = sample_report();
+        r.problems = 0;
+        r.indexer = indexer_in(State::Unavailable);
+        assert_eq!(problems_with_indexer(3, &r.indexer), 3);
+        let text = render_human(&r);
+        let line = text
+            .lines()
+            .find(|l| l.contains("indexer: needs launchd"))
+            .expect("the indexer line");
+        assert!(line.contains(DIM), "got: {line}");
+        assert!(
+            !line.contains('✗') && !line.contains('○') && !line.contains('✓'),
+            "got: {line}"
+        );
     }
 
     #[test]

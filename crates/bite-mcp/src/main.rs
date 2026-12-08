@@ -9,6 +9,7 @@ mod helper;
 mod idempotency;
 mod index;
 mod jobs;
+mod login_item;
 mod mcp;
 mod setup;
 mod toolchain;
