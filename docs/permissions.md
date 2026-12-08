@@ -35,11 +35,18 @@ needs **Full Disk Access** for the terminal/agent app. Without FDA,
   `no_accounts` / `denied_or_empty`: a zero-account Mail is a configuration
   state, not a TCC denial, and `denied_or_empty` also covers Mail simply not
   running — launch Mail before permission-chasing.
+- The indexer comes next in the report. Not installed is a warning that
+  names `bite daemon install` and counts for nothing: without it the index
+  is still refreshed when a client reads mail. Registered with no daemon
+  running is a failure (exit 2), with the `launchctl print` line that
+  says why. See [the indexer as a login
+  item](configuration.md#the-indexer-as-a-login-item).
 - `bite doctor --fix` opens the matching System Settings pane for anything
   denied.
 - `bite doctor --json` prints the same report as one compact JSON object
-  (helper, per-app raw states, storage, clients) for scripts and CI; the
-  exit code (0 clean / 2 problems) is identical to the human form. The full
+  (helper, per-app raw states, the indexer, storage, clients) for scripts
+  and CI; the exit code (0 clean / 2 problems) is identical to the human
+  form. The full
   key-by-key shape is pinned in [`bite doctor --json` shape](#bite-doctor---json-shape)
   below.
 
@@ -64,6 +71,16 @@ as emitted:
     { "app": "calendar", "state": "authorized", "ok": true, "note": null }
   ],
   "crawler_mail": { "state": "denied", "detail": "not authorized" },
+  "indexer": {
+    "available": true,
+    "installed": true,
+    "alive": true,
+    "pid": 4242,
+    "version": "0.6.0",
+    "state": "running",
+    "label": "dev.ktesio.bite.indexer",
+    "plist": "/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
+  },
   "storage": {
     "data_dir": "/x/bite",
     "total_bytes": 4096,
@@ -96,6 +113,7 @@ as emitted:
 | `helper` | bridge state: `ok`, installed `path`, `capabilities[]`, rendered `error` when the helper is missing/broken |
 | `apps[]` | per-app TCC probe: `app`, raw `state`, workable `ok`, optional human `note`; empty when the helper is down — check `helper.ok` before reading meaning into it |
 | `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed |
+| `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive` and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist` |
 | `storage` | data-dir usage in raw bytes (scripts do their own units): `index`/`bin`/`batches_*` sizes and counts, scratch-sweep results, `$TMPDIR` litter counts |
 | `dev_target` | `null` for installed copies; build-tree `root` + `target_bytes` when the exe runs out of a cargo `target/` |
 | `clients[]` | per-client integration state: `key`, `display`, `detected` (binary or config found), `installed` (MCP server entry written) |
@@ -150,3 +168,11 @@ error. If indexing keeps failing while live Mail tools work, run
 `bite doctor` — the crawler Mail automation line distinguishes
 `denied_or_empty` from `no_accounts` — and approve the Mail automation
 prompt once from a real terminal.
+
+With the indexer registered as a login item, its daemon starts the
+crawls instead, so that prompt comes from the indexer, right after
+`bite setup`, and the grant is the indexer's. `bite doctor`'s crawler
+Mail probe runs where doctor runs: with the indexer registered it speaks
+for that chain, not for the indexer's. A crawl the indexer started and
+Mail refused shows in `bite index status` as a crawl that keeps waiting
+for Mail.

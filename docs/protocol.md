@@ -448,8 +448,11 @@ deferred-mail hints): up to ~5 s after a worker exits it can still report
 alive; crawl spawn and cancel always probe fresh. `waiting_mail` or
 `running` with `alive: false` means the worker is gone — `bite index
 rebuild` respawns it at once, and `bite daemon run` does so once its
-spacing allows. A crawl that has finished but not yet been collected by
-its parent does not count as alive, and a pidfile written under two
+spacing allows. While the indexer is on duty (registered as a login
+item, with its daemon alive or only just registered), a server starts no
+crawl itself on a search: the daemon's ticks are the only thing that
+does. A crawl that has finished but not yet been collected by its parent
+does not count as alive, and a pidfile written under two
 seconds ago is kept while its pid is: a crawl that is still starting
 shows the spawner's name until its exec completes.
 
@@ -462,6 +465,15 @@ state) and a `detail` object — plus `alive`, whether that pid is still a
 running `bite daemon run` (read through `ps` from absolute paths, the
 executable's name and the arguments `daemon run` both required, and
 reported alive when no probe could run). The key is absent until then.
+`detail` says when a daemon stepped aside (`stepped_aside`, with a
+`reason`, a `count` of daemons in a row that did, and no path, since
+`detail` reaches every client): the last
+heartbeat of a daemon whose `bite` was replaced, written before it
+exited so launchd starts the new one. It names the version that wrote
+it; the path of the replaced `bite` is printed by `bite daemon run`
+itself. Whether an agent is registered, and whether its daemon is
+alive, is `bite daemon status` — the object `bite doctor --json` shows
+as `indexer`, which is not this heartbeat.
 
 Skipped mailboxes are not persisted per-mailbox: the reason lives transiently
 in `window` and `skipped` is a cumulative count, so zero-yield mailboxes are

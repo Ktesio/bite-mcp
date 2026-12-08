@@ -1355,8 +1355,18 @@ pub fn try_search_local(params: &Value) -> Option<Result<Value, BiteError>> {
 }
 
 /// Self-healing: if the index is stale/never built and no crawler runs,
-/// respawn it — at most once per 15 minutes (cooldown), from any process.
+/// respawn it — at most once per 15 minutes (cooldown), from any process,
+/// unless the indexer is on duty (see `login_item::on_duty`): then the
+/// daemon's ticks are the only thing that starts crawls.
 fn auto_refresh_if_stale() {
+    // First, before the cooldown is spent: while the indexer is on duty
+    // (registered as a login item, and its daemon alive or only just
+    // registered), the daemon is the one that starts crawls, on its own
+    // clock, and a server starting one beside it races the daemon for
+    // Mail.
+    if crate::login_item::agent_on_duty() {
+        return;
+    }
     const COOLDOWN_MS: u64 = 15 * 60 * 1000;
     let now_ms = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)

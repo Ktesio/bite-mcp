@@ -3,13 +3,18 @@
 use crate::{clients, doctor, helper};
 
 pub fn run(all_clients: bool, yes: bool) -> Result<i32, bite_core::BiteError> {
+    // Before anything is written: as root over another account's folder
+    // (`sudo bite setup`, which keeps HOME on macOS) the helper and the
+    // data dir would come out root-owned, and the indexer's login item
+    // cannot be that account's at all.
+    crate::login_item::refuse_root_for_another_account("bite setup")?;
     println!("bite setup — native Apple apps for agents");
     println!("{}", "─".repeat(48));
 
-    // harden data dir first (0700/0600), including on older installs
+    // 1. harden data dir (0700/0600), including on older installs
     let _ = bite_core::fsops::enforce_private_data_dir(&bite_core::config::data_dir());
 
-    // 1. helper
+    // 2. helper
     print!("installing native helper… ");
     std::io::Write::flush(&mut std::io::stdout()).ok();
     match helper::install_helper(false) {
@@ -24,11 +29,50 @@ pub fn run(all_clients: bool, yes: bool) -> Result<i32, bite_core::BiteError> {
         }
     }
 
-    // 2. doctor (prompt-free)
+    // 3. indexer: registered with launchd, so the index stays current
+    // with no client open and comes back after logout, login and a crash.
+    // Nothing is registered until this runs. Where there is no launchd
+    // this says so and setup goes on; any other refusal is a problem
+    // (exit 2), and doctor (next) shows the indexer with its state.
+    print!("registering the indexer login item… ");
+    std::io::Write::flush(&mut std::io::stdout()).ok();
+    let mut indexer_failed = false;
+    match crate::login_item::install() {
+        Ok(report) => {
+            println!(
+                "ok ({}; {})",
+                report.plist,
+                if report.bootstrapped {
+                    "starts now and at every login"
+                } else {
+                    "already registered"
+                }
+            );
+            if let Some(note) = &report.note {
+                for line in note.lines() {
+                    eprintln!("  {line}");
+                }
+            }
+            // The daemon's first tick starts the first crawl at once, and
+            // macOS asks once, for the indexer this time, before it may
+            // control Mail. Said here, so the prompt is expected.
+            if report.bootstrapped {
+                println!("  macOS may now ask to let bite control Mail: that is the indexer's first crawl. Approve it.");
+            }
+        }
+        Err(e) if e.code() == "daemon_unavailable" => println!("skipped: {}", e.0.message),
+        Err(e) => {
+            println!();
+            eprintln!("error: {}", e.render());
+            indexer_failed = true;
+        }
+    }
+
+    // 4. doctor (prompt-free)
     println!();
     doctor::run(false, false, false)?;
 
-    // 3. agent clients
+    // 5. agent clients
     println!();
     println!("agent clients");
     let specs = clients::clients();
@@ -84,7 +128,7 @@ pub fn run(all_clients: bool, yes: bool) -> Result<i32, bite_core::BiteError> {
         eprintln!("      fix the reported file(s) and re-run `bite setup`");
     }
 
-    // 4. marketplace instructions
+    // the run ends with the marketplace commands
     println!();
     println!("{}", "─".repeat(48));
     println!("marketplace install (Claude Code / ZCode):");
@@ -93,11 +137,13 @@ pub fn run(all_clients: bool, yes: bool) -> Result<i32, bite_core::BiteError> {
     println!();
     println!("next steps:");
     println!("  • bite doctor --fix   repair permissions");
+    println!("  • bite daemon status   the indexer: installed, alive, pid, version");
     println!("  • bite reminders lists  first real call (system prompt appears once)");
     println!("  • restart your agent CLI after config changes");
     // doctor's convention: 2 = problems found (here: configs bite could not
-    // write safely). Everything that could be done was done.
-    Ok(if failed { 2 } else { 0 })
+    // write safely, or an indexer that could not be registered).
+    // Everything that could be done was done.
+    Ok(if failed || indexer_failed { 2 } else { 0 })
 }
 
 /// The `[Y/n]` decision for one answer line: an EMPTY line is the default

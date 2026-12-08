@@ -94,9 +94,9 @@ bite-crawl (Swift, detached worker): Mail crawl → staged JSONL batches
      ▼
 bite (Rust) ingests them into the entity index (LanceDB) — instant local search
 
-bite daemon run (Rust, optional): ticks every minute, starts a crawl when
-      one is due and ingests staged batches, so the index stays current
-      with no MCP client open
+bite daemon run (Rust): ticks every minute, starts a crawl when one is
+      due and ingests staged batches, so the index stays current with no
+      MCP client open; `bite setup` installs it as a login item
 ```
 
 - **Native, not `osascript`.** Every call goes through Apple's own APIs
@@ -108,7 +108,8 @@ bite daemon run (Rust, optional): ticks every minute, starts a crawl when
   worker via NSAppleScript — so events are answered normally; TCC behavior
   is unchanged.
 - **Stable helper path** (`~/Library/Application Support/bite/bin/`) keeps
-  macOS TCC permission grants valid across upgrades.
+  macOS TCC permission grants valid across upgrades. The indexer's login
+  item follows the same rule: it runs `bite` by its absolute path.
 - **One registry, two faces.** MCP `tools/list` schemas and CLI verbs are
   generated from the same table (`crates/bite-core/src/registry.rs`); a CI
   conformance test fails if Swift handlers and the Rust registry drift apart.
@@ -127,9 +128,10 @@ bite daemon run (Rust, optional): ticks every minute, starts a crawl when
 
 ## First run
 
-1. `bite setup` — installs the helper, runs `bite doctor`, configures detected
-   agent CLIs, prints marketplace commands. The full walkthrough, including
-   exactly what gets written where and how to recover from anything unusual:
+1. `bite setup` — installs the helper, registers the indexer as a login
+   item, runs `bite doctor`, configures detected agent CLIs, prints
+   marketplace commands. The full walkthrough, including exactly what gets
+   written where and how to recover from anything unusual:
    [docs/setup.md](docs/setup.md).
 2. First call per app shows macOS's own permission prompt once (Calendar,
    Reminders, Contacts, and one "wants to control Mail" prompt per SB app).
@@ -138,8 +140,9 @@ bite daemon run (Rust, optional): ticks every minute, starts a crawl when
    [docs/permissions.md](docs/permissions.md).
 3. Denied something? `bite doctor --fix` opens the right System Settings panes
    (`bite doctor --json` for scripts — same report, same exit codes).
-4. `bite daemon run` keeps the index current on its own, with no client
-   open — see [docs/configuration.md](docs/configuration.md).
+4. The indexer runs on its own from here: `bite daemon status` shows
+   whether it is installed and alive, and `bite daemon uninstall` removes
+   it — see [docs/configuration.md](docs/configuration.md).
 
 ## Development
 

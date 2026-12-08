@@ -608,6 +608,19 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                 finish(out)?;
                 Ok(code)
             }
+            crate::cli::DaemonCmd::Install => {
+                let report = crate::login_item::install()?;
+                let code = finish(as_json(&report)?)?;
+                // After the JSON, so the note stays out of its way.
+                if let Some(note) = report.note {
+                    eprintln!("{note}");
+                }
+                Ok(code)
+            }
+            crate::cli::DaemonCmd::Uninstall => finish(as_json(crate::login_item::uninstall()?)?),
+            // Read-only, and it asks nothing of launchd: one JSON object,
+            // exit 0 whatever it says.
+            crate::cli::DaemonCmd::Status => finish(as_json(crate::login_item::agent_status())?),
         },
 
         Cmd::Index { cmd } => {
@@ -698,6 +711,11 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
             }
         }
     }
+}
+
+/// A report as the JSON `finish` prints.
+fn as_json<T: serde::Serialize>(report: T) -> Result<Value, BiteError> {
+    serde_json::to_value(report).map_err(|e| cli_error(e.to_string()))
 }
 
 /// Execute a registry tool through the bridge; retries once if the helper died.

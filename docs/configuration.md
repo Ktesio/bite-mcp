@@ -53,6 +53,7 @@ directly.
 | `BITE_TIMEOUT_SECS` | Overrides `timeout_secs` from the config file (a one-off ops lever that needs no file edit). Must parse as a number — a non-numeric value is silently ignored, and the file value (or the 300 s default) applies. |
 | `BITE_HELPER_BIN` | Use this exact path as the helper binary (tests / power users). If set but the file is missing, bite fails the call with an explicit spawn error instead of falling through. |
 | `BITE_HELPER_BUILT` | Path to a just-built helper artifact; bite copies it to the stable install path so macOS TCC grants keep sticking to one location. |
+| `BITE_LAUNCHCTL` | Use this exact path as launchctl for `bite daemon install` and `bite daemon uninstall` (tests). It must be an absolute path to an existing file: launchctl is never looked up on `PATH`, so a bare name or a missing file is refused. |
 
 ## Helper binary resolution
 
@@ -74,7 +75,12 @@ When a mail read finds the index older than `auto_refresh_hours`, bite
 spawns a background refresh crawl — unless one is already running. Checks
 are rate-limited to one every 15 minutes regardless of how many reads
 happen in between. With `bite daemon run` (next) this is only a fallback:
-the daemon keeps the index current on its own.
+the daemon keeps the index current on its own. While the indexer is on
+duty, a server starts no crawl: the daemon's ticks are the only thing
+that does. It is on duty while it is registered as a login item and its
+daemon is alive and ticked within the last quarter of an hour, or it was
+registered a moment ago. Registered with no daemon running, or with one
+wedged, a server starts crawls again, as with no agent at all.
 
 ## The indexer daemon
 
@@ -101,3 +107,104 @@ any supervisor that restarts it. `--once` exits 1 when the tick could
 not do what it decided, and 3 when it was stopped before it could
 finish. A heartbeat that cannot be written is reported on stderr and
 does not end the daemon.
+
+A daemon runs the code it started with, so an upgraded `bite` is not in
+use until the old daemon makes way. At each tick it looks at the `bite`
+on disk, and when that is no longer the file it started from it writes
+one more heartbeat, which says so under `detail.stepped_aside` and
+counts it, and exits 0 so a supervisor starts the new one (`--once`
+exits 3). A `bite` that was deleted, with nothing in its place, does not
+end the daemon. Should three indexers in a row step aside before any of
+them ticked (a filesystem that reports unstable file numbers would do
+it), the next one stays up and ticks regardless.
+
+## The indexer as a login item
+
+`bite daemon run` needs something that starts it and starts it again.
+`bite daemon install` registers it as a per-user launchd agent, and
+`bite setup` does the same. The agent is one file,
+`~/Library/LaunchAgents/dev.ktesio.bite.indexer.plist`, that runs the
+`bite` which installed it, by its absolute path, with `daemon run` as
+its arguments. `RunAtLoad` starts it when the agent is registered and at
+every login, `KeepAlive` starts it again whatever it exited with, and
+launchd gives it and the crawls it starts low priority against whatever
+you are doing. Nothing is registered until one of those two commands
+runs.
+
+Only a `bite` that only you or root can change is registered: the file,
+and every folder on the way to it (as written, symlinked folders
+included), has to be root's or yours and not writable by group or
+others, and not setuid. A login item runs at every login, so one in a
+shared folder would let another account run something as you. The same
+holds for the volume: one that ignores ownership (the default for
+external disks) makes every file count as yours, so it is refused by
+name. A
+package manager's link (`/opt/homebrew/bin/bite`) is fine: it is
+followed, and where it leads is held to the same rule. A build in a
+checkout (`target/debug/bite`) passes too, and `install` then prints a
+note: every `cargo build` replaces that file, which restarts the
+indexer, and `cargo clean` leaves it with nothing to run.
+
+`bite daemon install` is safe to run again. It rewrites the plist only
+when its text differs (after `bite` moved, say). When launchd already
+holds that text it is asked for nothing but `launchctl print`, so a
+second run changes no file. When the text differs and launchd holds the
+old one, it is asked to let go first and waited for, and only then is
+the new one registered.
+
+What launchd answers is read for what it is. A `print` that finds no
+service means the agent is not registered; a `bootout` with no such
+process means there was nothing to stop. A registration refused as
+already loaded, while launchd holds exactly this plist, is no failure:
+another `bite daemon install` got there first. Any other refusal is
+reported in launchd's words, with the command that says more
+(`launchctl print gui/$(id -u)/dev.ktesio.bite.indexer`), and nothing is
+left half-done: a registration launchd refused leaves the plist in place
+for the next run, and an uninstall whose `bootout` was refused removes
+the plist all the same (so nothing registers the indexer at the next
+login) and exits 1, saying that launchd still holds it. An account with
+no desktop session on that Mac (over SSH, or not logged in at the
+screen) is told so when registering, and an uninstall there only removes
+the plist. With `HOME` pointing somewhere else than the account's home
+folder, which is where launchd reads login items from, `install` prints a
+note. Run as root over another account's home folder
+(`sudo` keeps `HOME` on macOS), `bite daemon install`, `bite daemon
+uninstall` and `bite setup` refuse before writing anything.
+
+The indexer's first crawl starts as soon as it is registered, so Mail
+indexing, and the one-time "wants to control Mail" prompt, begin right
+after `bite setup` or `bite daemon install`, from launchd. The agent
+keeps no log of its own (launchd drops what the daemon prints): what a
+tick did, and what it ran into, is in the heartbeat that
+`bite index status` shows under `indexer`.
+
+`bite daemon status` prints one JSON object:
+
+```json
+{
+  "available": true,
+  "installed": true,
+  "alive": true,
+  "pid": 4242,
+  "version": "0.5.0",
+  "state": "running",
+  "label": "dev.ktesio.bite.indexer",
+  "plist": "/Users/you/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
+}
+```
+
+`pid` and `version` are those of the daemon that is alive, and `null`
+with none. `state` is one of:
+
+| State | Meaning |
+|---|---|
+| `running` | registered, and its daemon is alive |
+| `starting` | registered within the last 30 seconds, no daemon seen yet |
+| `not_running` | registered, and no daemon is alive: `launchctl print gui/$(id -u)/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install` |
+| `not_installed` | no agent is registered |
+| `unavailable` | this platform has no launchd; `install` and `uninstall` exit 1 |
+
+`bite doctor` shows the same state as one line and counts only
+`not_running` as a problem. `bite daemon uninstall` stops the indexer
+and removes the plist. With no agent registered, an MCP server goes back
+to starting crawls itself.

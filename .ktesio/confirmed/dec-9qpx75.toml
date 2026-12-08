@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-9qpx75`: still true for these files as they are.
+id = "dec-9qpx75"
+date = "2026-12-08"
+note = "Still true: one file, the last tick only; a daemon that steps aside writes one more heartbeat whose detail holds stepped_aside with a reason and a count, and no path."
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "03ada019361f726a78b0e5b9ae0c165735d40f7b"
+"crates/bite-mcp/src/index.rs" = "89ce5bd8c44048f8b9a38d7e7a6264c12613eae5"

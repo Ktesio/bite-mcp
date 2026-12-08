@@ -13,6 +13,25 @@ it can ship.
 
 ### Added
 
+- `bite daemon install`, `bite daemon uninstall` and `bite daemon status`
+  register the indexer as a login item, remove it and report it. The
+  login item is a per-user launchd agent that starts `bite daemon run`
+  at login and starts it again whatever it exited with, so the index
+  stays current while no client is open and comes back after logout,
+  login and a crash. It runs the `bite` that installed it, by its
+  absolute path, so macOS permission grants attach to one identity, and
+  only a `bite` that root or this account alone can change, on a volume
+  that does not ignore ownership, is registered. `install` writes its plist under `~/Library/LaunchAgents`
+  only when its text differs, and asks launchd to register it only when
+  launchd does not already hold that text: a second run changes no file
+  and makes no bootstrap call. What launchd answers is read for what it
+  is: a refusal is reported in launchd's words and never leaves a
+  half-done registration or removal behind. `status` prints one JSON
+  object with `installed`, `alive`, the running daemon's `pid` and
+  `version`, and a `state`. Where there is no launchd the commands say
+  so instead of looking for it; root over another account's home
+  folder, or an account with no desktop session, is refused (#114).
+
 - `bite daemon run [--once] [--interval-secs N]` keeps the entity index
   current with no MCP client open and no command run. Until now a crawl
   started only when a Mail search reached an MCP server (at most once
@@ -169,6 +188,42 @@ it can ship.
 
 ### Changed
 
+- `bite setup` now registers the indexer as a login item, right after
+  the helper. Nothing is registered at the OS level until `bite setup`
+  or `bite daemon install` runs. The indexer's first crawl starts at
+  once, so Mail indexing, and its one-time automation prompt, begin
+  right after setup instead of after a first search. When the
+  registration is refused, setup prints the error and exits 2; a
+  platform without launchd is a note, not a failure. Run with `sudo`
+  over another account's home folder, `bite setup` now refuses before
+  it writes anything (it used to leave a root-owned helper behind)
+  (#114).
+
+- `bite doctor` lists the indexer with its state and names
+  `bite daemon install` when it is not installed. Not installed is a
+  warning that is not counted: without the login item the lazy spawn
+  still refreshes the index. Registered with no daemon running is a
+  problem (exit 2), with the `launchctl print` line that says why. Its
+  `--json` report gains `indexer`, the object `bite daemon status`
+  prints (#114).
+
+- While the indexer is on duty (registered as a login item, with its
+  daemon alive and ticking, or only just registered), a Mail search
+  through
+  `bite mcp` starts no crawl: the daemon starts them on its own clock,
+  and a server starting one beside it would race the daemon for Mail.
+  Registered with no daemon running, or with nothing registered, a
+  search starts one as before (#114).
+
+- `bite daemon run` exits at its next tick when the `bite` on disk is
+  not the file it started from, so launchd starts the new one after an
+  upgrade. The heartbeat it leaves says so under `detail.stepped_aside`
+  and names the version that wrote it; under `--once` that run exits 3.
+  A `bite` that was deleted, with nothing in its place, does not end
+  the daemon, and three step-asides in a row before any tick end the
+  checking, so no filesystem can keep the indexer restarting
+  (#114).
+
 - `index_status` gains `indexer` once a daemon has ticked: the last
   tick's time and age, its action (`spawned`, `ingested`, `waited`,
   `none`), the daemon's pid and bite version, when a daemon last started
@@ -234,6 +289,10 @@ it can ship.
 
 ### Fixed
 
+- Opening the entity index from two processes at once on a fresh data
+  dir (the indexer's first tick beside a first `bite index status`) no
+  longer fails one of them with `Table 'entities' already exists`: the
+  process that creates the table second now finds it there (#114).
 - `bite index rebuild --mailbox <name>` no longer moves the global mail
   watermark (`mail_completed_at`). The filter covered one mailbox, but the
   job's done write stamped the one watermark every crawl shares, so the next
