@@ -1288,6 +1288,7 @@ mod tests {
             crawl_started_ms: None,
             silent_failures: 0,
             detail: serde_json::Value::Null,
+            by_launchd: false,
         };
         let plist = Some("/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string());
         let status = |installed, age, beat: Option<&Heartbeat>, alive| {

@@ -311,6 +311,124 @@ job runs no mirrors and carries the record it found untouched. The record
 is additive: a state file with no `mirrors` key was last written by a
 worker that predates the record, or by a bulk job before any crawl pass.
 
+### `index_status` shape
+
+What `bite index status` and the `index_status` tool print: one object,
+assembled from what was read before anything is printed. It reports the
+present. `crawl` is a live crawl, or `idle`; what a dead crawl left is
+history, under `last_crawl`; and `coverage`, `indexer` and `hint` say what
+is current, what the daemon does next and what a person can fix. The
+skeleton, every conditional key present:
+
+```json
+{
+  "total": 49461,
+  "per_app": [
+    { "app": "mail", "rows": 48210 },
+    { "app": "calendar", "rows": 812 },
+    { "app": "reminders", "rows": 37 },
+    { "app": "contacts", "rows": 402 }
+  ],
+  "newest_updated_ms": 1733700380000,
+  "fts_indexed": true,
+  "pending_batches": 1,
+  "crawl": { "alive": false, "state": "idle" },
+  "last_crawl": {
+    "state": "failed",
+    "job_id": "crawl-4",
+    "window": "Mail is not running",
+    "updated_at": "2024-12-08T23:22:40.000Z",
+    "age_ms": 240000,
+    "failures": 2,
+    "processed": 0,
+    "found": 0
+  },
+  "coverage": {
+    "complete": false,
+    "mail": {
+      "rows": 48210,
+      "synced": false,
+      "reason": "crawl_failed",
+      "watermark_ms": 1733696680000,
+      "watermark_age_ms": 3720000,
+      "newest_ms": 1733700300000,
+      "oldest_ms": 1702164400000,
+      "horizon_ms": 1702164400000
+    },
+    "calendar": { "rows": 812, "synced": true, "reason": null },
+    "reminders": { "rows": 37, "synced": false, "reason": "needs_permission" },
+    "contacts": { "rows": 402, "synced": true, "reason": null },
+    "notes": { "rows": 0, "synced": false, "reason": "never_crawled" },
+    "messages": { "rows": 0, "synced": false, "reason": "never_crawled" }
+  },
+  "indexer": {
+    "state": "idle",
+    "installed": true,
+    "alive": true,
+    "by_hand": false,
+    "last_tick_ms": 1733700380000,
+    "age_ms": 20000,
+    "action": "none",
+    "pid": 4242,
+    "version": "0.6.0",
+    "crawl_started_ms": 1733699000000,
+    "silent_failures": 0,
+    "detail": {},
+    "next": {
+      "action": "crawl",
+      "at_ms": 1733701060000,
+      "in_ms": 660000,
+      "held_by": "spacing"
+    }
+  },
+  "hint": "Reminders did not sync in the last pass: access was refused or the read failed, so `bite doctor --fix` opens the settings pane to grant it",
+  "jobs": {
+    "jobs": [
+      { "job_id": "bulk-1733700000", "state": "done", "processed": 12, "found": 0, "kind": "bulk" }
+    ],
+    "pending_batches": 1
+  },
+  "last_errors": ["auto-ingest: boom"],
+  "purge_scopes": [
+    { "app": "mail", "container": "Archive", "recorded_ms": 1733600000000 }
+  ]
+}
+```
+
+The skeleton above is pinned by a test: a field added, renamed or dropped
+without updating it (or the other way around) fails CI. Scalar values are
+illustrative. A hint names no local path, since the answer reaches every
+client.
+
+| Key | Meaning |
+|-----|---------|
+| `total`, `per_app[]` | rows in the index, and per app |
+| `newest_updated_ms` | the newest `updated_ms` over every app |
+| `fts_indexed` | whether staged rows are folded into the full-text index |
+| `pending_batches` | staged and quarantined batch files, together |
+| `crawl` | the present. No crawler alive: `alive` false and `state` `idle`, and nothing else. One alive: `alive` true, `state` (`running` or `waiting_mail`), `job_id`, `window`, `updated_at`, `age_ms`, `failures`, `processed` and `found`. Until a worker just started has written, the file still holds the last crawl's last word: that is not what is happening, so a state a live worker does not write reads as `running` |
+| `last_crawl` | only when no crawler is alive and a crawl state file exists: what the dead crawl left, with `age_ms`. A file that cannot be read is `state` `unknown`, with every other field null. A never-crawled install has none |
+| `coverage` | each source, in the order mail, calendar, reminders, contacts, notes, messages: `rows`, `synced`, and `reason`, null only when synced. Mail also carries `watermark_ms` (the crawl state's `mail_completed_at`), `watermark_age_ms`, `newest_ms` and `oldest_ms` (its indexed span) and `horizon_ms` (365 days back) |
+| `coverage.complete` | true only when every source is synced and the Mail watermark is within the refresh interval (15 minutes) of now |
+| `indexer` | always there, one shape. The heartbeat's fields, null until a tick wrote one: `last_tick_ms`, `age_ms`, `action`, `pid`, `version`, `crawl_started_ms`, `silent_failures`, `detail`. Beside them `installed` (a login item is registered), `alive` (the daemon that wrote the heartbeat is a live `bite daemon run`), `by_hand` (it is alive and launchd did not start it), `state` and `next` |
+| `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; or the last tick could not do what it decided), or `backoff` (five crawls or more failed in a row) |
+| `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, or none may start until a person acts). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. The rules are the daemon's own, so the status and a tick cannot disagree |
+| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`), or did not answer in time (`bite doctor --fix`); an app is not running (open it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is not answering the crawler (open Mail, and approve its automation prompt); the last tick failed (its error); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
+| `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
+| `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
+| `purge_scopes` | scopes `index_forget` recorded, so later crawls skip them; only when there are any |
+
+A source that is not synced names one reason. `never_crawled` (no crawl
+ever completed for it, or no mirror record exists, as for Notes and
+Messages until their mirrors land), `pending` (a crawl is alive and has not
+reached the mirror), `not_reached` (the last pass ended before the mirror),
+`crawling` (Mail's first or catch-up crawl is alive and no watermark is
+fresh), `waiting_mail` (Mail is not answering the crawler), `crawl_failed`
+(the last crawl failed), `stale` (the last sync is older than the refresh
+interval and nothing is crawling), and a mirror's own outcome in the last
+pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`. A reason
+this build does not know is passed through as written.
+
 ### Batch files
 
 `<data-dir>/batches/<jobID>-<seq>.jsonl` (job IDs look like
@@ -473,45 +591,47 @@ live process afterwards), `waiting_mail`, and a crashed worker's residual
 `running` — comes back only via staleness (default 24 h). Any bulk op's
 terminal write refreshes `updated_at`, resetting that clock.
 
-`bite index status` reports `pending_batches` (staged + quarantined batch
-files) and a `hint` only when it is accurate: staged batches are claimed
-for auto-ingestion only when TOP-LEVEL batch files exist (auto-ingest
-reads `batches/`' top level only — `quarantine/` is never ingested), and
-quarantined batches are flagged for inspection
-(`… quarantined batches need inspection (batches/quarantine/)`). It also
-reports `crawl.state` (the crawl-state.json state) and `crawl.alive` (a
-live bite-crawl process owns the pidfile). `crawl.alive` may serve a
-cached verdict on read-only status surfaces (`index_status`, the
-deferred-mail hints): up to ~5 s after a worker exits it can still report
-alive; crawl spawn and cancel always probe fresh. `waiting_mail` or
-`running` with `alive: false` means the worker is gone — `bite index
-rebuild` respawns it at once, and `bite daemon run` does so once its
-spacing allows. While the indexer is on duty (registered as a login
-item, with its daemon alive or only just registered), a server starts no
-crawl itself on a search: the daemon's ticks are the only thing that
-does. A crawl that has finished but not yet been collected by its parent
-does not count as alive, and a pidfile written under two
-seconds ago is kept while its pid is: a crawl that is still starting
-shows the spawner's name until its exec completes.
+`bite index status` reports the present and what a person can act on,
+in the shape pinned under [`index_status` shape](#index_status-shape):
+`crawl` is a live crawl or `idle`, `last_crawl` is what a dead crawl left,
+and `coverage`, `indexer` and `hint` say what is current, what the daemon
+does next and what to fix. `pending_batches` counts staged and quarantined
+batch files, and the hint claims staged batches for auto-ingestion only
+when TOP-LEVEL batch files exist (auto-ingest reads `batches/`'s top level
+only — `quarantine/` is never ingested) and flags quarantined ones for
+inspection (`… quarantined batches need inspection (batches/quarantine/)`).
+`crawl.alive` may serve a cached verdict on read-only status surfaces
+(`index_status`, the deferred-mail hints): up to ~5 s after a worker exits
+it can still report alive; crawl spawn and cancel always probe fresh. A
+`waiting_mail` or `running` state under `last_crawl` means the worker is
+gone — `bite index rebuild` respawns it at once, and `bite daemon run`
+does so once its spacing allows, which `indexer.next` reports. While the
+indexer is on duty (registered as a login item, with its daemon alive or
+only just registered), a server starts no crawl itself on a search: the
+daemon's ticks are the only thing that does. A crawl that has finished
+but not yet been collected by its parent does not count as alive, and a
+pidfile written under two seconds ago is kept while its pid is: a crawl
+that is still starting shows the spawner's name until its exec completes.
 
-Once a daemon has ticked, `index_status` also carries `indexer`: what the
-last tick wrote to `indexer-state.json`, with its age — `last_tick_ms`,
-`age_ms`, `action` (`spawned`, `ingested`, `waited`, `none`), `pid`,
-`version`, `crawl_started_ms` (when a daemon last started a crawl),
-`silent_failures` (how many starts ended without writing a terminal
-state) and a `detail` object — plus `alive`, whether that pid is still a
-running `bite daemon run` (read through `ps` from absolute paths, the
+`indexer` carries what the last tick wrote to `indexer-state.json`, with
+its age — `last_tick_ms`, `age_ms`, `action` (`spawned`, `ingested`,
+`waited`, `none`), `pid`, `version`, `crawl_started_ms` (when a daemon
+last started a crawl), `silent_failures` (how many starts ended without
+writing a terminal state) and a `detail` object — each null until a daemon
+has ticked. Beside them: `alive`, whether that pid is still a running
+`bite daemon run` (read through `ps` from absolute paths, the
 executable's name and the arguments `daemon run` both required, and
-reported alive when no probe could run). The key is absent until then.
-`detail` says when a daemon stepped aside (`stepped_aside`, with a
-`reason`, a `count` of daemons in a row that did, and no path, since
-`detail` reaches every client): the last
-heartbeat of a daemon whose `bite` was replaced, written before it
-exited so launchd starts the new one. It names the version that wrote
-it; the path of the replaced `bite` is printed by `bite daemon run`
-itself. Whether an agent is registered, and whether its daemon is
-alive, is `bite daemon status` — the object `bite doctor --json` shows
-as `indexer`, which is not this heartbeat.
+reported alive when no probe could run); `installed`, `state`, `by_hand`
+and `next`, as the shape describes. The heartbeat itself also records
+whether launchd started the daemon (`by_launchd`), which is what `by_hand`
+is read from. `detail` says when a daemon stepped aside (`stepped_aside`,
+with a `reason`, a `count` of daemons in a row that did, and no path,
+since `detail` reaches every client): the last heartbeat of a daemon whose
+`bite` was replaced, written before it exited so launchd starts the new
+one. It names the version that wrote it; the path of the replaced `bite`
+is printed by `bite daemon run` itself. Whether an agent is registered, and
+whether its daemon is alive, is `bite daemon status` — the object
+`bite doctor --json` shows as `indexer`, which is not this heartbeat.
 
 Skipped mailboxes are not persisted per-mailbox: the reason lives transiently
 in `window` and `skipped` is a cumulative count, so zero-yield mailboxes are

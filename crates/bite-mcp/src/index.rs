@@ -598,34 +598,54 @@ fn pending_batches() -> usize {
     staged_batches() + quarantined_batches()
 }
 
-/// Actionable, agent-relayable hint for `index_status`. None when healthy —
-/// don't noise up healthy output. `staged` counts TOP-LEVEL batch files
-/// (the only ones auto-ingest reads — the hint must not claim automatic
-/// ingestion for quarantined batches it never touches); `quarantined`
-/// counts quarantine/ poison batches. `failures` is the crawl-state
-/// failure streak (reserved for future backoff wording).
-fn status_hint(state: &str, staged: usize, quarantined: usize, _failures: u64) -> Option<String> {
-    if state == "failed" {
-        Some(
-            "Mail indexing stopped: see crawl.window for the reason — call index_rebuild to resume"
-                .to_string(),
-        )
-    } else if staged > 0 {
-        let mut hint = format!(
-            "{staged} staged batches will be ingested automatically on your next index call"
-        );
-        if quarantined > 0 {
-            hint.push_str(&format!(
-                "; {quarantined} quarantined batches need inspection (batches/quarantine/)"
-            ));
+/// The sources `coverage` lists: Mail, then every mirror. Notes and
+/// Messages are listed from the start, so the list keeps one shape when
+/// their mirrors land; until then no record holds them, and they read
+/// `never_crawled`.
+const SOURCES: [&str; 6] = [
+    "mail",
+    "calendar",
+    "reminders",
+    "contacts",
+    "notes",
+    "messages",
+];
+
+/// How far back the index reaches: the horizon every full crawl covers
+/// (the worker's `fullCrawlHorizonDays`).
+pub const MAIL_HORIZON_MS: u64 = 365 * 86_400_000;
+
+/// The states a worker writes while it is alive. Every other state in the
+/// file is one a crawl ended with, or a label a mirror's skip leaves for a
+/// moment.
+fn is_live_crawl_state(state: &str) -> bool {
+    matches!(state, "running" | "waiting_mail")
+}
+
+/// A source as the person behind the reader names its app.
+fn app_name(source: &str) -> &'static str {
+    match source {
+        "mail" => "Mail",
+        "calendar" => "Calendar",
+        "reminders" => "Reminders",
+        "contacts" => "Contacts",
+        "notes" => "Notes",
+        "messages" => "Messages",
+        _ => "the app",
+    }
+}
+
+/// The crawl state file as read: `None` when there is none, and a value
+/// that names no state when there is one that cannot be read or parsed.
+/// A tick is told the first from the second, and so is the status.
+fn crawl_state_file() -> Option<Value> {
+    let path = bite_core::config::data_dir().join("crawl-state.json");
+    match std::fs::read(&path) {
+        Ok(text) => {
+            Some(serde_json::from_slice(&text).unwrap_or_else(|_| json!({ "state": "unknown" })))
         }
-        Some(hint)
-    } else if quarantined > 0 {
-        Some(format!(
-            "{quarantined} quarantined batches need inspection (batches/quarantine/)"
-        ))
-    } else {
-        None
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(json!({ "state": "unknown" })),
     }
 }
 
@@ -634,43 +654,43 @@ pub fn status() -> Result<Value, BiteError> {
         let stats = index
             .stats()
             .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
-        let staged = staged_batches();
-        let quarantined = quarantined_batches();
-        let crawl = crawl_state();
-        let alive = live_crawler_pid_cached().is_some();
-        let jobs = crate::jobs::snapshot();
+        let agent = crate::login_item::agent_status();
         let last_errors = LAST_INDEX_ERRORS.lock().unwrap().clone();
-        // The indexer's last tick, when a daemon ever wrote one. Only
-        // then, so healthy output stays key-stable.
-        let indexer = crate::daemon::read_heartbeat(&crate::daemon::heartbeat_path()).map(|beat| {
-            crate::daemon::indexer_json(&beat, crate::daemon::daemon_alive_cached(&beat), now_ms())
-        });
         let mut out = status_json(StatusParts {
             stats: &stats,
-            staged,
-            quarantined,
-            crawl,
-            alive,
-            jobs,
+            staged: staged_batches(),
+            quarantined: quarantined_batches(),
+            crawl_state: crawl_state_file(),
+            alive: live_crawler_pid_cached().is_some(),
+            jobs: crate::jobs::snapshot(),
             last_errors: &last_errors,
-            indexer,
+            agent: &agent,
+            beat: crate::daemon::read_heartbeat(&crate::daemon::heartbeat_path()),
+            failure_backoff_ms: crate::daemon::backoff_cap_ms(),
+            uid: crate::login_item::euid(),
+            now_ms: now_ms(),
         });
         // Recorded purge scopes: an agent wondering why a container never
         // indexes needs to see WHY here — otherwise durable skipping looks
         // exactly like a broken crawl. Only present when scopes exist.
-        let scopes = read_purge_scopes(&purge_scopes_path());
-        if !scopes.is_empty() {
-            out["purge_scopes"] = json!(scopes
-                .iter()
-                .map(|s| json!({
-                    "app": s.app,
-                    "container": s.container,
-                    "recorded_ms": s.recorded_ms,
-                }))
-                .collect::<Vec<_>>());
-        }
+        out = with_purge_scopes(out, &read_purge_scopes(&purge_scopes_path()));
         Ok(out)
     })
+}
+
+/// `purge_scopes` on the status: only when scopes are recorded.
+fn with_purge_scopes(mut out: Value, scopes: &[bite_index::PurgeScope]) -> Value {
+    if !scopes.is_empty() {
+        out["purge_scopes"] = json!(scopes
+            .iter()
+            .map(|s| json!({
+                "app": s.app,
+                "container": s.container,
+                "recorded_ms": s.recorded_ms,
+            }))
+            .collect::<Vec<_>>());
+    }
+    out
 }
 
 /// The already-fetched pieces `status_json` assembles. Each is passed in
@@ -682,63 +702,479 @@ struct StatusParts<'a> {
     staged: usize,
     /// Quarantined batch files.
     quarantined: usize,
-    /// The crawl state as read from disk.
-    crawl: Value,
+    /// The crawl state file as read (`crawl_state_file`): `None` when
+    /// there is none.
+    crawl_state: Option<Value>,
     /// Whether a live crawler owns the pidfile.
     alive: bool,
     jobs: Value,
     last_errors: &'a [String],
-    /// The indexer's last tick, when a daemon ever wrote one.
-    indexer: Option<Value>,
+    /// The indexer's login item, as `login_item` read it: whether an agent
+    /// is registered, and whether the daemon that wrote the heartbeat is
+    /// still up.
+    agent: &'a crate::login_item::AgentStatus,
+    /// The heartbeat a daemon last wrote, when one ever did.
+    beat: Option<crate::daemon::Heartbeat>,
+    /// `auto_refresh_hours` in ms: the most a failing crawl is left alone.
+    failure_backoff_ms: u64,
+    /// The account's uid, for the line that asks launchd why.
+    uid: u32,
+    now_ms: u64,
 }
 
 /// Pure assembly of the `index_status` JSON from already-fetched pieces
-/// (unit-testable; `alive` is passed in so no probe runs during tests).
-/// `last_errors` surfaces exactly when non-empty — healthy output stays
-/// key-stable.
+/// (unit-testable; nothing here reads a file or probes a process). The
+/// present comes first: `crawl` is a live crawl or `idle`, and what a dead
+/// crawl left is history under `last_crawl`. `coverage`, `indexer` and
+/// `hint` say what is current, what the daemon does next and what a person
+/// can fix. `last_errors` surfaces exactly when non-empty, and `hint` only
+/// when there is something to do, so healthy output stays key-stable.
 fn status_json(parts: StatusParts<'_>) -> Value {
-    let StatusParts {
-        stats,
-        staged,
-        quarantined,
-        crawl,
-        alive,
-        jobs,
-        last_errors,
-        indexer,
-    } = parts;
-    let pending = staged + quarantined;
-    let state_str = crawl
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let failures = crawl.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
+    let seen = crate::daemon::seen_from_state(parts.crawl_state.as_ref());
+    let input = tick_input(&parts, &seen);
+    let (crawl, last_crawl) = crawl_json(&parts, &seen);
+    let live = parts.alive.then(|| crawl["state"].as_str()).flatten();
+    let coverage = coverage_json(&parts, &seen, live);
+    let indexer = indexer_status_json(&parts, &input);
+    let pending = parts.staged + parts.quarantined;
     let mut base = json!({
-        "total": stats.total,
-        "per_app": stats.per_app.iter().map(|(a, n)| json!({"app": a, "rows": n})).collect::<Vec<_>>(),
-        "newest_updated_ms": stats.newest_updated_ms,
-        "fts_indexed": stats.fts_indexed,
+        "total": parts.stats.total,
+        "per_app": parts.stats.per_app.iter().map(|(a, n)| json!({"app": a, "rows": n})).collect::<Vec<_>>(),
+        "newest_updated_ms": parts.stats.newest_updated_ms,
+        "fts_indexed": parts.stats.fts_indexed,
         "pending_batches": pending,
-        "crawl": {
-            "state": crawl,
-            "alive": alive,
-        },
-        "jobs": jobs,
+        "crawl": crawl,
+        "coverage": coverage,
+        "indexer": indexer,
+        "jobs": parts.jobs,
     });
-    // int-ahed10#ac4: what a tick wrote is shown under `indexer`, and only
-    // when a tick ever wrote one
-    if let Some(indexer) = indexer {
-        base["indexer"] = indexer;
+    if let Some(last) = last_crawl {
+        base["last_crawl"] = last;
     }
-    if let Some(hint) = status_hint(state_str, staged, quarantined, failures) {
+    if let Some(hint) = status_hint(&parts, &seen, &input, &base) {
         base["hint"] = json!(hint);
     }
     // background failures are only visible here — the auto-ingest / FTS
     // paths never fail the tool call that carried them
-    if !last_errors.is_empty() {
-        base["last_errors"] = json!(last_errors);
+    if !parts.last_errors.is_empty() {
+        base["last_errors"] = json!(parts.last_errors);
     }
     base
+}
+
+/// What a tick would read now, for the status to ask the daemon's own
+/// rules (dec: one reading, shared by `decide` and the status).
+fn tick_input<'a>(
+    parts: &StatusParts<'a>,
+    seen: &'a crate::daemon::Seen,
+) -> crate::daemon::TickInput<'a> {
+    crate::daemon::TickInput {
+        crawl_state: &seen.state,
+        bulk_job: seen.bulk,
+        crawler_alive: parts.alive,
+        last_completed_ms: seen.last_completed_ms,
+        updated_at_ms: seen.updated_at_ms,
+        now_ms: parts.now_ms,
+        // The state's counter, with the attempts only the heartbeat heard of.
+        failures: seen
+            .failures
+            .saturating_add(parts.beat.as_ref().map_or(0, |beat| beat.silent_failures)),
+        failure_backoff_ms: parts.failure_backoff_ms,
+        staged: parts.staged,
+        last_spawn_ms: parts
+            .beat
+            .as_ref()
+            .and_then(|beat| crate::daemon::trusted_crawl_started(beat, parts.now_ms)),
+    }
+}
+
+/// The state a crawl state file names: its `state`, or `unknown` when the
+/// file is not what a worker writes.
+fn crawl_state_name(file: Option<&Value>) -> &str {
+    file.and_then(|file| file.get("state"))
+        .and_then(Value::as_str)
+        .filter(|state| !state.is_empty())
+        .unwrap_or("unknown")
+}
+
+/// What a crawl state file says of one crawl, under `crawl` while a worker
+/// is alive and under `last_crawl` when it is what a dead one left. Every
+/// key is always there.
+fn crawl_detail(file: Option<&Value>, state: &str, age_ms: Option<u64>) -> Value {
+    let field = |key: &str| {
+        file.and_then(|file| file.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    json!({
+        "state": state,
+        "job_id": field("job_id"),
+        "window": field("window"),
+        "updated_at": field("updated_at"),
+        "age_ms": age_ms,
+        "failures": field("failures"),
+        "processed": field("processed"),
+        "found": field("found"),
+    })
+}
+
+/// `crawl` and `last_crawl` (int-6e1r07#ac1). With no crawler alive the
+/// crawl is `idle`, nothing more, and the leftover state is history under
+/// `last_crawl`, with its age. With a crawler alive its state is the
+/// present: until it has written, the file still holds the previous
+/// crawl's last word, which is not what is happening, so a state a live
+/// worker does not write reads as the `running` it is.
+fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Option<Value>) {
+    let file = parts.crawl_state.as_ref();
+    if !parts.alive {
+        let last = file.map(|file| {
+            crawl_detail(
+                Some(file),
+                crawl_state_name(Some(file)),
+                seen.updated_at_ms.map(|at| parts.now_ms.saturating_sub(at)),
+            )
+        });
+        return (json!({ "alive": false, "state": "idle" }), last);
+    }
+    let name = crawl_state_name(file);
+    let state = if is_live_crawl_state(name) {
+        name
+    } else {
+        "running"
+    };
+    let age_ms = if is_live_crawl_state(name) {
+        seen.updated_at_ms.map(|at| parts.now_ms.saturating_sub(at))
+    } else {
+        None
+    };
+    let mut crawl = crawl_detail(file, state, age_ms);
+    crawl["alive"] = json!(true);
+    (crawl, None)
+}
+
+/// `coverage`: each source with its rows, whether it is synced and, when
+/// it is not, the one reason why (int-6e1r07#ac2), and `complete`, true
+/// only when every source is synced (int-6e1r07#ac3). Mail is synced when
+/// its watermark is within the refresh interval of now; a mirror when its
+/// entry in the latest pass's `mirrors` record says so.
+fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Option<&str>) -> Value {
+    let rows = |source: &str| {
+        parts
+            .stats
+            .per_app
+            .iter()
+            .find(|(app, _)| app == source)
+            .map_or(0, |(_, rows)| *rows)
+    };
+    let record = parts
+        .crawl_state
+        .as_ref()
+        .and_then(|file| file.get("mirrors"))
+        .and_then(Value::as_object);
+    let mail = mail_coverage(parts.stats, seen, parts.now_ms, live, rows("mail"));
+    let mut complete = mail["synced"].as_bool() == Some(true);
+    let mut coverage = serde_json::Map::new();
+    coverage.insert("mail".to_string(), mail);
+    for source in &SOURCES[1..] {
+        let reason = mirror_reason(record.and_then(|record| record.get(*source)), parts.alive);
+        complete &= reason.is_none();
+        coverage.insert(
+            source.to_string(),
+            json!({ "rows": rows(source), "synced": reason.is_none(), "reason": reason }),
+        );
+    }
+    coverage.insert("complete".to_string(), json!(complete));
+    Value::Object(coverage)
+}
+
+/// `coverage.mail`: synced when the watermark is within the refresh
+/// interval of now, and else the one reason why: a crawl that is alive
+/// (`crawling`, or `waiting_mail`), a dead crawl left waiting for Mail
+/// (`waiting_mail`) or failed (`crawl_failed`; a bulk job's failed state
+/// says nothing about crawls), no watermark (`never_crawled`), and
+/// anything else `stale`. The cause comes before
+/// `never_crawled`: a first crawl waiting for Mail says so. The oldest and newest indexed time and the
+/// horizon are for the reader: whether the index reaches back that far.
+fn mail_coverage(
+    stats: &bite_index::IndexStats,
+    seen: &crate::daemon::Seen,
+    now_ms: u64,
+    live: Option<&str>,
+    rows: usize,
+) -> Value {
+    let watermark_ms = seen.last_completed_ms;
+    let synced = crate::daemon::watermark_fresh(now_ms, watermark_ms);
+    let reason = if synced {
+        None
+    } else if live.is_some() {
+        Some(if live == Some("waiting_mail") {
+            "waiting_mail"
+        } else {
+            "crawling"
+        })
+    } else if seen.state == "waiting_mail" {
+        Some("waiting_mail")
+    } else if seen.state == "failed" && !seen.bulk {
+        Some("crawl_failed")
+    } else if watermark_ms.is_none() {
+        Some("never_crawled")
+    } else {
+        Some("stale")
+    };
+    json!({
+        "rows": rows,
+        "synced": synced,
+        "reason": reason,
+        "watermark_ms": watermark_ms,
+        "watermark_age_ms": watermark_ms.map(|at| now_ms.saturating_sub(at)),
+        "newest_ms": stats.mail_newest_updated_ms,
+        "oldest_ms": stats.mail_oldest_updated_ms,
+        "horizon_ms": now_ms.saturating_sub(MAIL_HORIZON_MS),
+    })
+}
+
+/// Why a mirror is not synced, from its entry in the crawl state's
+/// `mirrors` record: `None` when it is synced. No entry is `never_crawled`.
+/// A `pending` entry belongs to a pass: one that is alive has not reached
+/// the mirror yet, and one that is dead ended before it (`not_reached`).
+/// Any other reason is the mirror's own word, passed through as written,
+/// so a reason this build does not know still reaches the reader.
+fn mirror_reason(entry: Option<&Value>, crawl_alive: bool) -> Option<String> {
+    let Some(entry) = entry else {
+        return Some("never_crawled".to_string());
+    };
+    if entry.get("synced").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    match entry.get("reason").and_then(Value::as_str) {
+        Some(reason) if !reason.is_empty() => Some(match (reason, crawl_alive) {
+            ("pending", false) => "not_reached".to_string(),
+            _ => reason.to_string(),
+        }),
+        _ => Some("never_crawled".to_string()),
+    }
+}
+
+/// The heartbeat's fields for `indexer` when no tick ever wrote one: all
+/// there, all null, so a reader sees one shape on a fresh install.
+fn no_heartbeat_json() -> Value {
+    json!({
+        "last_tick_ms": null,
+        "age_ms": null,
+        "action": null,
+        "pid": null,
+        "version": null,
+        "crawl_started_ms": null,
+        "silent_failures": null,
+        "detail": null,
+        "alive": false,
+    })
+}
+
+/// `indexer` (int-6e1r07#ac4): always there. The heartbeat's fields and
+/// `alive` as before; `installed`; `state`, which is the login item's word
+/// when no daemon is alive (`unavailable`, `not_installed`, `starting`,
+/// `not_running`) and the daemon's own when one is (`idle`, `running`,
+/// `blocked`, `backoff`, see `daemon_state`); `by_hand`, when the daemon
+/// that is alive was not started by launchd; and `next`, what the daemon
+/// does from here, or `wait` when none is alive to do anything.
+fn indexer_status_json(parts: &StatusParts<'_>, input: &crate::daemon::TickInput<'_>) -> Value {
+    use crate::login_item::State;
+
+    let agent = parts.agent;
+    let beat = parts.beat.as_ref();
+    let mut indexer = match beat {
+        Some(beat) => crate::daemon::indexer_json(beat, agent.alive, parts.now_ms),
+        None => no_heartbeat_json(),
+    };
+    // A tick that could not do what it decided says so in its detail.
+    let tick_failed = beat
+        .and_then(|beat| beat.detail.get("error"))
+        .is_some_and(|error| !error.is_null());
+    indexer["installed"] = json!(agent.installed);
+    indexer["by_hand"] = json!(agent.alive && !beat.is_some_and(|beat| beat.by_launchd));
+    indexer["state"] = match agent.state {
+        State::Unavailable => json!("unavailable"),
+        State::NotInstalled => json!("not_installed"),
+        State::Starting => json!("starting"),
+        State::NotRunning => json!("not_running"),
+        State::Running => json!(crate::daemon::daemon_state(input, tick_failed)),
+    };
+    indexer["next"] = if agent.alive {
+        crate::daemon::next_json(input, parts.now_ms)
+    } else {
+        crate::daemon::nothing_scheduled()
+    };
+    indexer
+}
+
+/// A reason as the worker wrote it, cut to `max` characters with an
+/// ellipsis, so one long line cannot swallow the hint.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clip: String = text.chars().take(max - 1).collect();
+    clip.push('…');
+    clip
+}
+
+/// `hint` (int-6e1r07#ac5): one string naming the first thing a person
+/// can fix, in a fixed order, and `None` when nothing is left to fix. The
+/// indexer's registration comes first, then what it runs into, then what
+/// a source is missing, then what the crawls ran into, then the batches
+/// that wait. No local path: the answer reaches every client.
+fn status_hint(
+    parts: &StatusParts<'_>,
+    seen: &crate::daemon::Seen,
+    input: &crate::daemon::TickInput<'_>,
+    out: &Value,
+) -> Option<String> {
+    use crate::login_item::State;
+
+    let agent = parts.agent;
+    let by_hand = out["indexer"]["by_hand"].as_bool() == Some(true);
+    match agent.state {
+        State::Unavailable => {}
+        // Nothing keeps the index current by itself until it is installed,
+        // and a daemon someone runs by hand has to go first, or launchd's
+        // copy gives way to it every few seconds.
+        State::NotInstalled => {
+            return Some(match agent.pid {
+                Some(pid) => format!(
+                    "the indexer is not installed, and the daemon that is running was started \
+                     by hand (pid {pid}): stop it, then run `bite daemon install`"
+                ),
+                None => "the indexer is not installed, so the index is refreshed only when a \
+                         client reads mail: run `bite daemon install`"
+                    .to_string(),
+            });
+        }
+        State::Starting => {}
+        State::NotRunning => {
+            return Some(format!(
+                "the indexer is registered and nothing is running it: `launchctl print gui/{}/{}` \
+                 says why; then `bite daemon uninstall` and `bite daemon install`",
+                parts.uid,
+                crate::login_item::LABEL
+            ));
+        }
+        State::Running if by_hand => {
+            return Some(
+                "the daemon that is alive was started by hand, not by launchd, so launchd's \
+                 own copy gives way to it every few seconds: stop it, or run \
+                 `bite daemon uninstall`"
+                    .to_string(),
+            );
+        }
+        State::Running => {}
+    }
+    // What a source is missing. Mail's own waits and refusals have their
+    // own words below, so it is not named here.
+    let missing = |reasons: &[&str]| -> Vec<&'static str> {
+        SOURCES[1..]
+            .iter()
+            .filter(|source| {
+                out["coverage"][*source]["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reasons.contains(&reason))
+            })
+            .map(|source| app_name(source))
+            .collect()
+    };
+    let refused = missing(&["needs_permission", "full_disk_access", "read_failed"]);
+    if !refused.is_empty() {
+        return Some(format!(
+            "{} did not sync in the last pass: access was refused or the read failed, so \
+             `bite doctor --fix` opens the settings pane to grant it",
+            refused.join(", ")
+        ));
+    }
+    let timed_out = missing(&["timeout"]);
+    if !timed_out.is_empty() {
+        return Some(format!(
+            "{} did not answer in time in the last pass, which a permission prompt nobody \
+             answered does: `bite doctor --fix` opens the settings pane",
+            timed_out.join(", ")
+        ));
+    }
+    let closed = missing(&["app_not_running"]);
+    if !closed.is_empty() {
+        return Some(format!("open {}: it is not running", closed.join(", ")));
+    }
+    // What the crawls ran into.
+    if !parts.alive && seen.state == "unknown" {
+        return Some(
+            "the crawl state cannot be read: move `crawl-state.json` out of the data dir \
+             (`bite config path` names the folder) and run `bite index rebuild --full`"
+                .to_string(),
+        );
+    }
+    let waiting_for_mail = out["crawl"]["state"] == "waiting_mail"
+        || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
+    if waiting_for_mail {
+        return Some(
+            "Mail is not answering the crawler: open Mail, and approve its automation prompt \
+             if it is showing; a crawl that waits 24 h gives up"
+                .to_string(),
+        );
+    }
+    if let Some(error) = parts
+        .beat
+        .as_ref()
+        .and_then(|beat| beat.detail.get("error"))
+        .and_then(Value::as_str)
+    {
+        return Some(format!(
+            "the indexer's last tick could not do what it decided: {error}"
+        ));
+    }
+    // A bulk job shares the crawl state's writer, and its failure is not a
+    // crawl's.
+    if !parts.alive && !seen.bulk && out["last_crawl"]["state"] == "failed" {
+        let window = out["last_crawl"]["window"]
+            .as_str()
+            .unwrap_or("no reason recorded");
+        let window = clip(window, 160);
+        return Some(format!(
+            "the last crawl failed ({window}): `bite index rebuild --full` starts one now"
+        ));
+    }
+    if out["indexer"]["state"] == "backoff" {
+        return Some(format!(
+            "{} crawls in a row failed, so the indexer waits longer before each new try \
+             (`indexer.next` says until when): `bite index rebuild --full` starts one now",
+            input.failures
+        ));
+    }
+    // What waits for the index.
+    if parts.staged > 0 {
+        let mut hint = if agent.alive {
+            format!(
+                "{} staged batches go into the index at the indexer's next tick",
+                parts.staged
+            )
+        } else {
+            format!(
+                "{} staged batches will be ingested automatically on your next index call",
+                parts.staged
+            )
+        };
+        if parts.quarantined > 0 {
+            hint.push_str(&format!(
+                "; {} quarantined batches need inspection (batches/quarantine/)",
+                parts.quarantined
+            ));
+        }
+        return Some(hint);
+    }
+    if parts.quarantined > 0 {
+        return Some(format!(
+            "{} quarantined batches need inspection (batches/quarantine/)",
+            parts.quarantined
+        ));
+    }
+    None
 }
 
 // ── detached crawl process management ──
@@ -804,6 +1240,10 @@ pub fn mail_rows_present() -> Option<usize> {
     .ok()
 }
 
+/// The crawl state as the lazy path, the live-mail gate and the
+/// not-ready answer read it: the file's content, `never_run` when there is
+/// no file. `status` reads the file through `crawl_state_file` instead,
+/// which tells no file from one that cannot be read.
 fn crawl_state() -> Value {
     let path = bite_core::config::data_dir().join("crawl-state.json");
     match std::fs::read_to_string(&path) {
@@ -3112,43 +3552,54 @@ mod tests {
         assert_eq!(crawl_state_of(r#"{"no_state":1}"#), "unknown".to_string());
     }
 
+    /// int-6e1r07#ac2: why a mirror is not synced, read from the crawl
+    /// state's `mirrors` record.
     #[test]
-    fn status_hint_table() {
-        let failed =
-            "Mail indexing stopped: see crawl.window for the reason — call index_rebuild to resume";
-        // failed wins over pending, failures are currently informational only
-        assert_eq!(status_hint("failed", 19, 0, 5).as_deref(), Some(failed));
-        assert_eq!(status_hint("failed", 0, 3, 0).as_deref(), Some(failed));
-        // staged batches: agent-relayable count; auto-ingest only fires on
-        // an index touch, so the wording says so
+    fn mirrors_record_gives_each_mirror_its_reason() {
+        let synced = json!({ "synced": true, "reason": null, "at_ms": 1, "rows": 3 });
+        let pending = json!({ "synced": false, "reason": "pending", "at_ms": 1, "rows": null });
+        // synced, whatever its reason says
         assert_eq!(
-            status_hint("running", 19, 0, 0).as_deref(),
-            Some("19 staged batches will be ingested automatically on your next index call")
+            mirror_reason(Some(&json!({ "synced": true, "reason": "pending" })), false),
+            None
+        );
+        assert_eq!(mirror_reason(Some(&synced), true), None);
+        // pending: a live pass has not reached it, a dead one ended before it
+        assert_eq!(
+            mirror_reason(Some(&pending), true).as_deref(),
+            Some("pending")
         );
         assert_eq!(
-            status_hint("done", 1, 0, 0).as_deref(),
-            Some("1 staged batches will be ingested automatically on your next index call")
+            mirror_reason(Some(&pending), false).as_deref(),
+            Some("not_reached")
         );
-        // quarantined batches ride along when staged batches exist…
+        // the mirror's own word, as written
+        for reason in [
+            "needs_permission",
+            "timeout",
+            "read_failed",
+            "write_failed",
+            "full_disk_access",
+            "a word this build does not know",
+        ] {
+            let entry = json!({ "synced": false, "reason": reason });
+            assert_eq!(mirror_reason(Some(&entry), false).as_deref(), Some(reason));
+            assert_eq!(mirror_reason(Some(&entry), true).as_deref(), Some(reason));
+        }
+        // no entry, or one that is not an entry: never crawled as far as the status can tell
+        assert_eq!(mirror_reason(None, false).as_deref(), Some("never_crawled"));
         assert_eq!(
-            status_hint("running", 2, 3, 0).as_deref(),
-            Some(
-                "2 staged batches will be ingested automatically on your next index call; \
-                 3 quarantined batches need inspection (batches/quarantine/)"
-            )
+            mirror_reason(Some(&json!({ "synced": false })), false).as_deref(),
+            Some("never_crawled")
         );
-        // …and get an inspection-only hint when nothing else is pending
-        // (accurate: quarantine is NEVER auto-ingested)
         assert_eq!(
-            status_hint("done", 0, 4, 0).as_deref(),
-            Some("4 quarantined batches need inspection (batches/quarantine/)")
+            mirror_reason(Some(&json!("synced")), false).as_deref(),
+            Some("never_crawled")
         );
-        // healthy → no hint at all (don't noise up healthy output)
-        assert_eq!(status_hint("done", 0, 0, 0), None);
-        assert_eq!(status_hint("running", 0, 0, 0), None);
-        assert_eq!(status_hint("cancelled", 0, 0, 0), None);
-        assert_eq!(status_hint("partial", 0, 0, 0), None);
-        assert_eq!(status_hint("waiting_mail", 0, 0, 0), None);
+        assert_eq!(
+            mirror_reason(Some(&json!({ "synced": false, "reason": "" })), false).as_deref(),
+            Some("never_crawled")
+        );
     }
 
     #[test]
@@ -3696,78 +4147,1211 @@ mod tests {
         );
     }
 
-    #[test]
-    fn status_json_surfaces_last_errors_only_when_present() {
-        let stats = bite_index::IndexStats {
-            total: 3,
-            per_app: vec![("mail".to_string(), 3)],
-            newest_updated_ms: Some(7),
-            fts_indexed: true,
-        };
-        let crawl = json!({ "state": "done", "failures": 0 });
-        let jobs = json!({ "jobs": [], "pending_batches": 0 });
+    mod status {
+        use super::*;
 
-        // empty last_errors → NO last_errors key at all; the rest of the
-        // payload (hint, pending counts, crawl alive) is unchanged
-        // int-ahed10#ac4: no heartbeat on disk, no `indexer` key at all
-        fn parts<'a>(
-            stats: &'a bite_index::IndexStats,
-            crawl: &Value,
-            jobs: &Value,
-            alive: bool,
-            errs: &'a [String],
-        ) -> StatusParts<'a> {
-            let (staged, quarantined) = if alive { (0, 0) } else { (1, 2) };
-            StatusParts {
-                stats,
-                staged,
-                quarantined,
-                crawl: crawl.clone(),
-                alive,
-                jobs: jobs.clone(),
-                last_errors: errs,
-                indexer: None,
+        // ── `bite index status`: the present, the leftovers, coverage, the indexer, the hint ──
+
+        use crate::daemon::{Action, Heartbeat};
+        use crate::login_item::{AgentStatus, State};
+
+        const NOW: u64 = 1_733_700_400_000;
+        const MINUTE: u64 = 60_000;
+        const DAY: u64 = 86_400_000;
+
+        fn rfc3339(ms: u64) -> String {
+            chrono::DateTime::from_timestamp_millis(ms as i64)
+                .expect("a timestamp in range")
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        }
+
+        fn stats(per_app: &[(&str, usize)]) -> bite_index::IndexStats {
+            bite_index::IndexStats {
+                total: per_app.iter().map(|(_, rows)| rows).sum(),
+                per_app: per_app
+                    .iter()
+                    .map(|(app, rows)| (app.to_string(), *rows))
+                    .collect(),
+                newest_updated_ms: None,
+                fts_indexed: true,
+                mail_oldest_updated_ms: None,
+                mail_newest_updated_ms: None,
             }
         }
-        let v = status_json(parts(&stats, &crawl, &jobs, false, &[]));
-        assert_eq!(v["total"], 3);
-        assert_eq!(v["pending_batches"], 3);
-        assert_eq!(v["crawl"]["alive"], false);
-        assert!(v["hint"].is_string(), "got: {v}");
-        assert!(v.get("last_errors").is_none(), "got: {v}");
-        assert!(v.get("indexer").is_none(), "got: {v}");
 
-        // non-empty → key present with the entries verbatim
-        let errs = vec![
-            "auto-ingest: boom".to_string(),
-            "fts-refresh: e1".to_string(),
-        ];
-        let v = status_json(parts(&stats, &crawl, &jobs, true, &errs));
-        assert_eq!(v["last_errors"], json!(errs));
-        assert_eq!(v["crawl"]["alive"], true);
-        // nothing else pending + done state → still no hint, only the errors
-        assert!(v.get("hint").is_none(), "got: {v}");
+        fn agent(state: State, alive: bool, pid: u32) -> AgentStatus {
+            AgentStatus {
+                available: state != State::Unavailable,
+                installed: matches!(state, State::Starting | State::Running | State::NotRunning),
+                alive,
+                pid: alive.then_some(pid),
+                version: alive.then(|| "0.6.0".to_string()),
+                state,
+                label: Some(crate::login_item::LABEL),
+                plist: None,
+                tick_age_ms: None,
+            }
+        }
 
-        // int-ahed10#ac4: `bite index status` shows a tick's heartbeat
-        // under `indexer`, exactly as passed and beside every other key
-        let indexer = json!({
-            "last_tick_ms": 5_000,
-            "age_ms": 60_000,
-            "action": "waited",
-            "pid": 4242,
-            "version": "0.5.0",
-            "crawl_started_ms": 4_000,
-            "silent_failures": 0,
-            "detail": null,
-            "alive": true,
-        });
-        let mut with = parts(&stats, &crawl, &jobs, true, &errs);
-        with.indexer = Some(indexer.clone());
-        let rest = status_json(with);
-        assert_eq!(rest["indexer"], indexer);
-        let mut rest = rest;
-        rest.as_object_mut().unwrap().remove("indexer");
-        assert_eq!(rest, v, "every other key as it was");
+        fn beat(tick_ms: u64, by_launchd: bool) -> Heartbeat {
+            Heartbeat {
+                last_tick_ms: tick_ms,
+                action: Action::None,
+                pid: 4242,
+                version: "0.6.0".to_string(),
+                crawl_started_ms: None,
+                silent_failures: 0,
+                detail: json!({}),
+                by_launchd,
+            }
+        }
+
+        /// A finished crawl written at `at_ms`, watermark included.
+        fn done(at_ms: u64) -> Value {
+            json!({
+                "job_id": "crawl-1", "state": "done", "processed": 5, "found": 4,
+                "window": "seed", "skipped": 0, "failures": 0,
+                "updated_at": rfc3339(at_ms), "mail_completed_at": at_ms,
+            })
+        }
+
+        /// A mirror's entry in the `mirrors` record.
+        fn entry(synced: bool, reason: Option<&str>) -> Value {
+            json!({
+                "synced": synced,
+                "reason": reason,
+                "at_ms": 1,
+                "rows": if synced { json!(3) } else { Value::Null },
+            })
+        }
+
+        /// A `mirrors` record of the latest pass.
+        fn record(sources: &[(&str, Value)]) -> Value {
+            let mut record = json!({ "job_id": "crawl-2" });
+            for (source, entry) in sources {
+                record[*source] = entry.clone();
+            }
+            record
+        }
+
+        /// A finished crawl whose state was written `age_ms` ago, with its
+        /// watermark as old, carrying `mirrors`.
+        fn passed(age_ms: u64, mirrors: Option<Value>) -> Value {
+            let mut file = done(NOW - age_ms);
+            if let Some(mirrors) = mirrors {
+                file["mirrors"] = mirrors;
+            }
+            file
+        }
+
+        /// One situation the status is read in.
+        struct Situation {
+            stats: bite_index::IndexStats,
+            file: Option<Value>,
+            alive: bool,
+            agent: AgentStatus,
+            beat: Option<Heartbeat>,
+            staged: usize,
+            quarantined: usize,
+            last_errors: Vec<String>,
+            purge_scopes: Vec<bite_index::PurgeScope>,
+            jobs: Value,
+        }
+
+        impl Situation {
+            fn new(file: Option<Value>) -> Self {
+                Situation {
+                    stats: stats(&[("mail", 12)]),
+                    file,
+                    alive: false,
+                    agent: agent(State::NotInstalled, false, 0),
+                    beat: None,
+                    staged: 0,
+                    quarantined: 0,
+                    last_errors: Vec::new(),
+                    purge_scopes: Vec::new(),
+                    jobs: json!({ "jobs": [], "pending_batches": 0 }),
+                }
+            }
+
+            /// What `bite index status` prints in this situation.
+            fn status(&self) -> Value {
+                with_purge_scopes(
+                    status_json(StatusParts {
+                        stats: &self.stats,
+                        staged: self.staged,
+                        quarantined: self.quarantined,
+                        crawl_state: self.file.clone(),
+                        alive: self.alive,
+                        jobs: self.jobs.clone(),
+                        last_errors: &self.last_errors,
+                        agent: &self.agent,
+                        beat: self.beat.clone(),
+                        failure_backoff_ms: 24 * 60 * MINUTE,
+                        uid: 501,
+                        now_ms: NOW,
+                    }),
+                    &self.purge_scopes,
+                )
+            }
+
+            fn hint(&self) -> String {
+                self.status()["hint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        }
+
+        /// An object's key names, sorted: what a reader can rely on whatever
+        /// the order of the map.
+        fn sorted_keys(v: &Value) -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("an object, got {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        /// `indexer.next` when nothing is scheduled.
+        fn wait() -> Value {
+            json!({ "action": "wait", "at_ms": null, "in_ms": null, "held_by": null })
+        }
+
+        /// int-6e1r07#ac1: with no crawler alive, `crawl.state` is `idle` and
+        /// `crawl.alive` is false, and what the last crawl left is history under
+        /// `last_crawl` with its age: nothing of it is printed as the present.
+        #[test]
+        fn status_json_reports_a_dead_crawl_as_idle_and_its_leftovers_under_last_crawl() {
+            // the case the intent was written for: a crawl dead for eleven days
+            // that still showed `waiting_mail`, attempt 272 of 1440
+            let eleven_days_ago = NOW - 11 * DAY;
+            let mut s = Situation::new(Some(json!({
+                "job_id": "crawl-272", "state": "waiting_mail", "processed": 0, "found": 0,
+                "window": "attempt 272/1440 — Mail is not running", "failures": 272,
+                "updated_at": rfc3339(eleven_days_ago),
+            })));
+            let v = s.status();
+            assert_eq!(
+                v["crawl"],
+                json!({ "alive": false, "state": "idle" }),
+                "{v}"
+            );
+            assert_eq!(
+                v["crawl"].as_object().unwrap().len(),
+                2,
+                "idle says nothing else"
+            );
+            let last = &v["last_crawl"];
+            assert_eq!(last["state"], "waiting_mail");
+            assert_eq!(last["job_id"], "crawl-272");
+            assert_eq!(last["window"], "attempt 272/1440 — Mail is not running");
+            assert_eq!(last["updated_at"], rfc3339(eleven_days_ago));
+            assert_eq!(last["failures"], 272);
+            assert_eq!(last["age_ms"], 11 * DAY);
+            assert_eq!(
+                sorted_keys(last),
+                [
+                    "age_ms",
+                    "failures",
+                    "found",
+                    "job_id",
+                    "processed",
+                    "state",
+                    "updated_at",
+                    "window"
+                ]
+            );
+            assert!(
+                !v["crawl"].to_string().contains("waiting_mail"),
+                "nothing of the leftover is the present"
+            );
+
+            // the leftover of a crawl that ended
+            s.file = Some(done(NOW - 3 * DAY));
+            let v = s.status();
+            assert_eq!(v["last_crawl"]["state"], "done");
+            assert_eq!(v["last_crawl"]["age_ms"], 3 * DAY);
+            assert_eq!(v["last_crawl"]["processed"], 5);
+            assert_eq!(v["last_crawl"]["found"], 4);
+
+            // never crawled: no last crawl at all
+            s.file = None;
+            let v = s.status();
+            assert_eq!(v["crawl"], json!({ "alive": false, "state": "idle" }));
+            assert!(
+                v.get("last_crawl").is_none(),
+                "a never-crawled install has no last crawl: {v}"
+            );
+
+            // a file that cannot be read says so, and nothing else about itself
+            s.file = Some(json!({ "state": "unknown" }));
+            let last = s.status()["last_crawl"].clone();
+            assert_eq!(last["state"], "unknown");
+            for key in [
+                "job_id",
+                "window",
+                "updated_at",
+                "age_ms",
+                "failures",
+                "processed",
+                "found",
+            ] {
+                assert!(
+                    last[key].is_null(),
+                    "{key} of an unreadable crawl state: {last}"
+                );
+            }
+        }
+
+        /// int-6e1r07#ac1: while a crawler is alive its state is the present,
+        /// under `crawl`, with its progress; there is no `last_crawl`.
+        #[test]
+        fn status_json_reports_a_live_crawl_under_crawl_with_no_last_crawl() {
+            let mut s = Situation::new(Some(json!({
+                "job_id": "crawl-9", "state": "running", "processed": 1200, "found": 1180,
+                "window": "1733600000000-1733700000000", "failures": 0,
+                "updated_at": rfc3339(NOW - 3_000),
+            })));
+            s.alive = true;
+            let v = s.status();
+            let crawl = &v["crawl"];
+            assert_eq!(crawl["alive"], true);
+            assert_eq!(crawl["state"], "running");
+            assert_eq!(crawl["processed"], 1200);
+            assert_eq!(crawl["found"], 1180);
+            assert_eq!(crawl["job_id"], "crawl-9");
+            assert_eq!(crawl["window"], "1733600000000-1733700000000");
+            assert_eq!(crawl["age_ms"], 3_000);
+            assert_eq!(
+                sorted_keys(crawl),
+                [
+                    "age_ms",
+                    "alive",
+                    "failures",
+                    "found",
+                    "job_id",
+                    "processed",
+                    "state",
+                    "updated_at",
+                    "window"
+                ]
+            );
+            assert!(
+                v.get("last_crawl").is_none(),
+                "a live crawl has no leftover: {v}"
+            );
+
+            // a worker that has not written yet: the file still holds the last
+            // crawl's last word, which is not what is happening
+            s.file = Some(done(NOW - 20 * MINUTE));
+            let v = s.status();
+            assert_eq!(v["crawl"]["state"], "running");
+            assert!(v["crawl"]["age_ms"].is_null(), "{v}");
+            assert_eq!(v["crawl"]["job_id"], "crawl-1");
+            assert!(v.get("last_crawl").is_none());
+
+            // a mirror's skip leaves its label in the file for a moment: still
+            // a crawl that runs
+            s.file.as_mut().unwrap()["state"] = json!("mirror_skipped:calendar");
+            assert_eq!(s.status()["crawl"]["state"], "running");
+
+            // waiting for Mail is a state a live worker writes
+            s.file.as_mut().unwrap()["state"] = json!("waiting_mail");
+            assert_eq!(s.status()["crawl"]["state"], "waiting_mail");
+        }
+
+        /// int-6e1r07#ac2: `coverage` lists mail, calendar, reminders,
+        /// contacts, notes and messages, each with its rows, whether it is
+        /// synced and, when it is not, the reason.
+        #[test]
+        fn status_json_lists_every_source_with_its_rows_whether_synced_and_why_not() {
+            let mut s = Situation::new(Some(json!({
+                "state": "done", "job_id": "crawl-2", "updated_at": rfc3339(NOW - MINUTE),
+                "failures": 0, "mail_completed_at": NOW - MINUTE,
+                "mirrors": record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("needs_permission"))),
+                    ("contacts", entry(false, Some("pending"))),
+                ]),
+            })));
+            s.stats = stats(&[("mail", 12), ("calendar", 812)]);
+            s.stats.mail_oldest_updated_ms = Some((NOW - 200 * DAY) as i64);
+            s.stats.mail_newest_updated_ms = Some((NOW - 2 * MINUTE) as i64);
+            let v = s.status();
+            let coverage = &v["coverage"];
+            assert_eq!(
+                sorted_keys(coverage),
+                [
+                    "calendar",
+                    "complete",
+                    "contacts",
+                    "mail",
+                    "messages",
+                    "notes",
+                    "reminders"
+                ]
+            );
+            assert_eq!(
+                sorted_keys(&coverage["calendar"]),
+                ["reason", "rows", "synced"]
+            );
+            assert_eq!(
+                coverage["calendar"],
+                json!({ "rows": 812, "synced": true, "reason": null })
+            );
+            assert_eq!(
+                coverage["reminders"],
+                json!({ "rows": 0, "synced": false, "reason": "needs_permission" })
+            );
+            // the `pending` entry of a dead pass: it ended before the mirror
+            assert_eq!(coverage["contacts"]["reason"], "not_reached");
+            // Notes and Messages have no mirror yet, so no entry: never crawled
+            for source in ["notes", "messages"] {
+                assert_eq!(
+                    coverage[source],
+                    json!({ "rows": 0, "synced": false, "reason": "never_crawled" }),
+                    "{source}"
+                );
+            }
+            // Mail beside: current, with its watermark, its span and the horizon
+            let mail = &coverage["mail"];
+            assert_eq!(
+                sorted_keys(mail),
+                [
+                    "horizon_ms",
+                    "newest_ms",
+                    "oldest_ms",
+                    "reason",
+                    "rows",
+                    "synced",
+                    "watermark_age_ms",
+                    "watermark_ms"
+                ]
+            );
+            assert_eq!(mail["rows"], 12);
+            assert_eq!(mail["synced"], true);
+            assert_eq!(mail["watermark_ms"], NOW - MINUTE);
+            assert_eq!(mail["watermark_age_ms"], MINUTE);
+            assert_eq!(mail["newest_ms"], NOW - 2 * MINUTE);
+            assert_eq!(mail["oldest_ms"], NOW - 200 * DAY);
+            assert_eq!(mail["horizon_ms"], NOW - MAIL_HORIZON_MS);
+            assert_eq!(MAIL_HORIZON_MS, 365 * DAY);
+
+            // `pending` while a crawl is alive: the pass has not reached the mirror yet
+            s.alive = true;
+            assert_eq!(s.status()["coverage"]["contacts"]["reason"], "pending");
+
+            // a state file from before the record, or one a bulk job wrote: no
+            // entry, so never crawled as far as the status can tell
+            s.alive = false;
+            s.file = Some(passed(MINUTE, None));
+            let coverage = &s.status()["coverage"];
+            assert_eq!(coverage["calendar"]["reason"], "never_crawled");
+            assert_eq!(coverage["calendar"]["synced"], false);
+
+            // a reason this build does not know reaches the reader as written
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[("notes", entry(false, Some("full_disk_access")))])),
+            ));
+            assert_eq!(
+                s.status()["coverage"]["notes"]["reason"],
+                "full_disk_access"
+            );
+
+            // an entry that is not one: never crawled, not a crash
+            s.file = Some(passed(MINUTE, Some(json!({ "calendar": "synced" }))));
+            let coverage = &s.status()["coverage"];
+            assert_eq!(coverage["calendar"]["reason"], "never_crawled");
+            assert_eq!(coverage["calendar"]["synced"], false);
+        }
+
+        /// int-6e1r07#ac3: `coverage.complete` is true only when every source
+        /// is synced and the Mail watermark is within the refresh interval of
+        /// now.
+        #[test]
+        fn coverage_complete_only_when_every_source_is_synced_and_mail_is_current() {
+            let five = record(&[
+                ("calendar", entry(true, None)),
+                ("reminders", entry(true, None)),
+                ("contacts", entry(true, None)),
+                ("notes", entry(true, None)),
+                ("messages", entry(true, None)),
+            ]);
+            let complete = |age_ms: u64, mirrors: Option<Value>, alive: bool| {
+                let mut s = Situation::new(Some(passed(age_ms, mirrors)));
+                s.alive = alive;
+                s.status()["coverage"]["complete"].clone()
+            };
+            // every source synced a minute ago
+            assert_eq!(complete(MINUTE, Some(five.clone()), false), true);
+            // the watermark a refresh interval old: no longer current
+            assert_eq!(
+                complete(crate::daemon::CRAWL_DUE_MS, Some(five.clone()), false),
+                false
+            );
+            assert_eq!(
+                complete(crate::daemon::CRAWL_DUE_MS - 1, Some(five.clone()), false),
+                true
+            );
+            // a state that left no watermark: never crawled, as far as Mail
+            // is concerned (a bulk job's terminal state, or a filtered crawl)
+            let mut no_watermark = done(NOW - MINUTE);
+            no_watermark
+                .as_object_mut()
+                .unwrap()
+                .remove("mail_completed_at");
+            let mut s = Situation::new(Some(no_watermark));
+            let coverage = &s.status()["coverage"];
+            assert_eq!(coverage["mail"]["reason"], "never_crawled");
+            assert_eq!(coverage["mail"]["synced"], false);
+            assert_eq!(coverage["complete"], false);
+            s.file.as_mut().unwrap()["mirrors"] = five.clone();
+            assert_eq!(s.status()["coverage"]["complete"], false);
+            // one mirror short: Notes and Messages have no mirror yet
+            let three = record(&[
+                ("calendar", entry(true, None)),
+                ("reminders", entry(true, None)),
+                ("contacts", entry(true, None)),
+            ]);
+            assert_eq!(complete(MINUTE, Some(three.clone()), false), false);
+            // one mirror refused
+            let refused = record(&[
+                ("calendar", entry(true, None)),
+                ("reminders", entry(true, None)),
+                ("contacts", entry(false, Some("needs_permission"))),
+                ("notes", entry(true, None)),
+                ("messages", entry(true, None)),
+            ]);
+            assert_eq!(complete(MINUTE, Some(refused), false), false);
+            // no record at all
+            assert_eq!(complete(MINUTE, None, false), false);
+            // Mail not answering
+            let mut s = Situation::new(Some(json!({
+            "state": "waiting_mail", "job_id": "crawl-3", "failures": 0,
+                "updated_at": rfc3339(NOW - MINUTE),
+            })));
+            let coverage = &s.status()["coverage"];
+            assert_eq!(coverage["complete"], false);
+            assert_eq!(coverage["mail"]["synced"], false);
+            assert_eq!(coverage["mail"]["reason"], "waiting_mail");
+            // a bulk job's failed state says nothing about crawls
+            s.file.as_mut().unwrap()["state"] = json!("failed");
+            s.file.as_mut().unwrap()["job_id"] = json!("bulk-9");
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "never_crawled");
+        }
+
+        /// int-6e1r07#ac4: `indexer` reports `not_installed`, or the daemon
+        /// with `alive`, its state, the last tick and the next action with its
+        /// time. One shape in every case.
+        #[test]
+        fn indexer_reports_the_login_item_the_daemon_and_what_comes_next() {
+            const KEYS: [&str; 13] = [
+                "action",
+                "age_ms",
+                "alive",
+                "by_hand",
+                "crawl_started_ms",
+                "detail",
+                "installed",
+                "last_tick_ms",
+                "next",
+                "pid",
+                "silent_failures",
+                "state",
+                "version",
+            ];
+            let mut s = Situation::new(None);
+
+            // never a daemon: every key there, nothing known, nothing scheduled
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(sorted_keys(&indexer), KEYS);
+            for key in [
+                "action",
+                "age_ms",
+                "crawl_started_ms",
+                "detail",
+                "last_tick_ms",
+                "pid",
+                "silent_failures",
+                "version",
+            ] {
+                assert!(indexer[key].is_null(), "{key} before any tick: {indexer}");
+            }
+            assert_eq!(indexer["state"], "not_installed");
+            assert_eq!(indexer["installed"], false);
+            assert_eq!(indexer["alive"], false);
+            assert_eq!(indexer["by_hand"], false);
+            assert_eq!(indexer["next"], wait());
+
+            // where there is no launchd at all
+            s.agent = agent(State::Unavailable, false, 0);
+            assert_eq!(s.status()["indexer"]["state"], "unavailable");
+
+            // registered a moment ago, and registered with no daemon
+            s.agent = agent(State::Starting, false, 0);
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "starting");
+            assert_eq!(indexer["installed"], true);
+            assert_eq!(indexer["next"], wait());
+            s.agent = agent(State::NotRunning, false, 0);
+            assert_eq!(s.status()["indexer"]["state"], "not_running");
+
+            // the daemon launchd started, with nothing to do until the spacing
+            // lets a crawl start
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - 30_000, true));
+            s.file = Some(done(NOW - 5 * MINUTE));
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(sorted_keys(&indexer), KEYS);
+            assert_eq!(indexer["state"], "idle");
+            assert_eq!(indexer["installed"], true);
+            assert_eq!(indexer["alive"], true);
+            assert_eq!(indexer["by_hand"], false);
+            assert_eq!(indexer["last_tick_ms"], NOW - 30_000);
+            assert_eq!(indexer["age_ms"], 30_000);
+            assert_eq!(indexer["pid"], 4242);
+            assert_eq!(indexer["version"], "0.6.0");
+            assert_eq!(indexer["action"], "none");
+            assert_eq!(
+                indexer["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW + 10 * MINUTE,
+                    "in_ms": 10 * MINUTE,
+                    "held_by": "spacing",
+                })
+            );
+
+            // due now
+            s.file = Some(done(NOW - 20 * MINUTE));
+            s.beat = Some(beat(NOW - MINUTE, true));
+            assert_eq!(
+                s.status()["indexer"]["next"],
+                json!({ "action": "crawl", "at_ms": NOW, "in_ms": 0, "held_by": null })
+            );
+            // held by its own last start
+            s.beat.as_mut().unwrap().crawl_started_ms = Some(NOW - 4 * MINUTE);
+            assert_eq!(
+                s.status()["indexer"]["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW + 11 * MINUTE,
+                    "in_ms": 11 * MINUTE,
+                    "held_by": "own_start",
+                })
+            );
+            // held by the watermark: the state is older than an interval, the
+            // last completed crawl is not
+            s.beat = Some(beat(NOW - MINUTE, true));
+            let mut file = done(NOW - 20 * MINUTE);
+            file["mail_completed_at"] = json!(NOW - 3 * MINUTE);
+            s.file = Some(file);
+            assert_eq!(
+                s.status()["indexer"]["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW + 12 * MINUTE,
+                    "in_ms": 12 * MINUTE,
+                    "held_by": "watermark",
+                })
+            );
+
+            // watching a live crawl
+            s.file = Some(done(NOW - 20 * MINUTE));
+            s.alive = true;
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "running");
+            assert_eq!(indexer["next"]["action"], "watch");
+
+            // crawls keep failing: each try waits longer
+            s.alive = false;
+            s.file = Some(json!({
+                "state": "failed", "job_id": "crawl-4", "failures": 6, "window": "boom",
+                "updated_at": rfc3339(NOW - 10 * MINUTE),
+            }));
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "backoff");
+            assert_eq!(
+                indexer["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW + 20 * MINUTE,
+                    "in_ms": 20 * MINUTE,
+                    "held_by": "backoff",
+                }),
+                "the interval doubled once, counted from the failure"
+            );
+            // a cancel is never held for the backoff
+            s.file.as_mut().unwrap()["state"] = json!("cancelled");
+            assert_eq!(s.status()["indexer"]["state"], "idle");
+
+            // blocked: the crawl state cannot be read, and no crawl starts
+            s.file = Some(json!({ "state": "unknown" }));
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "blocked");
+            assert_eq!(indexer["next"], wait());
+            // blocked: the state the permissions part writes
+            s.file = Some(json!({ "state": "blocked", "updated_at": rfc3339(NOW - 60 * MINUTE) }));
+            assert_eq!(s.status()["indexer"]["state"], "blocked");
+            // blocked: a dead crawl left waiting for Mail. The daemon still
+            // starts one when the spacing lets it, which `next` reports.
+            s.file = Some(json!({
+                "state": "waiting_mail", "job_id": "crawl-5", "failures": 0,
+                "window": "attempt 3/1440 — Mail is not running",
+                "updated_at": rfc3339(NOW - 20 * MINUTE),
+            }));
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "blocked");
+            assert_eq!(indexer["next"]["action"], "crawl");
+            assert_eq!(indexer["next"]["at_ms"], NOW);
+            // a crawler alive and waiting is a wait, not a block
+            s.alive = true;
+            assert_eq!(s.status()["indexer"]["state"], "running");
+            // blocked: the last tick could not do what it decided
+            s.alive = false;
+            s.file = Some(done(NOW - 5 * MINUTE));
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.beat.as_mut().unwrap().detail = json!({ "error": "bite-crawl binary not installed — run `bite install-helper --force`" });
+            assert_eq!(s.status()["indexer"]["state"], "blocked");
+
+            // silent failures count with the state's own
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.beat.as_mut().unwrap().silent_failures = 6;
+            s.beat.as_mut().unwrap().crawl_started_ms = Some(NOW - 2 * MINUTE);
+            assert_eq!(s.status()["indexer"]["state"], "backoff");
+
+            // by hand: the daemon that is alive was not started by launchd
+            s.beat = Some(beat(NOW - MINUTE, false));
+            s.file = Some(done(NOW - 5 * MINUTE));
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["by_hand"], true);
+            assert_eq!(indexer["state"], "idle");
+            assert_eq!(indexer["next"]["held_by"], "spacing");
+            // under no login item at all: still not installed, and still read
+            s.agent = agent(State::NotInstalled, true, 4242);
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "not_installed");
+            assert_eq!(indexer["installed"], false);
+            assert_eq!(indexer["alive"], true);
+            assert_eq!(indexer["by_hand"], true);
+            assert_eq!(indexer["next"]["action"], "crawl");
+            // a daemon that died leaves by_hand behind with alive
+            s.agent = agent(State::NotInstalled, false, 0);
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["alive"], false);
+            assert_eq!(indexer["by_hand"], false);
+            assert_eq!(
+                indexer["pid"], 4242,
+                "the last tick's pid is history, and stays"
+            );
+            assert_eq!(indexer["next"], wait());
+        }
+
+        /// int-6e1r07#ac5: `hint` is present whenever a person is needed or a
+        /// wait needs explaining, and names the exact command. First match
+        /// wins, in a fixed order.
+        #[test]
+        fn hint_names_the_first_thing_a_person_can_fix_in_a_fixed_order() {
+            let mut s = Situation::new(None);
+            const INSTALL: &str = "run `bite daemon install`";
+            const STOP_OR_UNINSTALL: &str = "stop it, or run `bite daemon uninstall`";
+            const LAUNCHCTL: &str =
+                "`launchctl print gui/501/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`";
+            const DOCTOR: &str = "`bite doctor --fix`";
+            const REBUILD: &str = "`bite index rebuild --full`";
+
+            // 1. no login item: install it
+            assert_eq!(s.hint(), format!("the indexer is not installed, so the index is refreshed only when a client reads mail: {INSTALL}"));
+            // ... and a daemon someone runs by hand goes first, or launchd's
+            // copy gives way to it every few seconds
+            s.beat = Some(beat(NOW - MINUTE, false));
+            s.agent = agent(State::NotInstalled, true, 4242);
+            assert!(
+                s.hint().contains("started by hand (pid 4242): stop it"),
+                "{}",
+                s.hint()
+            );
+            assert!(s.hint().contains(INSTALL), "{}", s.hint());
+
+            // 2. registered, with the daemon that is alive run by hand
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, false));
+            assert!(s.hint().contains(STOP_OR_UNINSTALL), "{}", s.hint());
+
+            // 3. registered and not running
+            s.agent = agent(State::NotRunning, false, 0);
+            s.beat = None;
+            assert_eq!(
+                s.hint(),
+                format!("the indexer is registered and nothing is running it: {LAUNCHCTL}")
+            );
+            // registered a moment ago is no problem yet
+            s.agent = agent(State::Starting, false, 0);
+            assert_eq!(s.hint(), "");
+
+            // a daemon launchd started, with everything else in order
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+
+            // 4. a mirror was refused access: doctor opens the pane to grant it
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("needs_permission"))),
+                    ("contacts", entry(false, Some("full_disk_access"))),
+                ])),
+            ));
+            let hint = s.hint();
+            assert!(
+                hint.starts_with(
+                    "Reminders, Contacts did not sync in the last pass: access was refused"
+                ),
+                "{hint}"
+            );
+            assert!(hint.contains(DOCTOR), "{hint}");
+            // ... one that did not answer in time
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(false, Some("timeout"))),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            assert!(
+                s.hint().starts_with("Calendar did not answer in time"),
+                "{}",
+                s.hint()
+            );
+            assert!(s.hint().contains(DOCTOR), "{}", s.hint());
+            // ... one whose app is not running (a later part writes this)
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("notes", entry(false, Some("app_not_running"))),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            assert_eq!(s.hint(), "open Notes: it is not running");
+            // ... one whose read failed, which used to pass as an empty list
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("read_failed"))),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            let hint = s.hint();
+            assert!(
+                hint.starts_with("Reminders did not sync in the last pass: access was refused or the read failed"),
+                "{hint}"
+            );
+            assert!(hint.contains(DOCTOR), "{hint}");
+
+            // 5. the crawl state cannot be read
+            s.file = Some(json!({ "state": "unknown" }));
+            let hint = s.hint();
+            assert!(
+                hint.starts_with("the crawl state cannot be read: move `crawl-state.json`"),
+                "{hint}"
+            );
+            assert!(hint.contains(REBUILD), "{hint}");
+            assert!(!hint.contains("Library"), "no local path in a hint: {hint}");
+
+            // 6. Mail is not answering, with the crawl alive or dead
+            s.file = Some(json!({
+                "state": "waiting_mail", "job_id": "crawl-5", "failures": 0,
+                "updated_at": rfc3339(NOW - MINUTE),
+            }));
+            s.alive = true;
+            assert!(
+                s.hint()
+                    .starts_with("Mail is not answering the crawler: open Mail"),
+                "{}",
+                s.hint()
+            );
+            s.alive = false;
+            assert!(
+                s.hint()
+                    .starts_with("Mail is not answering the crawler: open Mail"),
+                "{}",
+                s.hint()
+            );
+            s.file.as_mut().unwrap()["state"] = json!("running");
+            assert!(
+                s.hint().is_empty(),
+                "a dead crawl that was running is no problem: {}",
+                s.hint()
+            );
+
+            // 7. the last tick failed
+            s.file = Some(done(NOW - 5 * MINUTE));
+            s.beat.as_mut().unwrap().detail =
+                json!({ "error": "cannot spawn crawler: permission denied" });
+            assert_eq!(
+                s.hint(),
+                "the indexer's last tick could not do what it decided: cannot spawn crawler: permission denied"
+            );
+
+            // 8. the last crawl failed
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.file = Some(json!({
+                "state": "failed", "job_id": "crawl-4", "failures": 2, "window": "mailbox walk failed",
+                "updated_at": rfc3339(NOW - MINUTE),
+            }));
+            assert_eq!(
+                s.hint(),
+                format!("the last crawl failed (mailbox walk failed): {REBUILD} starts one now")
+            );
+            // a bulk job that failed is no crawl failure, and no problem of the index
+            s.file.as_mut().unwrap()["job_id"] = json!("bulk-9");
+            assert!(s.hint().is_empty(), "{}", s.hint());
+            s.file.as_mut().unwrap()["job_id"] = json!("crawl-4");
+            // a window a screen cannot hold is cut
+            s.file.as_mut().unwrap()["window"] = json!("x".repeat(400));
+            let hint = s.hint();
+            assert!(hint.contains(&format!("({}…)", "x".repeat(159))), "{hint}");
+
+            // 9. crawls keep failing
+            s.file = Some(json!({
+                "state": "failed", "job_id": "crawl-4", "failures": 6, "window": "mailbox walk failed",
+                "updated_at": rfc3339(NOW - MINUTE),
+            }));
+            assert!(
+                s.hint().starts_with("the last crawl failed"),
+                "a failure a person can read comes first: {}",
+                s.hint()
+            );
+            s.file.as_mut().unwrap()["state"] = json!("done");
+            s.file.as_mut().unwrap()["failures"] = json!(0);
+            s.beat.as_mut().unwrap().silent_failures = 6;
+            let hint = s.hint();
+            assert!(
+                hint.starts_with("6 crawls in a row failed, so the indexer waits longer"),
+                "{hint}"
+            );
+            assert!(hint.contains(REBUILD), "{hint}");
+
+            // 10. batches that wait
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            s.staged = 3;
+            assert_eq!(
+                s.hint(),
+                "3 staged batches go into the index at the indexer's next tick"
+            );
+            s.quarantined = 2;
+            assert_eq!(
+                s.hint(),
+                "3 staged batches go into the index at the indexer's next tick; 2 quarantined batches need inspection (batches/quarantine/)"
+            );
+            s.staged = 0;
+            assert_eq!(
+                s.hint(),
+                "2 quarantined batches need inspection (batches/quarantine/)"
+            );
+            // with no daemon, the next index call does it
+            s.quarantined = 0;
+            s.agent = agent(State::NotInstalled, false, 0);
+            s.staged = 3;
+            assert_eq!(s.hint(), "the indexer is not installed, so the index is refreshed only when a client reads mail: run `bite daemon install`");
+
+            // the order holds: the indexer outranks a source, a source outranks a crawl
+            s.agent = agent(State::NotRunning, false, 0);
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[("calendar", entry(false, Some("timeout")))])),
+            ));
+            s.file.as_mut().unwrap()["state"] = json!("failed");
+            assert!(s.hint().contains(LAUNCHCTL), "{}", s.hint());
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.staged = 0;
+            assert!(
+                s.hint().starts_with("Calendar did not answer in time"),
+                "{}",
+                s.hint()
+            );
+        }
+
+        /// int-6e1r07#ac5: `hint` is absent when the index is complete and
+        /// current, and whenever nobody is needed and no wait needs
+        /// explaining.
+        #[test]
+        fn hint_is_absent_when_complete_and_current() {
+            let mut s = Situation::new(Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                    ("notes", entry(true, None)),
+                    ("messages", entry(true, None)),
+                ])),
+            )));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            let v = s.status();
+            assert_eq!(v["coverage"]["complete"], true);
+            assert!(v.get("hint").is_none(), "{v}");
+
+            // a first crawl still to come, which the daemon is about to start:
+            // nobody is needed
+            s.file = None;
+            assert!(s.status().get("hint").is_none(), "{}", s.status());
+            // a live crawl: the present says it under `crawl`
+            s.file = Some(
+                json!({ "state": "running", "job_id": "crawl-7", "updated_at": rfc3339(NOW) }),
+            );
+            s.alive = true;
+            assert!(s.status().get("hint").is_none(), "{}", s.status());
+            // a cancelled crawl holds for an interval, which `next` reports
+            s.alive = false;
+            s.file.as_mut().unwrap()["state"] = json!("cancelled");
+            let v = s.status();
+            assert!(v.get("hint").is_none(), "{v}");
+            assert_eq!(v["indexer"]["next"]["held_by"], "spacing");
+            // where there is no launchd there is nothing to install
+            s.agent = agent(State::Unavailable, false, 0);
+            s.beat = None;
+            s.file = None;
+            assert!(s.status().get("hint").is_none(), "{}", s.status());
+        }
+
+        /// `last_errors` surfaces exactly when non-empty; the rest of the
+        /// payload is unchanged by it.
+        #[test]
+        fn status_json_surfaces_last_errors_only_when_present() {
+            let mut s = Situation::new(Some(done(NOW - MINUTE)));
+            let v = s.status();
+            assert!(v.get("last_errors").is_none(), "{v}");
+            assert_eq!(v["total"], 12);
+            assert_eq!(v["per_app"], json!([{ "app": "mail", "rows": 12 }]));
+            assert_eq!(v["fts_indexed"], true);
+            assert_eq!(v["newest_updated_ms"], Value::Null);
+            assert_eq!(v["pending_batches"], 0);
+            assert_eq!(v["jobs"]["pending_batches"], 0);
+
+            // non-empty: the entries verbatim
+            s.last_errors = vec![
+                "auto-ingest: boom".to_string(),
+                "fts-refresh: e1".to_string(),
+            ];
+            let v = s.status();
+            assert_eq!(
+                v["last_errors"],
+                json!(["auto-ingest: boom", "fts-refresh: e1"])
+            );
+
+            // pending batches are the staged and the quarantined ones together
+            s.staged = 1;
+            s.quarantined = 2;
+            assert_eq!(s.status()["pending_batches"], 3);
+
+            // recorded purge scopes, only when there are any
+            assert!(v.get("purge_scopes").is_none(), "{v}");
+            s.purge_scopes.push(bite_index::PurgeScope {
+                app: Some("mail".to_string()),
+                container: Some("Archive".to_string()),
+                recorded_ms: Some(1_733_600_000_000),
+            });
+            assert_eq!(
+                s.status()["purge_scopes"],
+                json!([{ "app": "mail", "container": "Archive", "recorded_ms": 1_733_600_000_000i64 }])
+            );
+        }
+
+        /// int-6e1r07#ac6: `status_json` is a pure function of its inputs.
+        /// The assembly reads no file, starts no process and reads no clock,
+        /// so every rule of the shape is a table test, and the same parts
+        /// always print the same answer. A tripwire: a read or a probe put
+        /// back into the assembly compiles and passes every other test.
+        #[test]
+        fn status_json_is_a_pure_function_of_its_inputs() {
+            let src = include_str!("index.rs");
+            // The assembly is everything from `with_purge_scopes`, which
+            // `status` hands its result to, up to the process management. The
+            // two readers it feeds on, `status` and `crawl_state_file`, sit
+            // before it and are the only places a status may read.
+            let from = src
+                .find("fn with_purge_scopes(")
+                .expect("the assembly starts at with_purge_scopes");
+            let to = src
+                .find("// ── detached crawl process management ──")
+                .expect("the assembly ends before the process management");
+            let block = &src[from..to];
+            assert!(
+                block.contains("fn status_json("),
+                "the assembly is still here"
+            );
+            assert!(block.contains("fn status_hint("));
+            for (what, why) in [
+                ("std::fs::", "a file read"),
+                ("std::process::Command", "a process"),
+                ("data_dir()", "the data dir"),
+                ("now_ms()", "the clock"),
+                ("daemon_alive", "a probe of the daemon"),
+                ("live_crawler_pid", "a probe of the crawler"),
+                ("read_heartbeat", "a read of the heartbeat"),
+                ("agent_status", "a read of the login item"),
+                ("backoff_cap_ms", "a read of the config"),
+            ] {
+                assert!(
+                    !block.contains(what),
+                    "the assembly must hold no {why}: found {what}"
+                );
+            }
+
+            // The same parts, the same answer.
+            let mut s = Situation::new(Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("needs_permission"))),
+                    ("contacts", entry(true, None)),
+                ])),
+            )));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.staged = 1;
+            s.last_errors = vec!["auto-ingest: boom".to_string()];
+            assert_eq!(s.status(), s.status());
+            // …and nothing of this machine is in it: the answer reaches every
+            // client
+            let text = s.status().to_string();
+            for mine in [
+                std::env::var("HOME").unwrap_or_default(),
+                "/Users/".to_string(),
+                "/private/".to_string(),
+            ] {
+                assert!(!text.contains(&mine), "a local path in the answer: {text}");
+            }
+        }
+
+        /// int-6e1r07#ac7: docs/protocol.md carries the `index_status`
+        /// skeleton, and it matches what `status_json` emits, key for key at
+        /// every nesting level, in both directions: a field added or renamed
+        /// without a doc update fails, and a documented field the output no
+        /// longer has fails too. Scalar values in the doc are illustrative.
+        #[test]
+        fn index_status_shape_is_documented_and_in_sync() {
+            let doc = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/protocol.md"),
+            )
+            .expect("read docs/protocol.md");
+            let section = doc
+                .split("\n### ")
+                .find(|section| section.starts_with("`index_status` shape"))
+                .expect("docs/protocol.md must keep a `### `index_status` shape` section");
+            let fenced = section
+                .split("```")
+                .nth(1)
+                .expect("the section must open with a fenced ```json skeleton");
+            let fenced = fenced.strip_prefix("json").unwrap_or(fenced).trim();
+            let documented = serde_json::from_str::<Value>(fenced)
+                .expect("the documented skeleton must be valid JSON");
+
+            // A situation in which every conditional key is present.
+            let mut s = Situation::new(Some(json!({
+                "state": "failed", "job_id": "crawl-4", "failures": 2,
+                "window": "Mail is not running", "processed": 0, "found": 0,
+                "updated_at": rfc3339(NOW - 4 * MINUTE), "mail_completed_at": NOW - 62 * MINUTE,
+                "mirrors": record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("needs_permission"))),
+                    ("contacts", entry(true, None)),
+                ]),
+            })));
+            s.stats = stats(&[
+                ("mail", 48_210),
+                ("calendar", 812),
+                ("reminders", 37),
+                ("contacts", 402),
+            ]);
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - 20_000, true));
+            s.jobs = json!({
+                "jobs": [{ "job_id": "bulk-1733700000", "state": "done", "processed": 12, "found": 0, "kind": "bulk" }],
+                "pending_batches": 1,
+            });
+            s.staged = 1;
+            s.last_errors = vec!["auto-ingest: boom".to_string()];
+            s.purge_scopes.push(bite_index::PurgeScope {
+                app: Some("mail".to_string()),
+                container: Some("Archive".to_string()),
+                recorded_ms: Some(1_733_600_000_000),
+            });
+            let live = s.status();
+            assert!(
+                live.get("last_crawl").is_some(),
+                "the sample must show a last crawl"
+            );
+            assert!(live.get("hint").is_some(), "the sample must show a hint");
+            assert_eq!(live["hint"], "Reminders did not sync in the last pass: access was refused or the read failed, so `bite doctor --fix` opens the settings pane to grant it");
+
+            fn assert_same_keys(path: &str, doc: &Value, live: &Value) {
+                let (Some(doc_obj), Some(live_obj)) = (doc.as_object(), live.as_object()) else {
+                    assert!(
+                        doc.as_object().is_none(),
+                        "{path}: documented as an object but the output has {live:?} — update docs/protocol.md"
+                    );
+                    return;
+                };
+                let mut doc_keys: Vec<&String> = doc_obj.keys().collect();
+                let mut live_keys: Vec<&String> = live_obj.keys().collect();
+                doc_keys.sort();
+                live_keys.sort();
+                assert_eq!(
+                    doc_keys, live_keys,
+                    "{path}: docs/protocol.md `index_status` skeleton and the output disagree — documented {doc_keys:?} vs emitted {live_keys:?} (update both sides together)"
+                );
+                for (key, doc_val) in doc_obj {
+                    let live_val = &live_obj[key];
+                    let child = format!("{path}.{key}");
+                    match (doc_val, live_val) {
+                        (Value::Array(doc_items), Value::Array(live_items)) => {
+                            // the doc shows one item of each list; the output
+                            // may have more, or none
+                            match (doc_items.first(), live_items.first()) {
+                                (Some(doc_first), Some(live_first)) => {
+                                    assert_same_keys(&child, doc_first, live_first)
+                                }
+                                (Some(_), None) => {
+                                    let live_type = doc_items.len();
+                                    assert_eq!(live_type, 1, "{child}: documented with one item, the output has none here")
+                                }
+                                (None, _) => {}
+                            }
+                        }
+                        _ => assert_same_keys(&child, doc_val, live_val),
+                    }
+                }
+            }
+            assert_same_keys("index_status", &documented, &live);
+        }
     }
 
     #[test]
