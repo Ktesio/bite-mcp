@@ -32,13 +32,13 @@ it can ship.
   how each of the Calendar, Reminders and Contacts mirrors ended in
   `crawl-state.json`, which is what the coverage reasons are read from.
   docs/protocol.md has the shape and a test fails when it and the output
-  disagree; docs/configuration.md says how to read it.
+  disagree; docs/configuration.md says how to read it (#115).
 
 - `bite daemon status` and `bite doctor` say when the daemon that is alive
   was run by hand: `by_hand` is a key of both. With the indexer registered
   and its daemon run by hand, `bite doctor` counts it as a problem, since
   launchd's own copy gives way to it every few seconds; under no login
-  item it stays a warning.
+  item it stays a warning (#115).
 
 - `bite daemon install`, `bite daemon uninstall` and `bite daemon status`
   register the indexer as a login item, remove it and report it. The
