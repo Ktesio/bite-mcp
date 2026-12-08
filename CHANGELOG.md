@@ -289,6 +289,10 @@ it can ship.
 
 ### Fixed
 
+- Opening the entity index from two processes at once on a fresh data
+  dir (the indexer's first tick beside a first `bite index status`) no
+  longer fails one of them with `Table 'entities' already exists`: the
+  process that creates the table second now finds it there (#114).
 - `bite index rebuild --mailbox <name>` no longer moves the global mail
   watermark (`mail_completed_at`). The filter covered one mailbox, but the
   job's done write stamped the one watermark every crawl shares, so the next

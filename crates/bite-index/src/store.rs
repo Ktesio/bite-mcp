@@ -355,14 +355,22 @@ impl EntityIndex {
         Ok(WriteGuard { _file: file })
     }
 
+    /// Make sure the table is there. Two bite processes can reach a fresh
+    /// data dir together, the indexer's first tick beside a first status
+    /// call: whichever looks first finds no table, and whichever creates
+    /// second is told it already exists. That is all this asks for, so it
+    /// reads as success; any other refusal is reported.
     async fn ensure_table(&self) -> Result<(), IndexError> {
         let names = self.conn.table_names().execute().await?;
         if names.iter().any(|n| n == TABLE) {
             return Ok(());
         }
         let empty = RecordBatch::new_empty(schema());
-        self.conn.create_table(TABLE, vec![empty]).execute().await?;
-        Ok(())
+        match self.conn.create_table(TABLE, vec![empty]).execute().await {
+            Ok(_) => Ok(()),
+            Err(lancedb::Error::TableAlreadyExists { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn table(&self) -> Result<lancedb::Table, IndexError> {
@@ -1023,6 +1031,47 @@ mod tests {
         // (and any panicking sibling), no bite-index-* dir is left in $TMPDIR.
         let _dir = temp_dir("panic");
         panic!("boom");
+    }
+
+    /// The daemon's first tick and a first status call can reach a fresh
+    /// data dir together. Whichever opens the store second is told the
+    /// table already exists, and that has to read as success: it is what
+    /// this asks for. Threads stand in for processes: each opens the
+    /// store on its own, with nothing shared but the folder.
+    #[test]
+    fn opening_a_fresh_store_from_many_places_at_once_all_succeed() {
+        let dir = temp_dir("race");
+        let openers = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(openers));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handles: Vec<_> = (0..openers)
+            .map(|_| {
+                let dir = dir.to_path_buf();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let opened = EntityIndex::open(&dir);
+                    tx.send(opened.as_ref().err().map(|e| e.to_string()))
+                        .expect("report");
+                    // Hold the handle until every opener is through, as
+                    // processes that stay up would.
+                    barrier.wait();
+                    opened.map(|_| ())
+                })
+            })
+            .collect();
+        drop(tx);
+        let failures: Vec<String> = (0..openers)
+            .filter_map(|_| rx.recv().expect("every opener reports"))
+            .collect();
+        for handle in handles {
+            handle.join().expect("opener").expect("opener succeeded");
+        }
+        assert!(
+            failures.is_empty(),
+            "{openers} openers of one fresh store; these failed: {failures:?}"
+        );
     }
 
     #[test]
