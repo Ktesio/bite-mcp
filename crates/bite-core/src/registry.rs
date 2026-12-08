@@ -478,7 +478,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("no_body", ParamKind::Bool, "store mail metadata only — skip message bodies (data minimization)"),
         ]),
     t("index_status", App::Index, "index.crawl_status",
-        "Entity index state: rows per app, freshness, FTS index, pending crawl batches.",
+        "Entity index state: rows per app, freshness, FTS index, pending crawl batches; the crawl now (`crawl`, idle when none is alive) apart from the last one (`last_crawl`); `coverage` per source with the reason one is missing; the `indexer` and its next action; and a `hint` naming the command that fixes what needs a person.",
         &[]),
     t("index_crawl_cancel", App::Index, "index.crawl_cancel",
         "Cancel a running index crawl.",

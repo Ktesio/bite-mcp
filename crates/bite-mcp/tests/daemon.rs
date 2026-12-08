@@ -788,3 +788,99 @@ fn a_replaced_bite_makes_the_daemon_step_aside_at_its_next_tick() {
         "the heartbeat says why, counts it, and names no path: {beat}"
     );
 }
+
+/// int-6e1r07#ac1: a crawl that died days ago and left `waiting_mail`
+/// behind is not the present: `crawl` reads `idle`, and the leftover is
+/// `last_crawl` with its age.
+#[test]
+fn a_dead_crawl_reads_as_idle_with_its_leftover_as_history() {
+    let home = Home::new();
+    let eleven_days = Duration::from_secs(11 * 24 * 3600);
+    let then = now_ms() - eleven_days.as_millis() as u64;
+    std::fs::create_dir_all(home.data()).expect("data dir");
+    std::fs::write(
+        home.data().join("crawl-state.json"),
+        serde_json::to_vec(&json!({
+            "job_id": "crawl-old",
+            "state": "waiting_mail",
+            "processed": 0,
+            "found": 0,
+            "window": "seed",
+            "skipped": 0,
+            "failures": 272,
+            "updated_at": rfc3339(then),
+        }))
+        .expect("state"),
+    )
+    .expect("leftover crawl state");
+
+    let status = home.status();
+    assert_eq!(status["crawl"]["alive"], false, "status: {status}");
+    assert_eq!(status["crawl"]["state"], "idle", "status: {status}");
+    let last = &status["last_crawl"];
+    assert_eq!(last["state"], "waiting_mail", "status: {status}");
+    assert_eq!(last["failures"], 272, "status: {status}");
+    assert!(
+        last["age_ms"].as_u64().unwrap_or(0) >= eleven_days.as_millis() as u64,
+        "the leftover says how old it is: {status}"
+    );
+    // Nothing of it reads as the present: the crawl says idle and nothing more.
+    let crawl = status["crawl"].as_object().expect("crawl");
+    assert_eq!(crawl.len(), 2, "alive and state, nothing else: {status}");
+}
+
+/// int-6e1r07#ac1: a crawl that is alive is the present: `crawl` carries
+/// its state, and there is no `last_crawl` beside it.
+#[test]
+fn a_live_crawl_reads_as_running() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    let beat = tick(&home, "sleep:60", "tick that starts a long crawl");
+    assert_eq!(beat["action"], "spawned", "tick: {beat}");
+    let pid = home.crawl_pid().expect("the crawl's pidfile");
+    assert!(pid_alive(pid));
+
+    let status = home.status();
+    assert_eq!(status["crawl"]["alive"], true, "status: {status}");
+    // A crawl that is alive and has written nothing yet reads as running; one
+    // that has written reads as the state it wrote.
+    assert!(
+        ["running", "waiting_mail"]
+            .iter()
+            .any(|word| status["crawl"]["state"] == *word),
+        "status: {status}"
+    );
+    assert!(status.get("last_crawl").is_none(), "status: {status}");
+    home.end_the_crawl();
+}
+
+/// int-6e1r07#ac4: a daemon that has ticked and has nothing to do says when
+/// it will start its next crawl, and what holds it until then.
+#[test]
+fn a_daemon_waiting_for_its_next_crawl_says_when() {
+    let home = Home::new();
+    // Finished five minutes ago: the next crawl is ten minutes away.
+    home.seed_done(Duration::from_secs(5 * 60));
+    let child = Daemon::start(home.daemon("done", &["--interval-secs", "1"]));
+    home.wait_for("the daemon's first tick", 60, |data| {
+        last_heartbeat(data).is_some()
+    });
+
+    let status = home.status();
+    let indexer = &status["indexer"];
+    assert_eq!(indexer["alive"], true, "status: {status}");
+    // No agent is registered in this HOME, so the login item's word wins
+    // over the daemon's own; the next crawl is read all the same.
+    assert_eq!(indexer["state"], "not_installed", "status: {status}");
+    assert_eq!(indexer["next"]["action"], "crawl", "status: {status}");
+    assert_eq!(indexer["next"]["held_by"], "spacing", "status: {status}");
+    let in_ms = indexer["next"]["in_ms"]
+        .as_u64()
+        .expect("time to the next crawl");
+    assert!(
+        (8 * 60_000..=10 * 60_000 + 5_000).contains(&in_ms),
+        "about ten minutes: {status}"
+    );
+    assert_eq!(home.calls(), 0, "nothing was due, so nothing started");
+    assert!(stop(child, 2).success());
+}

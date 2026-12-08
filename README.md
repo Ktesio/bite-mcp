@@ -40,6 +40,12 @@ VS Code, Gemini CLI (whichever it detects).
 | Messages | ScriptingBridge + chat.db | send, recent chats, history |
 | Index | LanceDB + `bite-crawl` worker | index_rebuild, index_status, index_crawl_cancel, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
 
+`bite index status` (the `index_status` tool) says what the index is doing
+now and what is missing: the live crawl apart from the last one, each
+source's coverage with the reason one is behind, the indexer and its next
+action, and a `hint` naming the command that fixes what needs a person.
+See [docs/configuration.md](docs/configuration.md#reading-bite-index-status).
+
 Plus MCP resources (`bite://calendars`, `bite://mail/mailboxes`, …) and
 prompts (`plan-my-week`, `triage-inbox`, `daily-brief`).
 

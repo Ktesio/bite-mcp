@@ -187,6 +187,7 @@ tick did, and what it ran into, is in the heartbeat that
   "alive": true,
   "pid": 4242,
   "version": "0.5.0",
+  "by_hand": false,
   "state": "running",
   "label": "dev.ktesio.bite.indexer",
   "plist": "/Users/you/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
@@ -194,7 +195,11 @@ tick did, and what it ran into, is in the heartbeat that
 ```
 
 `pid` and `version` are those of the daemon that is alive, and `null`
-with none. `state` is one of:
+with none. `by_hand` is true when that daemon was run with
+`bite daemon run` rather than started by launchd; with an agent
+registered launchd's own copy then gives way to it every few seconds, so
+`bite doctor` counts it as a problem: stop it, or run
+`bite daemon uninstall`. `state` is one of:
 
 | State | Meaning |
 |---|---|
@@ -205,6 +210,35 @@ with none. `state` is one of:
 | `unavailable` | this platform has no launchd; `install` and `uninstall` exit 1 |
 
 `bite doctor` shows the same state as one line and counts only
-`not_running` as a problem. `bite daemon uninstall` stops the indexer
-and removes the plist. With no agent registered, an MCP server goes back
+`not_running`, and `running` with `by_hand` true, as problems.
+`bite daemon uninstall` stops the indexer and removes the plist. With no agent registered, an MCP server goes back
 to starting crawls itself.
+
+## Reading `bite index status`
+
+`bite index status` (the `index_status` tool for an agent) prints one JSON
+object that says what is happening now and what is missing, so nobody has
+to guess whether the index is idle, stuck or finished. The full shape is
+in [protocol.md](protocol.md#index_status-shape). To read it:
+
+- **`crawl`** is the present: a crawl that is alive, with its state and
+  progress, or `{"alive": false, "state": "idle"}`. What an earlier crawl
+  left behind is **`last_crawl`**, with its age: a crawl that died days ago
+  and left `waiting_mail` is history, not a crawl that is waiting.
+- **`coverage`** lists each source, Mail, Calendar, Reminders, Contacts,
+  Notes and Messages, with its row count, whether it is `synced` and, when
+  it is not, one `reason`: `needs_permission`, `never_crawled`,
+  `waiting_mail`, `crawl_failed`, `timeout`, `stale` and
+  the others the protocol page lists. Mail also shows its newest and oldest
+  indexed time against the 365-day horizon and the age of its watermark.
+  `coverage.complete` is true only when every source is synced and the Mail
+  watermark is no older than 15 minutes.
+- **`indexer`** says whether the indexer is installed and its daemon
+  alive, what it is doing (`idle`, `running`, `blocked` or `backoff`; with
+  no daemon, the login item's own word) and, under `next`, what it does
+  from here and when: `crawl` at a time, `watch` a crawl that is alive,
+  or `wait` for a person.
+- **`hint`** names the first thing a person can fix, with the command,
+  and is absent when nothing is left to fix: `bite daemon install`,
+  `bite doctor --fix` for a permission, `bite index rebuild --full` for a
+  failed crawl. With the index complete and current there is no `hint`.

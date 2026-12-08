@@ -93,15 +93,52 @@ pub fn decide(input: &TickInput) -> TickPlan {
     }
 }
 
-/// Whether no crawler being alive calls for starting one. Three gates, in
+/// Which gate holds a crawl back, and names the moment it lets it start.
+/// `bite index status` reports it as `indexer.next.held_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    /// The crawl state's last word is younger than one interval.
+    Spacing,
+    /// This daemon started a crawl inside the interval.
+    OwnStart,
+    /// A failing crawl is left alone.
+    Backoff,
+    /// The last completed crawl is younger than the interval.
+    Watermark,
+}
+
+/// When a tick with no crawler alive may start a crawl. The same reading
+/// a tick makes, for `bite index status` to report what comes next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrawlDue {
+    /// Every gate has let it: the next tick starts one.
+    Now,
+    /// The gates that still hold let it at `at_ms`; `gate` is the one
+    /// that holds it longest.
+    At { at_ms: u64, gate: Gate },
+    /// The crawl state cannot be read, and no tick starts a crawl while
+    /// it is: a person has to move it aside.
+    Never,
+}
+
+/// Whether no crawler being alive calls for starting one: the moment
+/// `crawl_due_at` names has come.
+fn crawl_due(input: &TickInput) -> bool {
+    crawl_due_at(input) == CrawlDue::Now
+}
+
+/// When no crawler being alive calls for starting one. Three gates, in
 /// order: the crawl state is readable, a whole interval has passed since
 /// the crawl state's last word and since this process's last start, and
 /// a failing crawl has waited out its backoff. Only then the watermark.
-fn crawl_due(input: &TickInput) -> bool {
+/// The answer is the latest moment a gate that holds names, since a crawl
+/// starts only once every gate has let it.
+pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     // A state that cannot be read is not "never run": leave Mail alone
     // until a person looks.
     if input.crawl_state == "unknown" {
-        return false;
+        return CrawlDue::Never;
     }
     // A stamp further ahead than the longest backoff was written by a
     // clock that was wrong: holding until the clock reaches it could be
@@ -110,18 +147,31 @@ fn crawl_due(input: &TickInput) -> bool {
     let updated_at_ms = input
         .updated_at_ms
         .filter(|at| *at <= input.now_ms.saturating_add(input.failure_backoff_ms));
+    // What holds the crawl, and until when: the latest so far.
+    let mut held: Option<(u64, Gate)> = None;
+    // A tie keeps the gate read first: both let go at that moment, and
+    // the first is the plainer one to name.
+    let mut hold = |at_ms: u64, gate: Gate| {
+        if held.is_none_or(|(at, _)| at_ms > at) {
+            held = Some((at_ms, gate));
+        }
+    };
+    let due = |held: Option<(u64, Gate)>| match held {
+        Some((at_ms, gate)) => CrawlDue::At { at_ms, gate },
+        None => CrawlDue::Now,
+    };
     // Spacing: a crawl starts only once the crawl state is a whole
     // interval old, so a crawl that fails at once is not retried on every
     // tick, and a cancel holds for that interval whatever came before it.
     if !elapsed(input.now_ms, updated_at_ms, CANCEL_HOLD_MS) {
-        return false;
+        hold(updated_at_ms.unwrap_or(0) + CANCEL_HOLD_MS, Gate::Spacing);
     }
     // The lazy path's cooldown, from this process's own last start: a
     // worker that dies before writing any state leaves the crawl state as
     // it was, so only this gate spaces the next attempt.
     if let Some(started) = input.last_spawn_ms {
         if !elapsed(input.now_ms, Some(started), CRAWL_DUE_MS) {
-            return false;
+            hold(started + CRAWL_DUE_MS, Gate::OwnStart);
         }
     }
     // A cancel is never held for the failure backoff: the spacing above is
@@ -136,15 +186,20 @@ fn crawl_due(input: &TickInput) -> bool {
             (Some(started), Some(stamp)) if !input.bulk_job => Some(started.max(stamp)),
             (Some(started), _) => Some(started),
             (None, Some(stamp)) if !input.bulk_job => Some(stamp),
-            _ => return true,
+            _ => return due(held),
         };
-        return elapsed(
-            input.now_ms,
-            counted_from,
-            backoff_ms(input.failures, input.failure_backoff_ms),
-        );
+        let backoff = backoff_ms(input.failures, input.failure_backoff_ms);
+        if !elapsed(input.now_ms, counted_from, backoff) {
+            hold(counted_from.unwrap_or(0) + backoff, Gate::Backoff);
+        }
+        // Past the backoff a crawl starts: the watermark is for crawls that
+        // are not failing, and a failing one has no watermark to wait for.
+        return due(held);
     }
-    watermark_due(input.now_ms, input.last_completed_ms)
+    if let Some(at_ms) = watermark_due_at(input.now_ms, input.last_completed_ms) {
+        hold(at_ms, Gate::Watermark);
+    }
+    due(held)
 }
 
 /// The least time a failing crawl is left alone. Up to the eager bound
@@ -158,15 +213,30 @@ fn backoff_ms(failures: u64, cap_ms: u64) -> u64 {
 }
 
 /// Whether the last completed crawl is old enough, or absent, to crawl
-/// again. A watermark further ahead than one interval was written by a
-/// wrong clock and counts as nothing recorded; one a little ahead (a
-/// clock step) is never due.
+/// again.
 fn watermark_due(now_ms: u64, watermark_ms: Option<u64>) -> bool {
+    watermark_due_at(now_ms, watermark_ms).is_none()
+}
+
+/// When the watermark gate lets a crawl start, if it holds it: one
+/// interval after the watermark. A watermark further ahead than one
+/// interval was written by a wrong clock and counts as nothing recorded;
+/// one a little ahead (a clock step) is never due, and lets go one
+/// interval after its stamp.
+fn watermark_due_at(now_ms: u64, watermark_ms: Option<u64>) -> Option<u64> {
     match watermark_ms {
-        None => true,
-        Some(watermark) if watermark > now_ms.saturating_add(CRAWL_DUE_MS) => true,
-        Some(watermark) => now_ms.saturating_sub(watermark) >= CRAWL_DUE_MS,
+        None => None,
+        Some(watermark) if watermark > now_ms.saturating_add(CRAWL_DUE_MS) => None,
+        Some(watermark) if now_ms.saturating_sub(watermark) >= CRAWL_DUE_MS => None,
+        Some(watermark) => Some(watermark.saturating_add(CRAWL_DUE_MS)),
     }
+}
+
+/// Is the last completed crawl within the refresh interval of now? What
+/// `coverage.mail.synced` and `coverage.complete` read (see `dec-d5nwnj`):
+/// the inverse of the watermark gate letting a crawl start.
+pub fn watermark_fresh(now_ms: u64, watermark_ms: Option<u64>) -> bool {
+    !watermark_due(now_ms, watermark_ms)
 }
 
 /// `now - then >= span` for a hold or a spacing, with no `then` (nothing
@@ -218,6 +288,106 @@ pub struct Heartbeat {
     /// What the tick did: the crawl pid, the ingest numbers, or the error.
     #[serde(default)]
     pub detail: serde_json::Value,
+    /// Whether launchd started this daemon. A daemon someone runs by hand
+    /// under a registered login item makes launchd's copy give way every
+    /// few seconds, which the status and the doctor name (dec-q12mp5).
+    /// Missing in a heartbeat written before this field, which is unknown,
+    /// not "by hand": a daemon from before an upgrade may well be
+    /// launchd's, and naming it as run by hand would send a person to
+    /// uninstall a healthy install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_launchd: Option<bool>,
+}
+
+/// Whether launchd started this daemon, read once when it starts (see
+/// `started_by_launchd`).
+static BY_LAUNCHD: AtomicBool = AtomicBool::new(false);
+
+/// Was this daemon started by launchd? Read as the daemon starts, and
+/// never later: launchd hands a daemon it started to pid 1 when the
+/// session's parent goes, so a daemon run from a terminal whose window
+/// closed would read as launchd's. launchd names the service it started
+/// in `XPC_SERVICE_NAME`; any other value there was inherited from the
+/// app that started the terminal, so only the agent's own label counts.
+pub fn started_by_launchd() -> bool {
+    // SAFETY: `getppid` reads one value the kernel keeps and cannot fail.
+    let parent = unsafe { libc::getppid() };
+    let parent = u32::try_from(parent).unwrap_or(0);
+    started_by_launchd_from(parent, std::env::var_os("XPC_SERVICE_NAME").as_deref())
+}
+
+/// The rule itself: launchd is the parent, or launchd named this process
+/// as the agent's service.
+pub fn started_by_launchd_from(parent_pid: u32, service_name: Option<&std::ffi::OsStr>) -> bool {
+    parent_pid == 1 || service_name == Some(crate::login_item::LABEL.as_ref())
+}
+
+/// What a daemon that is alive is doing, the one word `indexer.state`
+/// says for it (see `daemon_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonState {
+    /// Ticking, with nothing to do until a crawl is due.
+    Idle,
+    /// A crawl it watches is alive.
+    Running,
+    /// No crawl gets through until a person acts; the hint says what to do.
+    Blocked,
+    /// Crawls keep failing, and each try waits longer.
+    Backoff,
+}
+
+/// The daemon's state from what its next tick would read. Pure: the
+/// status and the daemon share it, so they cannot disagree. Blocked comes
+/// first, since a person is needed there whatever else is true: a crawl
+/// state that cannot be read (no tick starts a crawl while it is), one
+/// the permissions part marked `blocked`, one a dead crawl left
+/// `waiting_mail` (the next crawl would wait again), or a last tick that
+/// could not do what it decided. A crawler that is alive and waiting is
+/// a wait, not a block: `crawl.state` says `waiting_mail`.
+pub fn daemon_state(input: &TickInput, tick_failed: bool) -> DaemonState {
+    if input.crawler_alive {
+        return DaemonState::Running;
+    }
+    if tick_failed
+        || crawl_due_at(input) == CrawlDue::Never
+        || matches!(input.crawl_state, "blocked" | "waiting_mail")
+    {
+        return DaemonState::Blocked;
+    }
+    if input.failures >= MAX_EAGER_FAILURES && input.crawl_state != "cancelled" {
+        return DaemonState::Backoff;
+    }
+    DaemonState::Idle
+}
+
+/// `indexer.next`: what the daemon does next, from the reading a tick
+/// makes. A live crawler is watched; otherwise a crawl starts when the
+/// gates let it, and `held_by` names the gate that holds it longest.
+/// Nothing starts while the crawl state cannot be read: `wait`, for a
+/// person. Pure.
+pub fn next_json(input: &TickInput, now_ms: u64) -> Value {
+    if input.crawler_alive {
+        return json!({ "action": "watch", "at_ms": null, "in_ms": null, "held_by": null });
+    }
+    match crawl_due_at(input) {
+        CrawlDue::Never => nothing_scheduled(),
+        CrawlDue::Now => json!({
+            "action": "crawl", "at_ms": now_ms, "in_ms": 0, "held_by": null,
+        }),
+        CrawlDue::At { at_ms, gate } => json!({
+            "action": "crawl",
+            "at_ms": at_ms,
+            "in_ms": at_ms.saturating_sub(now_ms),
+            "held_by": gate,
+        }),
+    }
+}
+
+/// `indexer.next` when nothing is scheduled: no daemon is alive to do
+/// anything, or none may start until a person acts. The hint says what.
+pub fn nothing_scheduled() -> Value {
+    json!({ "action": "wait", "at_ms": null, "in_ms": null, "held_by": null })
 }
 
 pub fn heartbeat_path() -> std::path::PathBuf {
@@ -238,9 +408,28 @@ fn write_heartbeat_to(path: &std::path::Path, beat: &Heartbeat) -> std::io::Resu
     bite_core::fsops::write_private(path, &serde_json::to_vec(beat)?)
 }
 
+/// The most a state file bite itself writes can be: a crawl state or a
+/// heartbeat is a few hundred bytes.
+const STATE_FILE_MAX_BYTES: u64 = 1 << 20;
+
+/// Read a small state file: a plain file, not a link, of a sane size.
+/// Anything else (a link to a device or a pipe, a file someone filled) is
+/// an `InvalidData` error and is read no further, so a status that reads
+/// it cannot block or spend the memory.
+pub fn read_state_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > STATE_FILE_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a plain state file of a sane size",
+        ));
+    }
+    std::fs::read(path)
+}
+
 /// The heartbeat at `path`, when there is a readable one.
 pub fn read_heartbeat(path: &std::path::Path) -> Option<Heartbeat> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_slice(&read_state_file(path).ok()?).ok()
 }
 
 /// The crawl-start stamp a daemon may inherit from `beat`. One the clock
@@ -265,9 +454,11 @@ pub fn action_of(crawl_started: bool, batches_ingested: usize, crawler_alive: bo
     }
 }
 
-/// `indexer` for `bite index status`: the heartbeat's fields, its age and
-/// whether the daemon that wrote it is still up. Pure; the caller probes.
-/// Every key is always there, so a reader sees one shape.
+/// The heartbeat's part of `indexer` in `bite index status`: its fields,
+/// its age and whether the daemon that wrote it is still up. Pure; the
+/// caller probes. Every key is always there, so a reader sees one shape;
+/// `status_json` adds what it knows of the login item and of what the
+/// daemon does next.
 pub fn indexer_json(beat: &Heartbeat, alive: bool, now_ms: u64) -> serde_json::Value {
     use serde_json::json;
 
@@ -608,6 +799,9 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
         std::env::args_os().next(),
         &file_identity,
     );
+    // Who started it, read now that it is starting (see
+    // `started_by_launchd`), for every heartbeat it writes.
+    BY_LAUNCHD.store(started_by_launchd(), Ordering::SeqCst);
     // A daemon that restarted, or a `--once` with no memory of its own,
     // keeps what the daemon before it knew: when it last started a crawl,
     // and how many starts ended silently.
@@ -709,14 +903,17 @@ struct TickDone {
     stopped_early: bool,
 }
 
-/// What the crawl state file said, read the way a tick needs it.
-struct Seen {
-    state: String,
-    bulk: bool,
-    terminal: bool,
-    last_completed_ms: Option<u64>,
-    updated_at_ms: Option<u64>,
-    failures: u64,
+/// What the crawl state file said, read the way a tick needs it, and the
+/// way `bite index status` reads it too (`seen_from_state`).
+pub(crate) struct Seen {
+    /// The state's name; `never_run` when there is no file, `unknown` when
+    /// there is one that cannot be read or names no state.
+    pub(crate) state: String,
+    pub(crate) bulk: bool,
+    pub(crate) terminal: bool,
+    pub(crate) last_completed_ms: Option<u64>,
+    pub(crate) updated_at_ms: Option<u64>,
+    pub(crate) failures: u64,
 }
 
 impl Seen {
@@ -736,18 +933,27 @@ impl Seen {
 /// cannot be read or parsed, or with no string `state`, is `unknown`,
 /// which is not the same thing: only the first may start a crawl.
 fn read_crawl_state_from(data: &std::path::Path) -> Seen {
-    let text = match std::fs::read(data.join("crawl-state.json")) {
+    let text = match read_state_file(&data.join("crawl-state.json")) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Seen {
-                state: "never_run".to_string(),
-                ..Seen::unknown()
-            };
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return seen_from_state(None),
         Err(_) => return Seen::unknown(),
     };
     let Ok(state) = serde_json::from_slice::<Value>(&text) else {
         return Seen::unknown();
+    };
+    seen_from_state(Some(&state))
+}
+
+/// `Seen` for a crawl state that was read elsewhere: `None` when there is
+/// no file, a value that names no state for `unknown`. What
+/// `bite index status` reads the file through, so a status and a tick
+/// never disagree about what is in it.
+pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
+    let Some(state) = state else {
+        return Seen {
+            state: "never_run".to_string(),
+            ..Seen::unknown()
+        };
     };
     let state_name = match state.get("state").and_then(Value::as_str) {
         Some(name) if !name.is_empty() => name,
@@ -771,8 +977,10 @@ fn read_crawl_state_from(data: &std::path::Path) -> Seen {
 }
 
 /// `auto_refresh_hours` in ms: the lazy path's backoff, so one setting
-/// governs both. Here it is the cap the failure backoff grows up to.
-fn backoff_cap_ms() -> u64 {
+/// governs both. Here it is the cap the failure backoff grows up to. Read
+/// by the status too, which reports a daemon's next crawl from the same
+/// gates a tick uses.
+pub(crate) fn backoff_cap_ms() -> u64 {
     bite_core::config::Config::cached()
         .auto_refresh_hours
         .unwrap_or(DEFAULT_BACKOFF_HOURS)
@@ -1026,6 +1234,7 @@ fn tick() -> Tick {
             crawl_started_ms,
             silent_failures: silent,
             detail: Value::Object(detail),
+            by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
         },
         clean: error.is_none(),
         stopped_early,
@@ -1166,6 +1375,7 @@ fn step_aside(path: &std::path::Path, count: u64) -> Value {
                 "count": count,
             },
         }),
+        by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
     };
     if let Err(e) = write_heartbeat(&beat) {
         // The reason to go stands whatever this says.
@@ -2016,6 +2226,314 @@ mod tests {
 
     /// int-ahed10#ac3: the failure backoff doubles with each failure past
     /// the eager bound, from one interval up to the cap.
+    /// One reading a tick could make, with nothing alive and nothing
+    /// staged, for the gate and state tables.
+    fn reading<'a>(
+        state: &'a str,
+        updated_at_ms: Option<u64>,
+        last_completed_ms: Option<u64>,
+    ) -> TickInput<'a> {
+        TickInput {
+            crawl_state: state,
+            bulk_job: false,
+            crawler_alive: false,
+            last_completed_ms,
+            updated_at_ms,
+            now_ms: 100_000_000,
+            failures: 0,
+            failure_backoff_ms: 24 * 3_600_000,
+            staged: 0,
+            last_spawn_ms: None,
+        }
+    }
+
+    const SECOND: u64 = 1_000;
+
+    /// int-6e1r07#ac4: with no crawler alive, the gates say when a tick may
+    /// start a crawl and which of them holds it longest. That moment is
+    /// the next crawl `bite index status` reports, and `crawl_due` is only
+    /// the question whether it has come, so the status and a tick cannot
+    /// disagree.
+    #[test]
+    fn crawl_due_at_names_the_moment_and_the_gate_that_holds_longest() {
+        let now = 100_000_000;
+        let interval = CRAWL_DUE_MS;
+        use CrawlDue::{At, Never, Now};
+        let at = |at_ms, gate| At { at_ms, gate };
+
+        // a state that cannot be read starts nothing, ever
+        assert_eq!(crawl_due_at(&reading("unknown", None, None)), Never);
+        // nothing ever crawled: now
+        assert_eq!(crawl_due_at(&reading("never_run", None, None)), Now);
+        // the spacing: one interval after the crawl state's last word
+        assert_eq!(
+            crawl_due_at(&reading("done", Some(now - 60 * SECOND), None)),
+            at(now - 60 * SECOND + interval, Gate::Spacing)
+        );
+        // a stamp a little ahead of now (the clock stepped back) still holds
+        assert_eq!(
+            crawl_due_at(&reading("done", Some(now + 60 * SECOND), None)),
+            at(now + 60 * SECOND + interval, Gate::Spacing)
+        );
+        // one further ahead than the longest backoff was a wrong clock, and
+        // counts as nothing recorded
+        assert_eq!(
+            crawl_due_at(&reading("done", Some(now + 25 * 3_600_000), None)),
+            Now
+        );
+        // the daemon's own last start
+        let mut input = reading("done", Some(now - 30 * 60 * SECOND), None);
+        input.last_spawn_ms = Some(now - 100 * SECOND);
+        assert_eq!(
+            crawl_due_at(&input),
+            at(now - 100 * SECOND + interval, Gate::OwnStart)
+        );
+        // both hold: the later moment, and its gate
+        input.updated_at_ms = Some(now - 800 * SECOND);
+        assert_eq!(
+            crawl_due_at(&input),
+            at(now - 100 * SECOND + interval, Gate::OwnStart)
+        );
+        input.last_spawn_ms = Some(now - 890 * SECOND);
+        assert_eq!(
+            crawl_due_at(&input),
+            at(now - 800 * SECOND + interval, Gate::Spacing)
+        );
+
+        // the backoff: after five failures each further one doubles the interval
+        let mut failing = reading("done", Some(now - 1_000 * SECOND), None);
+        failing.failures = 6;
+        assert_eq!(
+            crawl_due_at(&failing),
+            at(now - 1_000 * SECOND + 2 * interval, Gate::Backoff)
+        );
+        // a cancel is never held for it
+        failing.crawl_state = "cancelled";
+        assert_eq!(crawl_due_at(&failing), Now);
+        // nothing to count the backoff from: one try, which the spacing bounds
+        let mut bulk = reading("done", Some(now - 1_000 * SECOND), None);
+        bulk.failures = 6;
+        bulk.bulk_job = true;
+        assert_eq!(crawl_due_at(&bulk), Now);
+
+        // the watermark: one interval after the last completed crawl
+        assert_eq!(
+            crawl_due_at(&reading(
+                "done",
+                Some(now - 1_000 * SECOND),
+                Some(now - 60 * SECOND)
+            )),
+            at(now - 60 * SECOND + interval, Gate::Watermark)
+        );
+        // a watermark further ahead than one interval was a wrong clock
+        assert_eq!(
+            crawl_due_at(&reading(
+                "done",
+                Some(now - 1_000 * SECOND),
+                Some(now + 2 * interval)
+            )),
+            Now
+        );
+        // a failing crawl is held by its backoff and nothing after it: the
+        // watermark is for crawls that are not failing, as `decide` always
+        // had it, so a fresh one neither adds a hold nor lifts the backoff
+        failing.crawl_state = "failed";
+        failing.last_completed_ms = Some(now - 60 * SECOND);
+        assert_eq!(
+            crawl_due_at(&failing),
+            at(now - 1_000 * SECOND + 2 * interval, Gate::Backoff)
+        );
+        failing.updated_at_ms = Some(now - 3_000 * SECOND);
+        assert_eq!(
+            crawl_due_at(&failing),
+            Now,
+            "past the backoff a failing crawl starts, a fresh watermark or not"
+        );
+        failing.updated_at_ms = Some(now - 1_000 * SECOND);
+        failing.last_completed_ms = Some(now - 1_000 * SECOND);
+        assert_eq!(
+            crawl_due_at(&failing),
+            at(now - 1_000 * SECOND + 2 * interval, Gate::Backoff)
+        );
+        // a crawl that finished once: the spacing and the watermark let go
+        // together, and the spacing is the one named
+        let once = reading("done", Some(now - 60 * SECOND), Some(now - 60 * SECOND));
+        assert_eq!(
+            crawl_due_at(&once),
+            at(now - 60 * SECOND + interval, Gate::Spacing)
+        );
+
+        // `crawl_due` is the question whether that moment has come
+        for input in [
+            reading("unknown", None, None),
+            reading("never_run", None, None),
+            reading("done", Some(now - 60 * SECOND), None),
+            reading("done", Some(now - 30 * 60 * SECOND), None),
+        ] {
+            assert_eq!(crawl_due(&input), crawl_due_at(&input) == Now, "{input:?}");
+        }
+    }
+
+    /// int-6e1r07#ac4: the state a daemon is in and what it does next come
+    /// from the reading its next tick would make, so they agree with it.
+    #[test]
+    fn indexer_state_and_next_come_from_the_reading_a_tick_makes() {
+        let now = 100_000_000;
+        use DaemonState::{Backoff, Blocked, Idle, Running};
+
+        // a live crawl is watched, whatever the file says
+        let mut input = reading("unknown", None, None);
+        input.crawler_alive = true;
+        assert_eq!(daemon_state(&input, false), Running);
+        assert_eq!(next_json(&input, now)["action"], "watch");
+
+        // idle, with a crawl due now
+        let input = reading("never_run", None, None);
+        assert_eq!(daemon_state(&input, false), Idle);
+        assert_eq!(
+            next_json(&input, now),
+            json!({ "action": "crawl", "at_ms": now, "in_ms": 0, "held_by": null })
+        );
+        // idle, held by the spacing
+        let input = reading("done", Some(now - 60 * SECOND), None);
+        assert_eq!(daemon_state(&input, false), Idle);
+        assert_eq!(
+            next_json(&input, now),
+            json!({
+                "action": "crawl",
+                "at_ms": now - 60 * SECOND + CRAWL_DUE_MS,
+                "in_ms": CRAWL_DUE_MS - 60 * SECOND,
+                "held_by": "spacing",
+            })
+        );
+
+        // blocked: a person is needed, and nothing is scheduled
+        for state in ["unknown", "blocked", "waiting_mail"] {
+            let input = reading(state, Some(now - 30 * 60 * SECOND), None);
+            assert_eq!(daemon_state(&input, false), Blocked, "{state}");
+        }
+        assert_eq!(
+            next_json(&reading("unknown", None, None), now),
+            nothing_scheduled()
+        );
+        // ... while a dead crawl left waiting for Mail is tried again when
+        // the spacing lets it: blocked, and still a crawl ahead
+        let waiting = reading("waiting_mail", Some(now - 30 * 60 * SECOND), None);
+        assert_eq!(next_json(&waiting, now)["action"], "crawl");
+        // ... and the last tick failing is a block too
+        let input = reading("done", Some(now - 60 * SECOND), None);
+        assert_eq!(daemon_state(&input, true), Blocked);
+        // a live crawl outranks a failed tick: it is what is happening
+        let mut input = reading("done", Some(now - 60 * SECOND), None);
+        input.crawler_alive = true;
+        assert_eq!(daemon_state(&input, true), Running);
+
+        // backoff: five failures or more, until one ends well; never for a cancel
+        let mut failing = reading("failed", Some(now - 1_000 * SECOND), None);
+        failing.failures = MAX_EAGER_FAILURES;
+        assert_eq!(daemon_state(&failing, false), Backoff);
+        // at five the wait is one interval, which has passed: due now
+        assert_eq!(next_json(&failing, now)["held_by"], Value::Null);
+        failing.failures = MAX_EAGER_FAILURES + 1;
+        assert_eq!(next_json(&failing, now)["held_by"], "backoff");
+        failing.failures = MAX_EAGER_FAILURES - 1;
+        assert_eq!(daemon_state(&failing, false), Idle);
+        failing.failures = MAX_EAGER_FAILURES;
+        failing.crawl_state = "cancelled";
+        assert_eq!(daemon_state(&failing, false), Idle);
+        // blocked comes first: a person is needed whatever else is true
+        let mut blocked = reading("waiting_mail", Some(now - 30 * 60 * SECOND), None);
+        blocked.failures = 9;
+        assert_eq!(daemon_state(&blocked, false), Blocked);
+
+        for (state, word) in [
+            (Idle, "idle"),
+            (Running, "running"),
+            (Blocked, "blocked"),
+            (Backoff, "backoff"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), word);
+        }
+        for (gate, word) in [
+            (Gate::Spacing, "spacing"),
+            (Gate::OwnStart, "own_start"),
+            (Gate::Backoff, "backoff"),
+            (Gate::Watermark, "watermark"),
+        ] {
+            assert_eq!(serde_json::to_value(gate).unwrap(), word);
+        }
+    }
+
+    /// A state file that is a link, a directory or far larger than bite
+    /// writes it is not read.
+    #[test]
+    fn a_state_file_must_be_a_plain_file_of_a_sane_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.json");
+        std::fs::write(&plain, b"{}").unwrap();
+        assert_eq!(read_state_file(&plain).unwrap(), b"{}");
+        assert_eq!(
+            read_state_file(&dir.path().join("missing.json"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        assert_eq!(
+            read_state_file(&link).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_state_file(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b' '; STATE_FILE_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_state_file(&big).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        // so a heartbeat that is a link reads as none
+        let whole = serde_json::to_vec(&beat(Action::None, serde_json::Value::Null)).unwrap();
+        std::fs::write(&plain, whole).unwrap();
+        assert!(read_heartbeat(&plain).is_some());
+        assert!(read_heartbeat(&link).is_none());
+    }
+
+    /// int-6e1r07#ac4 (dec-q12mp5): the heartbeat says whether launchd
+    /// started the daemon. launchd is the parent, or named the process as
+    /// the agent's service; a name inherited from the app that started a
+    /// terminal is not that.
+    #[test]
+    fn only_launchd_as_parent_or_as_the_service_name_started_the_daemon() {
+        use std::ffi::OsStr;
+        let label = OsStr::new(crate::login_item::LABEL);
+        assert!(started_by_launchd_from(1, None));
+        assert!(started_by_launchd_from(36719, Some(label)));
+        assert!(!started_by_launchd_from(
+            36719,
+            Some(OsStr::new("com.apple.Terminal"))
+        ));
+        assert!(!started_by_launchd_from(
+            36719,
+            Some(OsStr::new("application.com.t3tools.t3code.1.2"))
+        ));
+        assert!(!started_by_launchd_from(36719, Some(OsStr::new(""))));
+        assert!(!started_by_launchd_from(36719, None));
+        // the field is written with the heartbeat and read back
+        let mut beat = beat(Action::None, serde_json::Value::Null);
+        beat.by_launchd = None;
+        assert_eq!(beat.by_launchd, None);
+        beat.by_launchd = Some(true);
+        let text = serde_json::to_string(&beat).unwrap();
+        assert!(text.ends_with(",\"by_launchd\":true}"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<Heartbeat>(&text).unwrap().by_launchd,
+            Some(true)
+        );
+    }
+
     #[test]
     fn backoff_doubles_up_to_the_cap() {
         const MIN_MS: u64 = 60_000;
@@ -2046,6 +2564,7 @@ mod tests {
             crawl_started_ms: Some(4_000),
             silent_failures: 0,
             detail,
+            by_launchd: Some(false),
         }
     }
 
@@ -2450,11 +2969,12 @@ mod tests {
             crawl_started_ms: Some(5),
             silent_failures: 2,
             detail: serde_json::json!({ "crawl_pid": 11 }),
+            by_launchd: Some(true),
         };
         let text = serde_json::to_string(&beat).unwrap();
         assert_eq!(
             text,
-            "{\"last_tick_ms\":7,\"action\":\"spawned\",\"pid\":9,\"version\":\"1.2.3\",\"crawl_started_ms\":5,\"silent_failures\":2,\"detail\":{\"crawl_pid\":11}}"
+            "{\"last_tick_ms\":7,\"action\":\"spawned\",\"pid\":9,\"version\":\"1.2.3\",\"crawl_started_ms\":5,\"silent_failures\":2,\"detail\":{\"crawl_pid\":11},\"by_launchd\":true}"
         );
         assert_eq!(serde_json::from_str::<Heartbeat>(&text).unwrap(), beat);
         // a heartbeat from before the count existed still reads
@@ -2464,6 +2984,12 @@ mod tests {
         .unwrap();
         assert_eq!(older.silent_failures, 0);
         assert!(older.detail.is_null());
+        // a heartbeat from before the field existed does not say who
+        // started the daemon: unknown, and not written back as a guess
+        assert_eq!(older.by_launchd, None);
+        assert!(!serde_json::to_string(&older)
+            .unwrap()
+            .contains("by_launchd"));
     }
 
     /// int-ahed10#ac2: with no crawler alive and the last completed crawl

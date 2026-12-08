@@ -178,6 +178,12 @@ pub struct IndexStats {
     pub per_app: Vec<(String, usize)>,
     pub newest_updated_ms: Option<i64>,
     pub fts_indexed: bool,
+    /// Mail's oldest `updated_ms`, from the same scan. For `coverage.mail`
+    /// in `bite index status` to show whether the index reaches back to
+    /// its horizon. Null with no Mail row that has a time.
+    pub mail_oldest_updated_ms: Option<i64>,
+    /// Mail's newest `updated_ms`, from the same scan. Null likewise.
+    pub mail_newest_updated_ms: Option<i64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -674,6 +680,9 @@ impl EntityIndex {
             let mut counts: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             let mut newest: Option<i64> = None;
+            // Mail's span, from the same rows: its oldest and newest time.
+            let mut mail_oldest: Option<i64> = None;
+            let mut mail_newest: Option<i64> = None;
             while let Some(batch) = stream.next().await {
                 let batch = batch.map_err(IndexError::from)?;
                 // `app` is non-nullable Utf8 and `updated_ms` nullable Int64
@@ -692,10 +701,16 @@ impl EntityIndex {
                     ));
                 };
                 for i in 0..batch.num_rows() {
-                    *counts.entry(apps.value(i).to_string()).or_insert(0) += 1;
+                    let app = apps.value(i);
+                    *counts.entry(app.to_string()).or_insert(0) += 1;
                     if !timestamps.is_null(i) {
                         // Nulls sink: rows without an updated_ms must never win.
-                        newest = newest.max(Some(timestamps.value(i)));
+                        let at = timestamps.value(i);
+                        newest = newest.max(Some(at));
+                        if app == "mail" {
+                            mail_oldest = Some(mail_oldest.map_or(at, |oldest| oldest.min(at)));
+                            mail_newest = mail_newest.max(Some(at));
+                        }
                     }
                 }
             }
@@ -721,6 +736,8 @@ impl EntityIndex {
                 per_app,
                 newest_updated_ms: newest,
                 fts_indexed,
+                mail_oldest_updated_ms: mail_oldest,
+                mail_newest_updated_ms: mail_newest,
             })
         })
     }
@@ -1627,6 +1644,49 @@ mod tests {
             "per_app keeps fixed order, skips zero-count and unknown apps"
         );
         assert_eq!(stats.newest_updated_ms, Some(1_700_000_150_000));
+    }
+
+    #[test]
+    fn stats_track_mails_span_and_only_mails() {
+        // int-6e1r07#ac2: `coverage.mail` shows Mail's newest indexed time
+        // against the horizon, and the oldest says whether the index
+        // reaches back that far. Both come from the one stats scan, and
+        // rows of other apps, however new, do not move them.
+        let dir = temp_dir("stats-mail-span");
+        let idx = EntityIndex::open(&dir).unwrap();
+
+        let mut oldest = record("mail", "m1", "old", "old body", Some(true));
+        oldest.updated_ms = Some(1_700_000_000_000);
+        let mut no_time = record("mail", "m2", "no time", "no updated_ms", None);
+        no_time.updated_ms = None;
+        let mut newest = record("mail", "m3", "new", "new body", Some(false));
+        newest.updated_ms = Some(1_700_000_200_000);
+        let mut later_event = record("calendar", "c1", "later", "not mail", None);
+        later_event.updated_ms = Some(1_800_000_000_000);
+        idx.ingest(&[no_time, oldest, later_event, newest]).unwrap();
+
+        let stats = idx.stats().unwrap();
+        assert_eq!(stats.mail_oldest_updated_ms, Some(1_700_000_000_000));
+        assert_eq!(stats.mail_newest_updated_ms, Some(1_700_000_200_000));
+        // the newest over every app is still the event's
+        assert_eq!(stats.newest_updated_ms, Some(1_800_000_000_000));
+    }
+
+    #[test]
+    fn stats_mail_span_is_null_without_a_mail_row_that_has_a_time() {
+        let dir = temp_dir("stats-mail-span-empty");
+        let idx = EntityIndex::open(&dir).unwrap();
+        let stats = idx.stats().unwrap();
+        assert_eq!(stats.mail_oldest_updated_ms, None);
+        assert_eq!(stats.mail_newest_updated_ms, None);
+
+        let mut no_time = record("mail", "m1", "no time", "no updated_ms", None);
+        no_time.updated_ms = None;
+        idx.ingest(&[no_time]).unwrap();
+        let stats = idx.stats().unwrap();
+        assert_eq!(stats.per_app, vec![("mail".to_string(), 1)]);
+        assert_eq!(stats.mail_oldest_updated_ms, None);
+        assert_eq!(stats.mail_newest_updated_ms, None);
     }
 
     #[test]

@@ -229,6 +229,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
             "alive": false,
             "pid": null,
             "version": null,
+            "by_hand": false,
             "state": "not_installed",
             "label": LABEL,
             "plist": plist_text,
@@ -333,6 +334,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
             "alive": false,
             "pid": null,
             "version": null,
+            "by_hand": false,
             "state": "starting",
             "label": LABEL,
             "plist": plist_text,
@@ -597,6 +599,54 @@ fn status_names_the_daemon_that_is_alive() {
     assert_eq!(status["version"], json!(env!("CARGO_PKG_VERSION")));
     assert_eq!(status["state"], "running");
     assert_eq!(status["installed"], true);
+    // int-6e1r07: nothing but this test started it, so launchd did not.
+    assert_eq!(status["by_hand"], true);
+    let index = ok(
+        &home
+            .bite()
+            .args(["index", "status", "--json"])
+            .output()
+            .expect("run bite index status"),
+        "bite index status",
+    );
+    assert_eq!(index["indexer"]["by_hand"], true, "status: {index}");
+    // With an agent registered and a daemon alive, `state` is the
+    // daemon's own word, not the login item's.
+    assert!(
+        ["idle", "running", "blocked", "backoff"]
+            .iter()
+            .any(|word| index["indexer"]["state"] == *word),
+        "status: {index}"
+    );
+    assert!(
+        index["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("started by hand")),
+        "status: {index}"
+    );
+    // doctor names it and counts it: a registered agent whose daemon is
+    // run by hand has launchd's own copy give way every few seconds.
+    let doctor = setup_bite(&home)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run bite doctor");
+    assert_eq!(
+        doctor.status.code(),
+        Some(2),
+        "a daemon by hand under a registered agent is a problem: {}",
+        said(&doctor)
+    );
+    let report: Value = serde_json::from_slice(&doctor.stdout).expect("doctor JSON");
+    assert_eq!(report["indexer"]["by_hand"], true, "report: {report}");
+    let human = setup_bite(&home)
+        .arg("doctor")
+        .output()
+        .expect("run bite doctor");
+    assert!(
+        said(&human).contains("run by hand, not by launchd"),
+        "{}",
+        said(&human)
+    );
 
     daemon.stop(10);
     // Dated to now: inside its window, the agent reads as starting.
@@ -605,6 +655,7 @@ fn status_names_the_daemon_that_is_alive() {
     assert_eq!(status["alive"], false);
     assert_eq!(status["pid"], json!(null));
     assert_eq!(status["version"], json!(null));
+    assert_eq!(status["by_hand"], false, "none alive, none by hand");
     assert_eq!(status["state"], "starting");
     // Aged past it, with still no daemon: not running.
     set_plist_time(
@@ -631,6 +682,7 @@ fn where_there_is_no_launchd_the_commands_say_so() {
             "alive": false,
             "pid": null,
             "version": null,
+            "by_hand": false,
             "state": "unavailable",
             "label": null,
             "plist": null,
