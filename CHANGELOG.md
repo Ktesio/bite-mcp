@@ -287,6 +287,16 @@ it can ship.
 
 ### Fixed
 
+- `bite index rebuild --mailbox <name>` no longer moves the global mail
+  watermark (`mail_completed_at`). The filter covered one mailbox, but the
+  job's done write stamped the one watermark every crawl shares, so the next
+  delta crawl started two days back from THAT run and never crawled mail
+  that had arrived in the other mailboxes since the last complete crawl —
+  a silent gap in `search` and `messages_search` until the next full crawl.
+  A filtered crawl now keeps the watermark where it was (and leaves it unset
+  on a never-crawled install), so the next crawl still deltas from the last
+  complete one; the filtered rebuild is again a safe way to re-index one
+  mailbox.
 - One malformed line no longer quarantines the whole staged batch. Ingest
   stopped at the first line that failed to parse as a record and moved the
   entire batch file to `batches/quarantine/`, so every other valid record
@@ -419,7 +429,15 @@ it can ship.
 
 ### Security
 
-- `Cargo.lock` pinned `url` 2.5.8, which carries the published RustSec
+- `Cargo.lock` pinned `serde_json` 1.0.154, which carries two published
+  RustSec advisories: RUSTSEC-2026-0649 (deserializing `RawValue` from a
+  map skips JSON validation) and RUSTSEC-2026-0650 (parsing a `Value`
+  from untrusted input can overflow the stack). Unlike the quinn pins
+  below, `serde_json` is a direct dependency of four workspace crates,
+  so the unpatched code is in every shipped binary, and the advisories
+  had turned the audit lane red on `main`. The lock now pins
+  serde_json 1.0.157, the patched release.
+
   advisory RUSTSEC-2026-0592: a stack overflow in `Url::origin()` on
   nested `blob:` URLs (advisory dated 2026-11-20). No workspace crate
   calls `Url::origin()` (or constructs a `url::Url` at all) — but unlike
