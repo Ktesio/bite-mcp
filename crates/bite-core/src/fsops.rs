@@ -60,13 +60,28 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         // 0600 at creation: File::create would honor umask (0666 & ~umask)
-        // and leave a world-readable window until a later chmod.
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        // and leave a world-readable window until a later chmod. Created
+        // new, never truncated open: the temp's name is predictable, and
+        // a symlink or a stale file planted there makes the open fail
+        // instead of redirecting this write into another file.
+        let create = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+        };
+        let mut f = match create() {
+            Ok(f) => f,
+            // A leftover with this name from an earlier process that had
+            // this pid (pids are reused): remove it by name, which removes
+            // a symlink itself and not what it points at, and try once more.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&tmp)?;
+                create()?
+            }
+            Err(e) => return Err(e),
+        };
         f.write_all(bytes)?;
         f.sync_all().ok();
         Ok(())
@@ -117,12 +132,21 @@ pub fn enforce_private_data_dir(data_dir: &Path) -> io::Result<()> {
     // is written through `write_private` too; the sweep repairs a marker
     // left behind by a build that wrote it with plain `std::fs::write`
     // (0644 under the usual umask).
+    // indexer-state.json is the indexer daemon's heartbeat (see
+    // `bite daemon run`), written through `write_private` like the two
+    // above, and it can drift the same way.
     // `tighten_file` is a no-op while a file does not exist (fresh
     // installs, or before the first keyed `mail_send` writes the ledger).
     tighten_file(&data_dir.join("crawl-state.json")).ok();
     tighten_file(&data_dir.join("purge-scopes.json")).ok();
     tighten_file(&data_dir.join("idempotency-ledger.json")).ok();
     tighten_file(&data_dir.join("fts-refresh.json")).ok();
+    tighten_file(&data_dir.join("indexer-state.json")).ok();
+    // The daemon's single-instance lock, the spawners' lock and the crawl
+    // worker's pidfile, all written 0600 (`write_private`, or at creation).
+    tighten_file(&data_dir.join(".daemon.lock")).ok();
+    tighten_file(&data_dir.join(".spawn.lock")).ok();
+    tighten_file(&data_dir.join("crawl.pid")).ok();
     tighten_dir(&data_dir.join("index.lance")).ok();
     // batches/ itself (the old code tightened only its files — a dir created
     // by the Swift crawler with FileManager defaults stayed 0755), every
@@ -173,6 +197,10 @@ pub fn private_report(data_dir: &Path) -> Vec<(std::path::PathBuf, bool, bool)> 
     check(&data_dir.join("bin").join("bite-helper"), false);
     check(&data_dir.join("index.lance"), true);
     check(&data_dir.join("batches"), true);
+    check(&data_dir.join("indexer-state.json"), false);
+    check(&data_dir.join(".daemon.lock"), false);
+    check(&data_dir.join(".spawn.lock"), false);
+    check(&data_dir.join("crawl.pid"), false);
     report
 }
 
@@ -271,11 +299,19 @@ mod tests {
         std::fs::write(dir.join("purge-scopes.json"), b"{}").unwrap();
         std::fs::write(dir.join("idempotency-ledger.json"), b"{}").unwrap();
         std::fs::write(dir.join("fts-refresh.json"), b"{}").unwrap();
+        std::fs::write(dir.join("indexer-state.json"), b"{}").unwrap();
+        std::fs::write(dir.join(".daemon.lock"), b"{}").unwrap();
+        std::fs::write(dir.join(".spawn.lock"), b"{}").unwrap();
+        std::fs::write(dir.join("crawl.pid"), b"{}").unwrap();
         for name in [
             "crawl-state.json",
             "purge-scopes.json",
             "idempotency-ledger.json",
             "fts-refresh.json",
+            "indexer-state.json",
+            ".daemon.lock",
+            ".spawn.lock",
+            "crawl.pid",
         ] {
             std::fs::set_permissions(dir.join(name), Permissions::from_mode(0o644)).unwrap();
         }
@@ -322,6 +358,14 @@ mod tests {
             0o600,
             "fts-refresh.json"
         );
+        assert_eq!(
+            mode(&dir.join("indexer-state.json")),
+            0o600,
+            "indexer-state.json"
+        );
+        assert_eq!(mode(&dir.join(".daemon.lock")), 0o600, ".daemon.lock");
+        assert_eq!(mode(&dir.join(".spawn.lock")), 0o600, ".spawn.lock");
+        assert_eq!(mode(&dir.join("crawl.pid")), 0o600, "crawl.pid");
     }
 
     #[test]

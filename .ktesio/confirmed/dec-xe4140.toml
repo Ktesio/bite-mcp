@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-xe4140`: still true for these files as they are.
+id = "dec-xe4140"
+date = "2026-12-08"
+note = "The status intent's shape, not built in this slice; the indexer key this slice adds is the first part of it"
+
+[files]
+"crates/bite-mcp/src/index.rs" = "ea824bf9e5c2d5895cb01ddd6e0eb81f5491d56c"
+"docs/protocol.md" = "2a06e1ad744006d7163b511306afb989cf459216"

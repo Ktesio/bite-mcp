@@ -103,6 +103,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: IndexCmd,
     },
+    // ── Resident indexer ──
+    /// Keep the index current on a timer, with no MCP client open
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
     // ── Unified cross-app search ──
     /// Cross-app full-text search from the local index (no Apple Events)
     Search {
@@ -220,6 +226,20 @@ pub enum IndexCmd {
     Wipe {
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCmd {
+    /// Tick until asked to stop: start a crawl when one is due, ingest
+    /// staged batches, write a heartbeat. Exits cleanly on SIGTERM/SIGINT
+    Run {
+        /// Run one tick, print its heartbeat and exit
+        #[arg(long)]
+        once: bool,
+        /// Seconds between ticks, at least 1
+        #[arg(long, default_value_t = crate::daemon::TICK_MS / 1000)]
+        interval_secs: u64,
     },
 }
 

@@ -599,6 +599,17 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
             )?)
         }
 
+        Cmd::Daemon { cmd } => match cmd {
+            crate::cli::DaemonCmd::Run {
+                once,
+                interval_secs,
+            } => {
+                let (code, out) = crate::daemon::run(once, interval_secs)?;
+                finish(out)?;
+                Ok(code)
+            }
+        },
+
         Cmd::Index { cmd } => {
             let h = crate::helper::BridgeHandle::new();
             match cmd {

@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-4z5kdy`: still true for these files as they are.
+id = "dec-4z5kdy"
+date = "2026-12-08"
+note = "Still CRAWL_DUE_MS in daemon.rs, the last of the gates"
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "9ccf46b1f8f8e4512a451f433694c8e2bf04b571"

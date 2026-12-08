@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use std::os::unix::process::CommandExt;
+
 use bite_bridge::BridgeError;
 use bite_core::error::cli_error;
 use bite_core::BiteError;
@@ -23,7 +25,7 @@ static LAST_AUTO_INGEST_MS: AtomicU64 = AtomicU64::new(0);
 static IN_INGEST_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Minimum gap between opportunistic auto-ingest attempts per process.
-const AUTO_INGEST_THROTTLE_MS: u64 = 30_000;
+pub(crate) const AUTO_INGEST_THROTTLE_MS: u64 = 30_000;
 
 /// TTL for the cached crawler-liveness verdict on READ-ONLY paths. Two mail
 /// tool calls within this window pay at most one kill+ps probe.
@@ -32,10 +34,10 @@ const CRAWLER_LIVENESS_TTL_MS: u64 = 5_000;
 /// A cached alive verdict: the pidfile TEXT it was computed from (a
 /// rewritten pidfile means a new worker — the cache must miss), the pid it
 /// vouches for, and when it was taken.
-struct LivenessHit {
-    key: String,
-    pid: i32,
-    at_ms: u64,
+pub(crate) struct LivenessHit {
+    pub(crate) key: String,
+    pub(crate) pid: i32,
+    pub(crate) at_ms: u64,
 }
 
 static LIVENESS_CACHE: Mutex<Option<LivenessHit>> = Mutex::new(None);
@@ -109,7 +111,7 @@ fn staging() -> std::path::PathBuf {
     bite_core::config::data_dir().join("batches")
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -255,6 +257,21 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
     // optimize serializes against concurrent ingests
     refresh_fts_if_crawl_settled(index);
     crate::jobs::set_pending_batches(pending_batches());
+}
+
+/// How many background index failures are recorded. A caller that runs
+/// work which records failures without failing (the FTS fold, the
+/// opportunistic ingest) takes this before and reads the rest after.
+pub(crate) fn index_error_count() -> usize {
+    LAST_INDEX_ERRORS.lock().unwrap().len()
+}
+
+/// The background index failures recorded since `since` were counted.
+pub(crate) fn index_errors_since(since: usize) -> Vec<String> {
+    // One lock, held once: the count is taken under it, since taking it
+    // through `index_error_count` would lock the same mutex twice.
+    let errors = LAST_INDEX_ERRORS.lock().unwrap();
+    errors[since.min(errors.len())..].to_vec()
 }
 
 /// Record a background index failure for `index_status`'s `last_errors`.
@@ -425,7 +442,7 @@ fn fts_refresh_settled(state: &str, crawler_alive: bool) -> bool {
 /// from the marker. Read-only — rides the TTL-cached liveness probe and
 /// crawl-state text; a true verdict is re-gated on FRESH reads by
 /// `refresh_fts_if_crawl_settled` before anything writes.
-fn fts_refresh_pending() -> bool {
+pub(crate) fn fts_refresh_pending() -> bool {
     let Some((raw, state)) = crawl_state_raw_cached() else {
         return false;
     };
@@ -495,7 +512,7 @@ fn refresh_fts_if_crawl_settled(index: &bite_index::EntityIndex) {
 /// writer lock so the optimize serializes against concurrent ingests —
 /// Busy just means another writer (another process, or this server's own
 /// `ingest_pending`) owns the table right now and will get its own chance.
-fn refresh_fts_after_settled_crawl(index: &bite_index::EntityIndex) {
+pub(crate) fn refresh_fts_after_settled_crawl(index: &bite_index::EntityIndex) {
     if !fts_refresh_pending() {
         return;
     }
@@ -555,7 +572,7 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
         if skipped_malformed > 0 {
             out["skipped_malformed"] = json!(skipped_malformed);
         }
-        // the callers discard this output (`let _ =` / `.ok()`), so the
+        // most callers discard this output (`let _ =` / `.ok()`), so the
         // skip must ALSO reach `index_status` `last_errors`
         note_skipped_malformed(skipped_malformed);
         Ok(out)
@@ -564,7 +581,7 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
 
 /// Top-level batch files — the ONLY ones auto-ingest reads (`ingest_staged`
 /// scans the staging dir's top level; `quarantine/` is never ingested).
-fn staged_batches() -> usize {
+pub(crate) fn staged_batches() -> usize {
     staged_batch_count_in(&staging())
 }
 
@@ -623,15 +640,21 @@ pub fn status() -> Result<Value, BiteError> {
         let alive = live_crawler_pid_cached().is_some();
         let jobs = crate::jobs::snapshot();
         let last_errors = LAST_INDEX_ERRORS.lock().unwrap().clone();
-        let mut out = status_json(
-            &stats,
+        // The indexer's last tick, when a daemon ever wrote one. Only
+        // then, so healthy output stays key-stable.
+        let indexer = crate::daemon::read_heartbeat(&crate::daemon::heartbeat_path()).map(|beat| {
+            crate::daemon::indexer_json(&beat, crate::daemon::daemon_alive_cached(&beat), now_ms())
+        });
+        let mut out = status_json(StatusParts {
+            stats: &stats,
             staged,
             quarantined,
             crawl,
             alive,
             jobs,
-            &last_errors,
-        );
+            last_errors: &last_errors,
+            indexer,
+        });
         // Recorded purge scopes: an agent wondering why a container never
         // indexes needs to see WHY here — otherwise durable skipping looks
         // exactly like a broken crawl. Only present when scopes exist.
@@ -650,19 +673,40 @@ pub fn status() -> Result<Value, BiteError> {
     })
 }
 
+/// The already-fetched pieces `status_json` assembles. Each is passed in
+/// separately so no probe runs inside the assembly, and every row of the
+/// output is table-testable.
+struct StatusParts<'a> {
+    stats: &'a bite_index::IndexStats,
+    /// Top-level staged batch files.
+    staged: usize,
+    /// Quarantined batch files.
+    quarantined: usize,
+    /// The crawl state as read from disk.
+    crawl: Value,
+    /// Whether a live crawler owns the pidfile.
+    alive: bool,
+    jobs: Value,
+    last_errors: &'a [String],
+    /// The indexer's last tick, when a daemon ever wrote one.
+    indexer: Option<Value>,
+}
+
 /// Pure assembly of the `index_status` JSON from already-fetched pieces
 /// (unit-testable; `alive` is passed in so no probe runs during tests).
 /// `last_errors` surfaces exactly when non-empty — healthy output stays
 /// key-stable.
-fn status_json(
-    stats: &bite_index::IndexStats,
-    staged: usize,
-    quarantined: usize,
-    crawl: Value,
-    alive: bool,
-    jobs: Value,
-    last_errors: &[String],
-) -> Value {
+fn status_json(parts: StatusParts<'_>) -> Value {
+    let StatusParts {
+        stats,
+        staged,
+        quarantined,
+        crawl,
+        alive,
+        jobs,
+        last_errors,
+        indexer,
+    } = parts;
     let pending = staged + quarantined;
     let state_str = crawl
         .get("state")
@@ -681,6 +725,11 @@ fn status_json(
         },
         "jobs": jobs,
     });
+    // int-ahed10#ac4: what a tick wrote is shown under `indexer`, and only
+    // when a tick ever wrote one
+    if let Some(indexer) = indexer {
+        base["indexer"] = indexer;
+    }
     if let Some(hint) = status_hint(state_str, staged, quarantined, failures) {
         base["hint"] = json!(hint);
     }
@@ -735,7 +784,7 @@ fn run_kill(args: &[&str]) -> Option<std::process::ExitStatus> {
     run_kill_from(&KILL_CANDIDATES, args)
 }
 
-fn pid_alive(pid: i32) -> bool {
+pub(crate) fn pid_alive(pid: i32) -> bool {
     // signal 0 = liveness probe, from an absolute path (never PATH).
     // If NO kill binary could be executed at all, fail SAFE and report
     // alive: mapping "no probe ran" onto "dead" would make
@@ -778,19 +827,18 @@ fn crawl_pid_text() -> Option<String> {
 
 /// Does this pid actually belong to a bite-crawl process? Pids get recycled;
 /// kill(2)-alive alone would let us "cancel" (or be deadlocked by) some
-/// unrelated process that inherited the number.
+/// unrelated process that inherited the number. A zombie is not a live
+/// crawler either: until its parent reaps it, it still answers `kill -0`
+/// and still shows its name, long after it finished, and every spawner
+/// that keeps running (a daemon, an MCP server) would wait on it for good.
 fn crawl_process_matches(pid: i32) -> bool {
     // absolute paths: PATH may be unset/odd inside service contexts
     for ps in ["/bin/ps", "/usr/bin/ps"] {
         match std::process::Command::new(ps)
-            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .args(["-o", "stat=", "-o", "comm=", "-p", &pid.to_string()])
             .output()
         {
-            Ok(o) => {
-                return String::from_utf8_lossy(&o.stdout)
-                    .to_lowercase()
-                    .contains("bite-crawl")
-            }
+            Ok(o) => return live_crawl_process(&String::from_utf8_lossy(&o.stdout)),
             Err(_) => continue, // try the next ps location
         }
     }
@@ -800,17 +848,91 @@ fn crawl_process_matches(pid: i32) -> bool {
     true
 }
 
+/// Is this `ps -o stat= -o comm=` line a live crawl worker? The state
+/// comes first (`S`, `R`, `Z`…), then the executable's path. A process
+/// in state `Z` has exited and only waits to be reaped.
+fn live_crawl_process(ps_line: &str) -> bool {
+    let mut columns = ps_line.trim().splitn(2, char::is_whitespace);
+    let state = columns.next().unwrap_or("");
+    let comm = columns.next().unwrap_or("");
+    !state.starts_with('Z') && comm.to_lowercase().contains("bite-crawl")
+}
+
+/// How long after the pidfile was written a pid that is alive but does
+/// not (yet) show the worker's name is taken for a crawl still starting.
+pub(crate) const CRAWL_STARTING_MS: u64 = 2_000;
+
 /// Pid from the pidfile only while a live bite-crawl owns it. Stale or
 /// recycled entries are removed so they can neither block spawns (permanent
 /// already_running) nor get signalled. UNCACHED — this is the fresh probe;
 /// spawn/cancel paths depend on that.
+///
+/// A pid that is alive but shows another name is a crawl only just
+/// started: until its exec completes it still shows the spawner's name.
+/// Deleting the pidfile then (a daemon's tick, a status call, a gate, any
+/// of them lands here microseconds after a spawn) leaves a live crawl that
+/// nobody can see, and the next spawner starts another beside it. So the
+/// pidfile is kept for a moment after it was written.
 fn live_crawler_pid() -> Option<i32> {
     let pid = crawl_pid()?;
-    if pid_alive(pid) && crawl_process_matches(pid) {
+    let pidfile = bite_core::config::data_dir().join("crawl.pid");
+    let written_at_ms = std::fs::metadata(&pidfile)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|written| {
+            written
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|since| since.as_millis() as u64)
+        });
+    let pidfile_fresh = pidfile_is_starting(written_at_ms, now_ms(), CRAWL_STARTING_MS);
+    if pid_alive(pid) && (crawl_process_matches(pid) || crawl_is_starting(pid, pidfile_fresh)) {
         return Some(pid);
     }
-    let _ = std::fs::remove_file(bite_core::config::data_dir().join("crawl.pid"));
+    let _ = std::fs::remove_file(&pidfile);
     None
+}
+
+/// Is the pid a crawl still starting? A pidfile written moments ago says
+/// so, and so does a parent that is a bite process (the daemon, an MCP
+/// server, the CLI): until a new crawl's exec completes it still shows
+/// the spawner's name, and on a loaded machine that can take longer than
+/// any fixed window. When no probe could run the answer is no: the fresh
+/// pidfile alone decides then.
+fn crawl_is_starting(pid: i32, pidfile_fresh: bool) -> bool {
+    pidfile_fresh || parent_is_bite(pid).unwrap_or(false)
+}
+
+/// Is the process that started `pid` a bite process?
+fn parent_is_bite(pid: i32) -> Option<bool> {
+    for ps in ["/bin/ps", "/usr/bin/ps"] {
+        let read = |column: &str, pid: i32| {
+            std::process::Command::new(ps)
+                .args(["-o", column, "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let Some(parent) = read("ppid=", pid).and_then(|text| text.trim().parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Some(comm) = read("comm=", parent) else {
+            continue;
+        };
+        return Some(crate::daemon::executable_is_bite(&comm));
+    }
+    None
+}
+
+/// Was the pidfile written inside the last `window_ms`? A missing or
+/// unreadable stamp is not "just written".
+fn pidfile_is_starting(written_at_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
+    match written_at_ms {
+        // A stamp ahead of now is the clock's doing, not a fresh write.
+        Some(written) if written <= now_ms => now_ms - written < window_ms,
+        _ => false,
+    }
 }
 
 /// Pure gate for the cached liveness verdict: usable only while the pidfile
@@ -831,7 +953,7 @@ fn liveness_cache_usable(
 /// staleness run `fresh_probe` and cache ONLY an alive (Some) verdict — a
 /// dead (None) verdict must never be cached, so stale pidfiles keep
 /// getting cleared (that is what re-opens the eager auto-respawn).
-fn cached_alive_verdict(
+pub(crate) fn cached_alive_verdict(
     cache: &Mutex<Option<LivenessHit>>,
     key: &str,
     now_ms: u64,
@@ -875,19 +997,31 @@ fn crawl_running_cached() -> bool {
     live_crawler_pid_cached().is_some()
 }
 
-fn crawl_running() -> bool {
+pub(crate) fn crawl_running() -> bool {
     live_crawler_pid().is_some()
 }
 
 /// Spawn the detached crawler. Safe to call when one already runs (returns
 /// already_running).
-fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
+pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     let bin = crawl_binary()?;
+    // One spawner at a time, whatever process it is (the daemon, an MCP
+    // server's lazy refresh, a CLI rebuild): looking and then starting is
+    // not atomic across processes, and two spawners passing the look
+    // together start two crawls against Mail.
+    let Some(_spawn_lock) = take_spawn_lock()? else {
+        return Ok(json!({ "already_running": true, "pid": crawl_pid() }));
+    };
     if crawl_running() {
         return Ok(json!({ "already_running": true, "pid": crawl_pid() }));
     }
 
     let mut cmd = std::process::Command::new(&bin);
+    // A process group of its own: a crawl is detached by design, and must
+    // outlive whatever started it. In the spawner's group it died with it
+    // (a supervisor's restart, a crash, a Ctrl-C in a terminal), writing
+    // `cancelled` for nobody's cancel or leaving `running` behind.
+    cmd.process_group(0);
     if let Some(days) = params.get("window_days").and_then(|v| v.as_i64()) {
         cmd.args(["--window-days", &days.to_string()]);
     }
@@ -910,24 +1044,88 @@ fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     {
         cmd.arg("--full");
     }
-    let child = cmd
+    let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| BridgeError::new("index_unavailable", format!("cannot spawn crawler: {e}")))?;
     let pid = child.id();
-    std::fs::write(
-        bite_core::config::data_dir().join("crawl.pid"),
-        pid.to_string(),
-    )
-    .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
-    ingest_pending().ok();
-    Ok(json!({
+    // 0600 from the start, like the rest of the data dir's state
+    if let Err(e) = bite_core::fsops::write_private(
+        &bite_core::config::data_dir().join("crawl.pid"),
+        pid.to_string().as_bytes(),
+    ) {
+        // A crawl nobody can see is worse than no crawl: the mail gate,
+        // the bulk busy check and cancel all read the pidfile, and the
+        // next spawner would start another beside this one. Take it back.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BiteError::from(BridgeError::new(
+            "index_error",
+            format!("cannot record the crawl's pid, crawl stopped again: {e}"),
+        )));
+    }
+    // Leftover batches go in at once. The report rides along when that
+    // took any: a caller that accounts for what a tick indexed (the
+    // daemon's heartbeat) has to see this ingest too, or it under-reports.
+    let mut started = json!({
         "started": true,
         "pid": pid,
         "window_days": params.get("window_days").and_then(|v| v.as_i64()).unwrap_or(30),
         "note": "crawler is running detached; poll index_status — batches are ingested as they land"
-    }))
+    });
+    if let Ok(report) = ingest_pending() {
+        if report["batches_ingested"]
+            .as_u64()
+            .is_some_and(|batches| batches > 0)
+        {
+            started["ingested"] = report;
+        }
+    }
+    Ok(started)
+}
+
+/// Hold `<data dir>/.spawn.lock` for as long as one spawn is under way.
+/// `None` when another spawner holds it: that one is starting the crawl.
+/// Only a plain file is locked and the open refuses to follow a symlink,
+/// as for the daemon's own lock; and only "would block" means another
+/// spawner, since anything else (a filesystem without flock) is a failure
+/// to lock, and saying a crawl is starting when none is would hold every
+/// spawn back for good.
+fn take_spawn_lock() -> Result<Option<std::fs::File>, BiteError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = bite_core::config::data_dir().join(".spawn.lock");
+    let lock_error = |what: &str, e: std::io::Error| {
+        BiteError::from(BridgeError::new(
+            "index_error",
+            format!("cannot {what} the spawn lock {}: {e}", path.display()),
+        ))
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            return Err(BiteError::from(BridgeError::new(
+                "index_error",
+                format!(
+                    "{} is not a plain file, so it cannot be the spawn lock",
+                    path.display()
+                ),
+            )));
+        }
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| lock_error("open", e))?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(lock_error("lock", e)),
+    }
 }
 
 // ── index-backed search (fast path) ──
@@ -1211,7 +1409,7 @@ fn auto_refresh_if_stale() {
 /// (additive contract — absent means 0).
 fn respawn_eligible(state: &str, age_ms: u64, threshold_hours: u64, failures: u64) -> bool {
     state == "never_run"
-        || (state == "failed" && failures < 5)
+        || (state == "failed" && failures < crate::daemon::MAX_EAGER_FAILURES)
         || stale_after_ms(age_ms, threshold_hours)
 }
 
@@ -1304,6 +1502,10 @@ pub fn wipe(confirm: bool) -> Result<Value, BiteError> {
         let _ = std::fs::remove_file(
             bite_core::config::data_dir().join(crate::idempotency::LEDGER_FILE),
         );
+        // The indexer's heartbeat too: it tells the next daemon when a
+        // crawl was last started and `index status` what the last tick
+        // did, and neither means anything over an index that is gone.
+        let _ = std::fs::remove_file(crate::daemon::heartbeat_path());
         Ok(json!({ "wiped": true }))
     })
 }
@@ -1925,6 +2127,16 @@ fn bulk_spawn(name: &str, params: &Value) -> Result<Value, BiteError> {
     }
 
     let bin = crawl_binary()?;
+    // The spawners' lock, as for a crawl: a bulk job and a crawl started
+    // together would each write the pidfile over the other's, and one
+    // worker would be invisible to cancel, to the busy check and to the
+    // daemon.
+    let Some(_spawn_lock) = take_spawn_lock()? else {
+        return Err(BiteError::from(BridgeError::new(
+            "already_running",
+            "another crawl/bulk job is running — cancel it first or wait",
+        )));
+    };
     if crawl_running() {
         return Err(BiteError::from(BridgeError::new(
             "already_running",
@@ -1933,6 +2145,7 @@ fn bulk_spawn(name: &str, params: &Value) -> Result<Value, BiteError> {
     }
 
     let mut cmd = std::process::Command::new(&bin);
+    cmd.process_group(0);
     cmd.args(["--bulk-op", op, "--bulk-mailbox", &mailbox]);
     if let Some(to) = to_mailbox {
         cmd.args(["--to-mailbox", to.as_str()]);
@@ -1966,17 +2179,25 @@ fn bulk_spawn(name: &str, params: &Value) -> Result<Value, BiteError> {
             cmd.args(["--set-junk", s.as_str()]);
         }
     }
-    let child = cmd
+    let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| BridgeError::new("index_error", format!("cannot spawn bulk worker: {e}")))?;
     let pid = child.id();
-    std::fs::write(
-        bite_core::config::data_dir().join("crawl.pid"),
-        pid.to_string(),
-    )
-    .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
+    // 0600 from the start, like the rest of the data dir's state
+    if let Err(e) = bite_core::fsops::write_private(
+        &bite_core::config::data_dir().join("crawl.pid"),
+        pid.to_string().as_bytes(),
+    ) {
+        // A worker nobody can see is worse than none: take it back.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BiteError::from(BridgeError::new(
+            "index_error",
+            format!("cannot record the bulk job's pid, job stopped again: {e}"),
+        )));
+    }
     Ok(json!({
         "started": true,
         "job": name,
@@ -2797,6 +3018,16 @@ mod tests {
         assert!(!respawn_eligible("running", 0, H24, 0));
     }
 
+    /// The eager bound is one number with the daemon's tick decision
+    /// (`daemon::MAX_EAGER_FAILURES`): the lazy spawn retries a failed
+    /// crawl below it and not at it.
+    #[test]
+    fn the_eager_bound_is_the_one_the_daemon_shares() {
+        let bound = crate::daemon::MAX_EAGER_FAILURES;
+        assert!(respawn_eligible("failed", 5_000, 24, bound - 1));
+        assert!(!respawn_eligible("failed", 5_000, 24, bound));
+    }
+
     #[test]
     fn auto_ingest_due_gate() {
         const THROTTLE: u64 = 30_000;
@@ -3029,6 +3260,72 @@ mod tests {
                     && !slice.contains("live_crawler_pid_cached()"),
                 "{name} must not use the TTL-cached liveness probe"
             );
+        }
+    }
+
+    /// A caller that runs work recording failures without failing (the
+    /// daemon's fold) reads the list before and after. On its own thread
+    /// with a deadline: the first version locked the list twice.
+    #[test]
+    fn a_caller_sees_the_background_failures_recorded_during_its_work() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let before = index_error_count();
+            record_index_error("daemon-test", "a failure during the caller's own work");
+            tx.send(index_errors_since(before))
+                .expect("the caller is waiting");
+        });
+        let seen = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the accessors must answer, not deadlock");
+        assert!(
+            seen.iter()
+                .any(|e| e == "daemon-test: a failure during the caller's own work"),
+            "got {seen:?}"
+        );
+        assert!(index_errors_since(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_pidfile_or_a_bite_parent_means_a_crawl_still_starting() {
+        assert!(crawl_is_starting(4242, true));
+        // No fresh pidfile and a parent that is not a bite process (this
+        // test binary's is cargo or a shell): not a crawl.
+        assert!(!crawl_is_starting(std::process::id() as i32, false));
+        // a pid that was never one: nothing can be said
+        assert_eq!(parent_is_bite(-1), None);
+    }
+
+    #[test]
+    fn a_pidfile_written_moments_ago_belongs_to_a_crawl_still_starting() {
+        assert!(pidfile_is_starting(Some(1_000), 1_000, CRAWL_STARTING_MS));
+        assert!(pidfile_is_starting(Some(1_000), 2_999, CRAWL_STARTING_MS));
+        // the window over: the probe may act on what it sees
+        assert!(!pidfile_is_starting(Some(1_000), 3_000, CRAWL_STARTING_MS));
+        // no stamp, or a clock that stepped back: not "just written"
+        assert!(!pidfile_is_starting(None, 5_000, CRAWL_STARTING_MS));
+        assert!(!pidfile_is_starting(Some(9_000), 5_000, CRAWL_STARTING_MS));
+    }
+
+    #[test]
+    fn a_zombie_is_not_a_live_crawler() {
+        for (line, want) in [
+            (
+                "S /Users/x/Library/Application Support/bite/bin/bite-crawl",
+                true,
+            ),
+            ("R+ /x/bite-crawl", true),
+            (
+                "Z /Users/x/Library/Application Support/bite/bin/bite-crawl",
+                false,
+            ),
+            ("Z+ /x/bite-crawl", false),
+            ("S /x/bite-helper", false),
+            ("S /x/bite-crawl-extra", true),
+            ("", false),
+            ("Z", false),
+        ] {
+            assert_eq!(live_crawl_process(line), want, "{line:?}");
         }
     }
 
@@ -3402,23 +3699,65 @@ mod tests {
 
         // empty last_errors → NO last_errors key at all; the rest of the
         // payload (hint, pending counts, crawl alive) is unchanged
-        let v = status_json(&stats, 1, 2, crawl.clone(), false, jobs.clone(), &[]);
+        // int-ahed10#ac4: no heartbeat on disk, no `indexer` key at all
+        fn parts<'a>(
+            stats: &'a bite_index::IndexStats,
+            crawl: &Value,
+            jobs: &Value,
+            alive: bool,
+            errs: &'a [String],
+        ) -> StatusParts<'a> {
+            let (staged, quarantined) = if alive { (0, 0) } else { (1, 2) };
+            StatusParts {
+                stats,
+                staged,
+                quarantined,
+                crawl: crawl.clone(),
+                alive,
+                jobs: jobs.clone(),
+                last_errors: errs,
+                indexer: None,
+            }
+        }
+        let v = status_json(parts(&stats, &crawl, &jobs, false, &[]));
         assert_eq!(v["total"], 3);
         assert_eq!(v["pending_batches"], 3);
         assert_eq!(v["crawl"]["alive"], false);
         assert!(v["hint"].is_string(), "got: {v}");
         assert!(v.get("last_errors").is_none(), "got: {v}");
+        assert!(v.get("indexer").is_none(), "got: {v}");
 
         // non-empty → key present with the entries verbatim
         let errs = vec![
             "auto-ingest: boom".to_string(),
             "fts-refresh: e1".to_string(),
         ];
-        let v = status_json(&stats, 0, 0, crawl, true, jobs, &errs);
+        let v = status_json(parts(&stats, &crawl, &jobs, true, &errs));
         assert_eq!(v["last_errors"], json!(errs));
         assert_eq!(v["crawl"]["alive"], true);
         // nothing else pending + done state → still no hint, only the errors
         assert!(v.get("hint").is_none(), "got: {v}");
+
+        // int-ahed10#ac4: `bite index status` shows a tick's heartbeat
+        // under `indexer`, exactly as passed and beside every other key
+        let indexer = json!({
+            "last_tick_ms": 5_000,
+            "age_ms": 60_000,
+            "action": "waited",
+            "pid": 4242,
+            "version": "0.5.0",
+            "crawl_started_ms": 4_000,
+            "silent_failures": 0,
+            "detail": null,
+            "alive": true,
+        });
+        let mut with = parts(&stats, &crawl, &jobs, true, &errs);
+        with.indexer = Some(indexer.clone());
+        let rest = status_json(with);
+        assert_eq!(rest["indexer"], indexer);
+        let mut rest = rest;
+        rest.as_object_mut().unwrap().remove("indexer");
+        assert_eq!(rest, v, "every other key as it was");
     }
 
     #[test]
