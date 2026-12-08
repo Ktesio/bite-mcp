@@ -60,13 +60,28 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         // 0600 at creation: File::create would honor umask (0666 & ~umask)
-        // and leave a world-readable window until a later chmod.
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        // and leave a world-readable window until a later chmod. Created
+        // new, never truncated open: the temp's name is predictable, and
+        // a symlink or a stale file planted there makes the open fail
+        // instead of redirecting this write into another file.
+        let create = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+        };
+        let mut f = match create() {
+            Ok(f) => f,
+            // A leftover with this name from an earlier process that had
+            // this pid (pids are reused): remove it by name, which removes
+            // a symlink itself and not what it points at, and try once more.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&tmp)?;
+                create()?
+            }
+            Err(e) => return Err(e),
+        };
         f.write_all(bytes)?;
         f.sync_all().ok();
         Ok(())
