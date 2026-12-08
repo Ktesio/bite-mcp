@@ -232,10 +232,13 @@ pub fn trusted_program(program: &Path) -> Result<(), String> {
 }
 
 /// `MNT_IGNORE_OWNERSHIP` from macOS's `sys/mount.h`, said here rather
-/// than taken from `libc`, which has it for macOS only.
+/// than taken from `libc` at the call, so that the rule reads on every
+/// platform; a test ties it to `libc`'s where `libc` has it.
+#[cfg(target_os = "macos")]
 const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
 
 /// Pure: do these `statfs` flags say the volume ignores ownership?
+#[cfg(target_os = "macos")]
 fn ignores_ownership(flags: u32) -> bool {
     flags & MNT_IGNORE_OWNERSHIP != 0
 }
@@ -245,10 +248,14 @@ fn ignores_ownership(flags: u32) -> bool {
 /// is everywhere but macOS, where `statfs` has neither the flag nor the
 /// mount point name, and where no login item is registered anyway.
 fn volume_ignores_ownership(folder: &Path) -> Option<(bool, String)> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    volume_ignores_ownership_on_macos(folder)
+    #[cfg(target_os = "macos")]
+    let answer = volume_ignores_ownership_on_macos(folder);
+    #[cfg(not(target_os = "macos"))]
+    let answer = {
+        let _ = folder;
+        None
+    };
+    answer
 }
 
 #[cfg(target_os = "macos")]
@@ -1556,6 +1563,21 @@ mod tests {
         assert_eq!(plist_age_ms(NOW, Some(NOW + FUTURE_TOLERANCE_MS)), Some(0));
         // Further ahead: another machine's clock, or a long step back.
         assert_eq!(plist_age_ms(NOW, Some(NOW + FUTURE_TOLERANCE_MS + 1)), None);
+    }
+
+    /// int-wnwg1w#ac1, what "a stable absolute program path" has to mean:
+    /// the flag that says a volume ignores ownership is the one
+    /// sys/mount.h names, and no other bit reads as it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_ownership_flag_is_the_one_sys_mount_names() {
+        assert_eq!(MNT_IGNORE_OWNERSHIP, libc::MNT_IGNORE_OWNERSHIP as u32);
+        assert!(ignores_ownership(MNT_IGNORE_OWNERSHIP));
+        assert!(ignores_ownership(MNT_IGNORE_OWNERSHIP | 1));
+        assert!(!ignores_ownership(0));
+        // Other bits sys/mount.h defines in that word.
+        assert!(!ignores_ownership(libc::MNT_LOCAL as u32));
+        assert!(!ignores_ownership(libc::MNT_JOURNALED as u32));
     }
 
     #[test]
