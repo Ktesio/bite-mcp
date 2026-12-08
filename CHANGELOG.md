@@ -13,6 +13,33 @@ it can ship.
 
 ### Added
 
+- `bite index status` and the `index_status` tool report what is happening
+  now and what is missing. `crawl` is a live crawl or `idle`, and what a
+  dead crawl left is `last_crawl` with its age: a crawl dead for eleven
+  days no longer shows as `waiting_mail`, attempt 272. `coverage` lists
+  Mail, Calendar, Reminders, Contacts, Notes and Messages with their rows,
+  whether each is synced and, when not, why (`needs_permission`,
+  `app_not_running`, `never_crawled`, and the others docs/protocol.md
+  lists); Mail also carries its watermark and its indexed span against the
+  365-day horizon, and `coverage.complete` is true only when every source
+  is synced and the Mail watermark is within the refresh interval.
+  `indexer` is always there: installed or not, alive, `by_hand`, `idle`,
+  `running`, `blocked` or `backoff`, the last tick, and `next`, the action
+  the daemon takes and when, from the same rules a tick follows. A `hint`
+  names the first thing a person can fix and its command (`bite daemon
+  install`, `bite doctor --fix`, `bite index rebuild --full`), and is
+  absent when the index is complete and current. The crawl worker records
+  how each of the Calendar, Reminders and Contacts mirrors ended in
+  `crawl-state.json`, which is what the coverage reasons are read from.
+  docs/protocol.md has the shape and a test fails when it and the output
+  disagree; docs/configuration.md says how to read it.
+
+- `bite daemon status` and `bite doctor` say when the daemon that is alive
+  was run by hand: `by_hand` is a key of both. With the indexer registered
+  and its daemon run by hand, `bite doctor` counts it as a problem, since
+  launchd's own copy gives way to it every few seconds; under no login
+  item it stays a warning.
+
 - `bite daemon install`, `bite daemon uninstall` and `bite daemon status`
   register the indexer as a login item, remove it and report it. The
   login item is a per-user launchd agent that starts `bite daemon run`
