@@ -41,7 +41,7 @@ public enum MirrorSource: String, CaseIterable {
 /// A crawl pass begins with every mirror `pending` and a mirror overwrites
 /// its own entry when its run has ended, so a pass that has not reached the
 /// mirrors is seen for what it is. Every state write carries the record,
-/// and a job that runs no mirrors (a bulk job) carries the record it found
+/// and a job that began no pass (a bulk job) carries the record it found
 /// untouched.
 public final class MirrorLog {
     public static let shared = MirrorLog()
@@ -53,11 +53,6 @@ public final class MirrorLog {
     /// The record as this process last wrote it: nil until a pass begins
     /// here, or a state write loads the one the state file holds.
     private var record: [String: Any]?
-    private let statePath: () -> URL
-
-    init(statePath: @escaping () -> URL = { MailCrawler.statePath() }) {
-        self.statePath = statePath
-    }
 
     /// A crawl pass begins: every mirror is pending until it has run.
     public func begin(jobID: String, atMs: Int64) {
@@ -72,9 +67,7 @@ public final class MirrorLog {
         // worker never lets happen) gets a record of a pass that is not
         // named, not a graft onto the one the state file holds: that one
         // describes another pass.
-        var current = record
-            ?? MirrorLog.existing(at: statePath())
-            ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs)
+        var current = record ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs)
         current[source.rawValue] = MirrorLog.entry(atMs: atMs, outcome: outcome)
         record = current
     }
@@ -83,7 +76,7 @@ public final class MirrorLog {
     /// state file holds when no pass began in this process.
     public func current() -> [String: Any]? {
         lock.lock(); defer { lock.unlock() }
-        if record == nil { record = MirrorLog.existing(at: statePath()) }
+        if record == nil { record = MirrorLog.existing(at: MailCrawler.statePath()) }
         return record
     }
 
@@ -355,26 +348,30 @@ public enum Mirrors {
                     let emails = c.emailAddresses.map { $0.value as String }.prefix(10)
                     let phones = c.phoneNumbers.map { $0.value.stringValue }.prefix(10)
                     let name = [c.givenName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
-                        records.append(CrawlRecord(
-                            app: "contacts",
-                            id: c.identifier,
-                            account: nil,
-                            container: nil,
-                            title: name.isEmpty ? c.organizationName : name,
-                            content: c.organizationName.isEmpty ? nil : c.organizationName,
-                            participants: emails.isEmpty && phones.isEmpty
-                                ? nil
-                                : (emails + phones).joined(separator: ", "),
-                            start_ms: nil, end_ms: nil, updated_ms: nil,
-                            read: nil, flagged: nil, junk: nil, completed: nil,
-                            priority: nil, props: nil
-                        ))
-                        if records.count >= 500 {
-                            stage(&records)
-                        }
+                    records.append(CrawlRecord(
+                        app: "contacts",
+                        id: c.identifier,
+                        account: nil,
+                        container: nil,
+                        title: name.isEmpty ? c.organizationName : name,
+                        content: c.organizationName.isEmpty ? nil : c.organizationName,
+                        participants: emails.isEmpty && phones.isEmpty
+                            ? nil
+                            : (emails + phones).joined(separator: ", "),
+                        start_ms: nil, end_ms: nil, updated_ms: nil,
+                        read: nil, flagged: nil, junk: nil, completed: nil,
+                        priority: nil, props: nil
+                    ))
+                    if records.count >= 500 {
+                        stage(&records)
+                    }
                 }
             } catch {
-                return .readFailed
+                // What was read before the read failed is staged like any
+                // batch, and a batch that could not be written still fails
+                // the job.
+                stage(&records)
+                return writesOK ? .readFailed : .writeFailed
             }
             stage(&records)
             return writesOK ? .synced(rows: staged) : .writeFailed

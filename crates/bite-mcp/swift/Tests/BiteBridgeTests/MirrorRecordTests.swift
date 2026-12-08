@@ -3,9 +3,9 @@ import XCTest
 
 /// int-6e1r07#ac2: the crawl worker records how each mirror's run in a pass
 /// went in crawl-state.json under `mirrors`, so `bite index status` can say
-/// which sources are current and, when one is not, why. Five cases pin the
-/// record against a scratch state file and a sixth the entry's shape; none
-/// asks a framework for anything.
+/// which sources are current and, when one is not, why. Seven cases pin the
+/// record against a scratch state file and an eighth the entry's shape;
+/// none asks a framework for anything.
 final class MirrorRecordTests: XCTestCase {
     private var scratch: URL!
 
@@ -136,8 +136,10 @@ final class MirrorRecordTests: XCTestCase {
     func testAMirrorThatReportsBeforeAnyPassGetsARecordOfItsOwn() throws {
         // The worker never lets this happen (a crawl pass begins before
         // any mirror runs), and it must not graft an entry onto the record
-        // of another pass the state file holds.
-        write("bulk-1", "done")
+        // of another pass, even one the state file holds.
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: 1_000)
+        MirrorLog.shared.set(.calendar, atMs: 2_000, outcome: .synced(rows: 5))
+        write("crawl-1", "done")
         MirrorLog.shared.reset()
 
         MirrorLog.shared.set(.contacts, atMs: 5_000, outcome: .readFailed)
@@ -148,6 +150,7 @@ final class MirrorRecordTests: XCTestCase {
         XCTAssertEqual(try reason(.contacts), "read_failed")
         XCTAssertEqual(try reason(.calendar), "pending")
         XCTAssertEqual(try reason(.reminders), "pending")
+        XCTAssertTrue(try entry(.calendar)["rows"] is NSNull)
     }
 
     // ── jobs and passes beside the record ──
@@ -236,8 +239,10 @@ final class MirrorRecordTests: XCTestCase {
         XCTAssertEqual(try reason(.calendar), "timeout")
         XCTAssertTrue(try entry(.calendar)["rows"] is NSNull)
         XCTAssertEqual(try stateFile()["state"] as? String, "mirror_skipped:calendar")
-        // the run's late answer changes nothing
+        // the run's late answer changes nothing, in memory or in the file
         Thread.sleep(forTimeInterval: 0.4)
+        write("crawl-1", "running")
         XCTAssertEqual(try reason(.calendar), "timeout")
+        XCTAssertTrue(try entry(.calendar)["rows"] is NSNull)
     }
 }

@@ -287,10 +287,11 @@ respawn-eligible).
 }
 ```
 
-`job_id` is the crawl pass the record describes. It equals the file's own
-`job_id` until a bulk job replaces that, so it is how a reader tells a
-record the bulk job carried forward from one that belongs to the file's
-pass. Each entry has the same four keys: `synced`; `reason`, null only
+`job_id` is the crawl pass the record describes; null for a record no pass
+named, which the worker never writes. It equals the file's own `job_id`
+until a bulk job replaces that, so it is how a reader tells a record the
+bulk job carried forward from one that belongs to the file's pass. Each
+entry has the same four keys: `synced`; `reason`, null only
 when synced; `at_ms`, when the entry was written (for `pending` the start
 of the pass, for `timeout` the deadline, since the mirror is not waited
 for past it); and `rows`, the records staged, set only when synced, so
@@ -308,7 +309,7 @@ it went. A pass that has not reached the mirrors (failed, cancelled, still
 waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
 job runs no mirrors and carries the record it found untouched. The record
 is additive: a state file with no `mirrors` key was last written by a
-worker that predates the record.
+worker that predates the record, or by a bulk job before any crawl pass.
 
 ### Batch files
 
