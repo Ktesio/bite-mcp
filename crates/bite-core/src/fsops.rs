@@ -127,6 +127,11 @@ pub fn enforce_private_data_dir(data_dir: &Path) -> io::Result<()> {
     tighten_file(&data_dir.join("idempotency-ledger.json")).ok();
     tighten_file(&data_dir.join("fts-refresh.json")).ok();
     tighten_file(&data_dir.join("indexer-state.json")).ok();
+    // The daemon's single-instance lock, the spawners' lock and the crawl
+    // worker's pidfile, all written 0600 (`write_private`, or at creation).
+    tighten_file(&data_dir.join(".daemon.lock")).ok();
+    tighten_file(&data_dir.join(".spawn.lock")).ok();
+    tighten_file(&data_dir.join("crawl.pid")).ok();
     tighten_dir(&data_dir.join("index.lance")).ok();
     // batches/ itself (the old code tightened only its files — a dir created
     // by the Swift crawler with FileManager defaults stayed 0755), every
@@ -178,6 +183,9 @@ pub fn private_report(data_dir: &Path) -> Vec<(std::path::PathBuf, bool, bool)> 
     check(&data_dir.join("index.lance"), true);
     check(&data_dir.join("batches"), true);
     check(&data_dir.join("indexer-state.json"), false);
+    check(&data_dir.join(".daemon.lock"), false);
+    check(&data_dir.join(".spawn.lock"), false);
+    check(&data_dir.join("crawl.pid"), false);
     report
 }
 
@@ -277,12 +285,18 @@ mod tests {
         std::fs::write(dir.join("idempotency-ledger.json"), b"{}").unwrap();
         std::fs::write(dir.join("fts-refresh.json"), b"{}").unwrap();
         std::fs::write(dir.join("indexer-state.json"), b"{}").unwrap();
+        std::fs::write(dir.join(".daemon.lock"), b"{}").unwrap();
+        std::fs::write(dir.join(".spawn.lock"), b"{}").unwrap();
+        std::fs::write(dir.join("crawl.pid"), b"{}").unwrap();
         for name in [
             "crawl-state.json",
             "purge-scopes.json",
             "idempotency-ledger.json",
             "fts-refresh.json",
             "indexer-state.json",
+            ".daemon.lock",
+            ".spawn.lock",
+            "crawl.pid",
         ] {
             std::fs::set_permissions(dir.join(name), Permissions::from_mode(0o644)).unwrap();
         }
@@ -334,6 +348,9 @@ mod tests {
             0o600,
             "indexer-state.json"
         );
+        assert_eq!(mode(&dir.join(".daemon.lock")), 0o600, ".daemon.lock");
+        assert_eq!(mode(&dir.join(".spawn.lock")), 0o600, ".spawn.lock");
+        assert_eq!(mode(&dir.join("crawl.pid")), 0o600, "crawl.pid");
     }
 
     #[test]

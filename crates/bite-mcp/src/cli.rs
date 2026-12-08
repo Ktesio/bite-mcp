@@ -237,9 +237,9 @@ pub enum DaemonCmd {
         /// Run one tick, print its heartbeat and exit
         #[arg(long)]
         once: bool,
-        /// Seconds between ticks [default: 60]
-        #[arg(long)]
-        interval_secs: Option<u64>,
+        /// Seconds between ticks, at least 1
+        #[arg(long, default_value_t = crate::daemon::TICK_MS / 1000)]
+        interval_secs: u64,
     },
 }
 

@@ -16,7 +16,6 @@ use bite_core::BiteError;
 use serde_json::{json, Value};
 
 /// Gap between ticks.
-#[allow(dead_code)] // read by the run loop, which a later task of the slice adds
 pub const TICK_MS: u64 = 60_000;
 
 /// How old the last completed crawl may be before a tick starts a delta
@@ -204,6 +203,11 @@ pub struct Heartbeat {
     /// A worker that dies before writing any state leaves no other trace
     /// of the attempt, so the next daemon reads it back from here.
     pub crawl_started_ms: Option<u64>,
+    /// Crawls that so far ended without writing a terminal state, as far
+    /// as this heartbeat knows. Kept here for the same reason: the crawl
+    /// state's own counter never hears of them.
+    #[serde(default)]
+    pub silent_failures: u64,
     /// What the tick did: the crawl pid, the ingest numbers, or the error.
     #[serde(default)]
     pub detail: serde_json::Value,
@@ -217,7 +221,6 @@ pub fn heartbeat_path() -> std::path::PathBuf {
 /// file: through `write_private`, which writes a unique 0600 temporary in
 /// the same directory, syncs it and renames it over the destination, and
 /// removes the temporary when anything fails.
-#[allow(dead_code)] // written by the run loop, a later task of the slice adds
 pub fn write_heartbeat(beat: &Heartbeat) -> std::io::Result<()> {
     write_heartbeat_to(&heartbeat_path(), beat)
 }
@@ -268,6 +271,7 @@ pub fn indexer_json(beat: &Heartbeat, alive: bool, now_ms: u64) -> serde_json::V
         "pid": beat.pid,
         "version": beat.version,
         "crawl_started_ms": beat.crawl_started_ms,
+        "silent_failures": beat.silent_failures,
         "detail": beat.detail,
         "alive": alive,
     })
@@ -376,9 +380,14 @@ extern "C" fn on_signal(signal: libc::c_int) {
         // Asked for twice: the first ask is not being honoured quickly
         // enough (a long step holds the tick). Put the default back and
         // take the signal again, so a wedged daemon can still be ended.
-        // SAFETY: `signal` and `raise` are async-signal-safe.
+        // SAFETY: a zeroed `sigaction` is a struct on the stack, and
+        // `sigemptyset`, `sigaction` and `raise` are the only calls: all
+        // on POSIX's async-signal-safe list (`signal` is not).
         unsafe {
-            libc::signal(signal, libc::SIG_DFL);
+            let mut default: libc::sigaction = std::mem::zeroed();
+            default.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut default.sa_mask);
+            libc::sigaction(signal, &default, std::ptr::null_mut());
             libc::raise(signal);
         }
     }
@@ -398,7 +407,6 @@ pub fn stopped() -> bool {
 /// `EINTR`, which the writes and ingests of a tick rely on. The C
 /// library's `signal` leaves that flag to the platform (glibc restarts,
 /// Darwin's does not), so this says it itself.
-#[allow(dead_code)] // called by the run loop, a later task of the slice adds
 pub fn install_signal_handlers() -> std::io::Result<()> {
     // SAFETY: a zeroed `sigaction` means no flags and an empty mask; every
     // field is then set. `sigaction` changes what two signals do and
@@ -483,6 +491,12 @@ const MIN_INTERVAL_SECS: u64 = 1;
 /// is unset: the config file's own default.
 const DEFAULT_BACKOFF_HOURS: u64 = 24;
 
+/// When this daemon last ingested, so a short interval does not run a
+/// merge-insert every second while a crawl stages batches. The lazy path
+/// throttles its opportunistic ingest the same way, for the same reason:
+/// the writer lock is shared with the MCP servers.
+static LAST_INGEST_MS: AtomicU64 = AtomicU64::new(0);
+
 /// When a crawl was last started, as far as this process knows: its own
 /// last start, or the one the heartbeat on disk remembered. Taken before
 /// the spawn, whatever comes of it: a worker that starts and dies before
@@ -505,51 +519,65 @@ static DAEMON_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// the JSON to print, which is the last tick's heartbeat, why the daemon
 /// never started, or that it stopped. `once` runs a single tick. A tick
 /// that could not do what it decided exits 1; a stop exits 0.
-pub fn run(once: bool, interval_secs: Option<u64>) -> Result<(i32, Value), BiteError> {
-    let interval_ms = interval_secs
-        .unwrap_or(TICK_MS / 1000)
-        .max(MIN_INTERVAL_SECS)
-        .saturating_mul(1000);
-    match take_daemon_lock() {
-        Ok(DaemonLock::Held) => {}
-        Ok(DaemonLock::HeldElsewhere(holder)) => {
-            return Ok((1, json!({ "running_elsewhere": true, "pid": holder })));
-        }
-        Err(e) => return Err(e),
-    }
+pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
+    let interval_ms = interval_secs.max(MIN_INTERVAL_SECS).saturating_mul(1000);
+    // First of all, so a stop that arrives while the daemon is still
+    // starting is a clean one.
     install_signal_handlers()
         .map_err(|e| cli_error(format!("cannot install the signal handlers: {e}")))?;
+    match take_daemon_lock()? {
+        DaemonLock::Held => {}
+        DaemonLock::HeldElsewhere(holder) => {
+            return Ok((1, json!({ "running_elsewhere": true, "pid": holder })));
+        }
+    }
     // A daemon that restarted, or a `--once` with no memory of its own,
-    // keeps the spacing the daemon before it kept.
+    // keeps what the daemon before it knew: when it last started a crawl,
+    // and how many starts ended silently.
     let now = crate::index::now_ms();
     if let Some(previous) = read_heartbeat(&heartbeat_path()) {
         remember_start(trusted_crawl_started(&previous, now));
+        SILENT_FAILURES.store(previous.silent_failures, Ordering::SeqCst);
     }
 
-    let mut exit_code = 0;
+    let mut unclean = false;
     loop {
+        if stopped() {
+            break;
+        }
         let started_ms = crate::index::now_ms();
         let Tick::Done(done) = tick() else {
             break;
         };
-        write_heartbeat(&done.beat)
-            .map_err(|e| cli_error(format!("cannot write the heartbeat: {e}")))?;
-        if !done.clean {
-            exit_code = 1;
+        let written = write_heartbeat(&done.beat);
+        if let Err(e) = &written {
+            // Said where a person looks, and then the daemon keeps going:
+            // ending here (a full disk does it) would take down the one
+            // thing that catches up when the disk is freed.
+            eprintln!("bite daemon: cannot write the heartbeat: {e}");
         }
+        unclean |= !done.clean || written.is_err();
         if once {
-            return Ok((
-                exit_code,
-                serde_json::to_value(&done.beat).unwrap_or(Value::Null),
-            ));
+            return match written {
+                Err(e) => Err(cli_error(format!("cannot write the heartbeat: {e}"))),
+                Ok(()) => Ok((
+                    i32::from(unclean),
+                    serde_json::to_value(&done.beat).unwrap_or(Value::Null),
+                )),
+            };
         }
         // Ticks keep to the wall clock: the sleep is what is left of the
         // interval after the tick, so a long tick does not drift.
-        if sleep_unstopped(interval_ms.saturating_sub(crate::index::now_ms() - started_ms)) {
+        if sleep_unstopped(
+            interval_ms.saturating_sub(crate::index::now_ms().saturating_sub(started_ms)),
+        ) {
             break;
         }
     }
-    Ok((exit_code, json!({ "stopped": true })))
+    // Stopped. A daemon asked to stop exits 0 whatever its ticks ran into
+    // (they are on disk, in the heartbeat); a `--once` stopped before its
+    // tick could finish did not do what it was asked, and says so.
+    Ok((if once { 3 } else { 0 }, json!({ "stopped": true })))
 }
 
 /// How a tick ended.
@@ -652,35 +680,112 @@ fn remember_start(started_ms: Option<u64>) {
     }
 }
 
-/// Crawls this process started that ended without a terminal state. The
-/// file's own counter never hears of them, so they are counted here, each
-/// start once.
-fn silent_failures(seen: &Seen, crawler_alive: bool) -> u64 {
-    let Some(start) = last_spawn_ms() else {
-        return 0;
+/// What a tick concludes about the last crawl a daemon started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastStart {
+    /// No start to account for.
+    None,
+    /// The crawl is still going: nothing to conclude.
+    Running,
+    /// It ended, and wrote that it ended well: any silent streak is over.
+    EndedWell,
+    /// It ended, and wrote that it ended badly: its own counter has it.
+    EndedBadly,
+    /// It left no terminal state behind, and was already counted.
+    SilentCounted,
+    /// It left no terminal state behind: to be counted.
+    Silent,
+}
+
+/// The verdict on the crawl started at `start_ms`, from what the tick
+/// read. The worker stamps the crawl state in whole seconds, so the
+/// comparison is made at that granularity: a terminal write landing in
+/// the same second as the start counts as having been written (an
+/// earlier crawl's terminal state read as this one's undercounts a
+/// silent failure, which is the safe way to be wrong).
+fn account_last_start(
+    seen: &Seen,
+    crawler_alive: bool,
+    start_ms: Option<u64>,
+    counted: bool,
+) -> LastStart {
+    let Some(start) = start_ms else {
+        return LastStart::None;
     };
-    let mut counted_for = SILENT_COUNTED_FOR.lock().unwrap();
-    if *counted_for == Some(start) {
-        return SILENT_FAILURES.load(Ordering::SeqCst);
+    let second = start - start % 1000;
+    if seen.terminal && seen.updated_at_ms.is_some_and(|at| at >= second) {
+        return if seen.state == "done" {
+            LastStart::EndedWell
+        } else {
+            LastStart::EndedBadly
+        };
     }
-    // The crawl is still going, or it wrote how it ended: not silent.
-    let wrote_its_end = seen.terminal && seen.updated_at_ms.is_some_and(|at| at >= start);
-    if crawler_alive || wrote_its_end {
-        return SILENT_FAILURES.load(Ordering::SeqCst);
+    if crawler_alive {
+        return LastStart::Running;
     }
-    *counted_for = Some(start);
-    SILENT_FAILURES.fetch_add(1, Ordering::SeqCst) + 1
+    if counted {
+        LastStart::SilentCounted
+    } else {
+        LastStart::Silent
+    }
+}
+
+/// Has the crawl this daemon started at `pid` exited? Asked of the
+/// kernel, about this daemon's own child: exact, and it collects the
+/// exit at once. The pidfile's probe cannot answer this so early: until
+/// a new crawl's exec completes it still shows the spawner's name, and
+/// the probe would take it for something else.
+fn crawl_has_exited(pid: u32) -> bool {
+    let pid_i32 = i32::try_from(pid).ok().filter(|pid| *pid > 0);
+    let Some(pid_i32) = pid_i32 else {
+        return true;
+    };
+    // SAFETY: `waitpid` on this daemon's own child, with `WNOHANG`,
+    // collects its exit if it has one and blocks for no one.
+    let waited = unsafe { libc::waitpid(pid_i32, std::ptr::null_mut(), libc::WNOHANG) };
+    waited == pid_i32 || (waited < 0 && !crate::index::pid_alive(pid_i32))
+}
+
+/// Collect the exits of crawls this daemon started. Their handles are
+/// not kept (a crawl is detached by design), so without this a finished
+/// one lingers as a zombie for the daemon's lifetime, holding its pid.
+fn reap_finished_crawls() {
+    // SAFETY: `waitpid` on any child, with `WNOHANG`, only collects exits
+    // that already happened and blocks for no one; -1 ends the loop.
+    unsafe { while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {} }
+}
+
+/// Crawls that ended without a terminal state. The file's counter never
+/// hears of them, so they are counted here, each start once, and the
+/// count ends with the next crawl that ends well.
+fn silent_failures(seen: &Seen, crawler_alive: bool) -> u64 {
+    let start = last_spawn_ms();
+    let counted = *SILENT_COUNTED_FOR.lock().unwrap() == start && start.is_some();
+    match account_last_start(seen, crawler_alive, start, counted) {
+        LastStart::None | LastStart::Running | LastStart::EndedBadly | LastStart::SilentCounted => {
+            SILENT_FAILURES.load(Ordering::SeqCst)
+        }
+        LastStart::EndedWell => {
+            *SILENT_COUNTED_FOR.lock().unwrap() = None;
+            SILENT_FAILURES.store(0, Ordering::SeqCst);
+            0
+        }
+        LastStart::Silent => {
+            *SILENT_COUNTED_FOR.lock().unwrap() = start;
+            SILENT_FAILURES.fetch_add(1, Ordering::SeqCst) + 1
+        }
+    }
 }
 
 /// One tick: read, decide, start a crawl when one is due, ingest what is
 /// staged, and say what happened.
 fn tick() -> Tick {
+    reap_finished_crawls();
     let now = crate::index::now_ms();
     let seen = read_crawl_state_from(&bite_core::config::data_dir());
     let crawler_alive = crate::index::crawl_running();
-    let failures = seen
-        .failures
-        .saturating_add(silent_failures(&seen, crawler_alive));
+    let silent = silent_failures(&seen, crawler_alive);
+    let failures = seen.failures.saturating_add(silent);
     let input = TickInput {
         crawl_state: &seen.state,
         bulk_job: seen.bulk,
@@ -711,13 +816,15 @@ fn tick() -> Tick {
                 let pid = started["pid"].as_u64().unwrap_or(0) as u32;
                 crawl_pid = Some(pid);
                 detail.insert("crawl_pid".into(), json!(pid));
+                // Batches staged before this spawn went in with it; on a
+                // loaded machine a crawl that finishes at once is among
+                // them.
+                if let Some(report) = started.get("ingested") {
+                    detail.insert("ingested_at_start".into(), report.clone());
+                }
                 // A crawl that finishes at once is ingested by this same
                 // tick; a longer one is left running for later ticks.
-                match wait_until(
-                    || !crate::index::crawl_running(),
-                    CRAWL_WAIT_MS,
-                    CRAWL_WAIT_STEP_MS,
-                ) {
+                match wait_until(|| crawl_has_exited(pid), CRAWL_WAIT_MS, CRAWL_WAIT_STEP_MS) {
                     WaitOutcome::Satisfied => crawl_left = true,
                     WaitOutcome::TimedOut => {}
                     WaitOutcome::Stopped => return Tick::Stopped,
@@ -732,11 +839,14 @@ fn tick() -> Tick {
         return Tick::Stopped;
     }
 
-    // Starting a crawl ingests what was staged before it, so only a crawl
-    // that has already left gives this tick something new to ingest.
+    // Starting a crawl ingests what was staged before it, so a tick that
+    // started one ingests again only when that crawl has already left.
     let mut batches = 0;
-    if error.is_none() && (crawl_pid.is_none() || crawl_left) && crate::index::staged_batches() > 0
-    {
+    let since_ingest = now.saturating_sub(LAST_INGEST_MS.load(Ordering::SeqCst));
+    let ingest_now = (crawl_left || (crawl_pid.is_none() && plan.ingest))
+        && since_ingest >= crate::index::AUTO_INGEST_THROTTLE_MS;
+    if error.is_none() && ingest_now && crate::index::staged_batches() > 0 {
+        LAST_INGEST_MS.store(now, Ordering::SeqCst);
         match crate::index::ingest_pending() {
             Ok(report) => {
                 batches = report["batches_ingested"].as_u64().unwrap_or(0) as usize;
@@ -746,12 +856,14 @@ fn tick() -> Tick {
         }
     }
 
-    // Fold the full-text index once the crawl has settled.
-    if error.is_none() && (crawl_pid.is_some() || batches > 0) {
-        if let Err(e) = crate::index::with_index(|index| {
-            crate::index::refresh_fts_after_settled_crawl(index);
-            Ok::<(), BiteError>(())
-        }) {
+    // Fold the full-text index when no crawl is running and rows wait for
+    // it: a crawl that outlives this tick's wait is ingested by a later
+    // tick while it runs, so the fold cannot ride on the spawn or the
+    // ingest. `with_index` does the fold once the crawl has settled.
+    // Nothing pending costs one small read.
+    let no_crawl_running = !crate::index::crawl_running();
+    if error.is_none() && no_crawl_running && crate::index::fts_refresh_pending() {
+        if let Err(e) = crate::index::with_index(|_| Ok::<(), BiteError>(())) {
             error = Some(e.to_string());
         }
     }
@@ -767,6 +879,7 @@ fn tick() -> Tick {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             crawl_started_ms,
+            silent_failures: silent,
             detail: Value::Object(detail),
         },
         clean: error.is_none(),
@@ -783,41 +896,120 @@ enum DaemonLock {
 
 /// Take the single-instance lock `<data dir>/.daemon.lock`. The kernel
 /// drops it when the holder dies, so a crashed daemon leaves no stale
-/// lock behind. The holder writes its pid into the file first, so a
-/// second copy can name it.
+/// lock behind. Once it holds the lock, the holder writes its pid into
+/// the file, so a second copy can name it.
+///
+/// Only a plain file is locked: the open refuses to follow a symlink (the
+/// holder truncates the file and writes its pid into it, so a planted
+/// link must not aim that at something else), and anything but a plain
+/// file is refused. A lock another account left behind (one
+/// `sudo bite daemon run`) would keep every later run out for good, so
+/// it is replaced: the directory is this user's.
 fn take_daemon_lock() -> Result<DaemonLock, BiteError> {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = bite_core::config::data_dir().join(".daemon.lock");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| cli_error(format!("cannot create the data dir: {e}")))?;
+    let data_dir = bite_core::config::data_dir();
+    // Root over an account's data dir leaves root-owned files (this lock,
+    // the heartbeat) that the account's own daemon can never write.
+    // SAFETY: `geteuid` only reads the process's effective user id.
+    if unsafe { libc::geteuid() } == 0 && owned_by_someone_else(&data_dir) {
+        return Err(cli_error(format!(
+            "refusing to run as root over another account's data dir: {}",
+            data_dir.display()
+        )));
     }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| cli_error(format!("cannot open the daemon lock: {e}")))?;
-    if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-        let holder = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| text.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        return Ok(DaemonLock::HeldElsewhere(holder));
+    bite_core::fsops::ensure_private_dir(&data_dir)
+        .map_err(|e| cli_error(format!("cannot create the data dir: {e}")))?;
+    let path = data_dir.join(".daemon.lock");
+    let not_a_plain_file = || {
+        cli_error(format!(
+            "{} is not a plain file, so it cannot be the daemon lock",
+            path.display()
+        ))
+    };
+    let ours = std::process::id();
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+    };
+    let mut file = match open() {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied && owned_by_someone_else(&path) =>
+        {
+            std::fs::remove_file(&path).map_err(|e| {
+                cli_error(format!(
+                    "cannot replace the daemon lock another account left: {e}"
+                ))
+            })?;
+            open().map_err(|e| {
+                cli_error(format!(
+                    "cannot open the daemon lock {}: {e}",
+                    path.display()
+                ))
+            })?
+        }
+        Err(e) => {
+            return Err(cli_error(format!(
+                "cannot open the daemon lock {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if !file
+        .metadata()
+        .map_err(|e| cli_error(format!("cannot read the daemon lock: {e}")))?
+        .file_type()
+        .is_file()
+    {
+        return Err(not_a_plain_file());
+    }
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {}
+        // Held by a live daemon. Anything else (a filesystem without
+        // flock) is a failure to lock, not another daemon.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            // The pid in the file is the holder's only if that process is
+            // up: a crashed holder's pid stays there until the next one
+            // truncates the file.
+            let holder = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .filter(|pid| {
+                    // a real pid: pids run well past sixteen bits
+                    i32::try_from(*pid).is_ok() && *pid > 0 && crate::index::pid_alive(*pid as i32)
+                })
+                .unwrap_or(0);
+            return Ok(DaemonLock::HeldElsewhere(holder));
+        }
+        Err(e) => return Err(cli_error(format!("cannot lock the daemon lock: {e}"))),
     }
     // The lock is what matters; a holder that cannot write its pid still
     // holds it.
     if file.set_len(0).is_ok() {
         let _ = file.seek(SeekFrom::Start(0));
-        let _ = file.write_all(format!("{}\n", std::process::id()).as_bytes());
+        let _ = file.write_all(format!("{ours}\n").as_bytes());
         let _ = file.sync_all();
     }
     *DAEMON_LOCK.lock().unwrap() = Some(file);
     Ok(DaemonLock::Held)
+}
+
+/// Does a file at `path` belong to an account other than the one running?
+fn owned_by_someone_else(path: &std::path::Path) -> bool {
+    // SAFETY: `geteuid` only reads the process's effective user id.
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.uid() != euid)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1423,6 +1615,7 @@ mod tests {
             pid: 4242,
             version: "0.0.0-test".to_string(),
             crawl_started_ms: Some(4_000),
+            silent_failures: 0,
             detail,
         }
     }
@@ -1557,6 +1750,7 @@ mod tests {
         assert_eq!(v["version"], "0.0.0-test");
         assert_eq!(v["alive"], true);
         assert_eq!(v["crawl_started_ms"], 4_000);
+        assert_eq!(v["silent_failures"], 0);
         assert_eq!(v["detail"], serde_json::json!({ "crawl_pid": 9 }));
         // a clock that stepped back never shows a negative age
         assert_eq!(indexer_json(&b, false, 4_000)["age_ms"], 0);
@@ -1565,7 +1759,7 @@ mod tests {
         let mut bare = beat(Action::None, serde_json::Value::Null);
         bare.crawl_started_ms = None;
         let bare = indexer_json(&bare, false, 5_000);
-        assert_eq!(bare.as_object().unwrap().len(), 8);
+        assert_eq!(bare.as_object().unwrap().len(), 9);
         assert!(bare["crawl_started_ms"].is_null());
         assert!(bare["detail"].is_null());
     }
@@ -1763,9 +1957,10 @@ mod tests {
         assert!(!stopped());
     }
 
-    /// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or
-    /// SIGINT, also mid-tick, leaving no half-written heartbeat. What a
-    /// tick writes is read back as it was written.
+    /// int-ahed10#ac4: each tick writes a heartbeat in the data dir with
+    /// the tick time and its action. This pins the heartbeat's field set
+    /// and its JSON: what a tick writes is read back as it was written,
+    /// and a heartbeat from before a field existed still reads.
     #[test]
     fn heartbeat_round_trips_through_its_json() {
         let beat = Heartbeat {
@@ -1774,14 +1969,22 @@ mod tests {
             pid: 9,
             version: "1.2.3".to_string(),
             crawl_started_ms: Some(5),
+            silent_failures: 2,
             detail: serde_json::json!({ "crawl_pid": 11 }),
         };
         let text = serde_json::to_string(&beat).unwrap();
         assert_eq!(
             text,
-            "{\"last_tick_ms\":7,\"action\":\"spawned\",\"pid\":9,\"version\":\"1.2.3\",\"crawl_started_ms\":5,\"detail\":{\"crawl_pid\":11}}"
+            "{\"last_tick_ms\":7,\"action\":\"spawned\",\"pid\":9,\"version\":\"1.2.3\",\"crawl_started_ms\":5,\"silent_failures\":2,\"detail\":{\"crawl_pid\":11}}"
         );
         assert_eq!(serde_json::from_str::<Heartbeat>(&text).unwrap(), beat);
+        // a heartbeat from before the count existed still reads
+        let older: Heartbeat = serde_json::from_str(
+            "{\"last_tick_ms\":7,\"action\":\"none\",\"pid\":1,\"version\":\"0.5.0\",\"crawl_started_ms\":null}",
+        )
+        .unwrap();
+        assert_eq!(older.silent_failures, 0);
+        assert!(older.detail.is_null());
     }
 
     /// int-ahed10#ac2: with no crawler alive and the last completed crawl
@@ -1831,5 +2034,68 @@ mod tests {
         assert_eq!(seen.failures, 3);
         assert_eq!(seen.updated_at_ms, Some(stamp));
         assert_eq!(seen.last_completed_ms, Some(stamp - 10_000));
+    }
+
+    /// What a tick concludes about the last crawl a daemon started, at the
+    /// granularity the worker writes: whole seconds. A crawl that fails
+    /// inside the same second it started wrote its ending, and must not
+    /// be counted again as silent.
+    #[test]
+    fn the_last_start_is_judged_at_the_workers_granularity() {
+        // A tick started a crawl at .761 past the second.
+        let start = 1_796_687_702_761_u64;
+        let second = 1_796_687_702_000_u64;
+        let seen = |state: &str, updated_at_ms: Option<u64>| Seen {
+            state: state.to_string(),
+            bulk: false,
+            terminal: matches!(state, "done" | "failed" | "cancelled"),
+            last_completed_ms: None,
+            updated_at_ms,
+            failures: 0,
+        };
+        // failed 200 ms after the start, in the same second: its own
+        // counter has it
+        assert_eq!(
+            account_last_start(&seen("failed", Some(second)), false, Some(start), false),
+            LastStart::EndedBadly
+        );
+        // done in the same second: the streak is over
+        assert_eq!(
+            account_last_start(&seen("done", Some(second)), false, Some(start), false),
+            LastStart::EndedWell
+        );
+        // still going, whatever the state says
+        assert_eq!(
+            account_last_start(&seen("running", Some(second)), true, Some(start), false),
+            LastStart::Running
+        );
+        // the previous crawl's ending, from the second before: this crawl
+        // left nothing behind
+        assert_eq!(
+            account_last_start(
+                &seen("failed", Some(second - 1000)),
+                false,
+                Some(start),
+                false
+            ),
+            LastStart::Silent
+        );
+        assert_eq!(
+            account_last_start(
+                &seen("failed", Some(second - 1000)),
+                false,
+                Some(start),
+                true
+            ),
+            LastStart::SilentCounted
+        );
+        assert_eq!(
+            account_last_start(&seen("never_run", None), false, Some(start), false),
+            LastStart::Silent
+        );
+        assert_eq!(
+            account_last_start(&seen("running", None), false, None, false),
+            LastStart::None
+        );
     }
 }
