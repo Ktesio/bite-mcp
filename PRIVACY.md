@@ -41,6 +41,11 @@ with your data. bite itself adds no network hop; choose agents you trust.
 - Every permission is granted through macOS's own TCC prompts and can be
   reviewed or revoked at any time in **System Settings → Privacy & Security**
   (and Full Disk Access). Revoking takes effect immediately.
+- `bite index status` (the `index_status` tool) tells whoever calls it what
+  is indexed and what is missing: row counts, when each source last synced,
+  why one did not, the indexer's state and one hint. It names no mailbox,
+  sender, subject or local path; what a worker or the OS wrote in an error
+  has anything that names a file replaced by `<path>` before it is shown.
 - `bite doctor`'s status checks show, without triggering any prompt, which
   permissions are granted, pending, or denied. Once the crawl worker is
   installed, `bite doctor` also live-probes crawler Mail automation — that
