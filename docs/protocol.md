@@ -378,9 +378,10 @@ request leaves `{mail, Junk}` recorded and reports 0 together with the
 recorded list. Afterwards the scope is no longer skipped at ingest, but
 rows already crawled do not return on their own (the delta watermark has
 moved past them): the next `full: true` crawl imports them, started with
-`bite index rebuild --full`. Not a `--mailbox <name>` rebuild: a crawl
-filtered to one mailbox still stamps the global mail watermark, and the
-next delta crawl would then skip older mail in every other mailbox.
+`bite index rebuild --full`. A `bite index rebuild --full --mailbox <name>`
+re-imports them too when the lifted scope is one mailbox: a crawl filtered
+to one mailbox keeps the global mail watermark where it was, so the other
+mailboxes' next delta crawl is unaffected.
 Lifting the exact identity does not lift a wider recorded scope: ingest
 skips a row when any recorded scope matches it, so lifting `{mail, Junk}`
 while `{mail}` stays recorded re-imports nothing — when that is the case
@@ -466,4 +467,5 @@ Skipped mailboxes are not persisted per-mailbox: the reason lives transiently
 in `window` and `skipped` is a cumulative count, so zero-yield mailboxes are
 retried every job (a skip is not a job failure — the walk moves on). To
 re-index one deliberately, run a targeted rebuild with a mailbox filter
-(`bite index rebuild --mailbox <name>`).
+(`bite index rebuild --mailbox <name>`); it keeps the global mail watermark,
+so the other mailboxes' next delta crawl starts where it would have anyway.
