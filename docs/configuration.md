@@ -227,8 +227,8 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
   and left `waiting_mail` is history, not a crawl that is waiting.
 - **`coverage`** lists each source, Mail, Calendar, Reminders, Contacts,
   Notes and Messages, with its row count, whether it is `synced` and, when
-  it is not, one `reason`: `needs_permission`, `app_not_running`,
-  `never_crawled`, `waiting_mail`, `crawl_failed`, `timeout`, `stale` and
+  it is not, one `reason`: `needs_permission`, `never_crawled`,
+  `waiting_mail`, `crawl_failed`, `timeout`, `stale` and
   the others the protocol page lists. Mail also shows its newest and oldest
   indexed time against the 365-day horizon and the age of its watermark.
   `coverage.complete` is true only when every source is synced and the Mail
@@ -238,7 +238,7 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
   no daemon, the login item's own word) and, under `next`, what it does
   from here and when: `crawl` at a time, `watch` a crawl that is alive,
   or `wait` for a person.
-- **`hint`** is there whenever a person is needed or a wait needs
-  explaining, and names the command: `bite daemon install`,
+- **`hint`** names the first thing a person can fix, with the command,
+  and is absent when nothing is left to fix: `bite daemon install`,
   `bite doctor --fix` for a permission, `bite index rebuild --full` for a
   failed crawl. With the index complete and current there is no `hint`.

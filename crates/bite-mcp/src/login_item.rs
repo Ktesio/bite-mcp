@@ -1043,10 +1043,11 @@ pub fn agent_state(
 }
 
 /// Whether the daemon that is alive was run by hand: its heartbeat says
-/// launchd did not start it. False with none alive. The one rule behind
+/// launchd did not start it. False with none alive, and with a heartbeat
+/// that does not say (written before the field existed). The one rule behind
 /// `by_hand` in `bite daemon status`, `bite doctor` and `bite index status`.
 pub fn run_by_hand(alive: bool, beat: Option<&Heartbeat>) -> bool {
-    alive && beat.is_some_and(|beat| !beat.by_launchd)
+    alive && beat.is_some_and(|beat| beat.by_launchd == Some(false))
 }
 
 /// The status from what was read. Pure; the caller reads and probes.
@@ -1301,7 +1302,7 @@ mod tests {
             crawl_started_ms: None,
             silent_failures: 0,
             detail: serde_json::Value::Null,
-            by_launchd: true,
+            by_launchd: Some(true),
         };
         let plist = Some("/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string());
         let status = |installed, age, beat: Option<&Heartbeat>, alive| {
@@ -1346,7 +1347,7 @@ mod tests {
         assert_eq!(status(true, Some(60_000), None, false), not_running);
         // A daemon by hand, under no agent.
         let by_hand = Heartbeat {
-            by_launchd: false,
+            by_launchd: Some(false),
             ..beat.clone()
         };
         assert_eq!(
@@ -1384,7 +1385,7 @@ mod tests {
     /// hand is a problem too; under no agent it stays a warning.
     #[test]
     fn a_daemon_by_hand_under_a_registered_agent_is_a_problem() {
-        let beat = |by_launchd| Heartbeat {
+        let beat = |by_launchd: bool| Heartbeat {
             last_tick_ms: 7,
             action: Action::None,
             pid: 4242,
@@ -1392,7 +1393,7 @@ mod tests {
             crawl_started_ms: None,
             silent_failures: 0,
             detail: serde_json::Value::Null,
-            by_launchd,
+            by_launchd: Some(by_launchd),
         };
         let status = |installed, by_launchd| {
             agent_status_from(
@@ -1414,6 +1415,16 @@ mod tests {
         // None alive: nothing is by hand, whatever the heartbeat says.
         assert!(!run_by_hand(false, Some(&beat(false))));
         assert!(!run_by_hand(true, None));
+        // A heartbeat written before the field says nothing of who started
+        // the daemon, and a healthy install is not named as run by hand.
+        let unsaid = Heartbeat {
+            by_launchd: None,
+            ..beat(true)
+        };
+        assert!(!run_by_hand(true, Some(&unsaid)));
+        assert!(
+            !agent_status_from(true, None, true, Some(60_000), Some(&unsaid), true).is_problem()
+        );
     }
 
     #[test]

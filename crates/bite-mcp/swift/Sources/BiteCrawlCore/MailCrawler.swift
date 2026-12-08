@@ -299,7 +299,7 @@ public enum MailCrawler {
         let tmp = staging.appendingPathComponent("\(jobID)-\(seq).\(ProcessInfo.processInfo.globallyUniqueString).tmp")
         guard FileManager.default.createFile(atPath: tmp.path, contents: data,
                                              attributes: [.posixPermissions: 0o600]) else {
-            lastError = "cannot create batch tmp \(tmp.path)"
+            lastError = "cannot create batch tmp \(tmp.lastPathComponent)"
             return false
         }
         return atomicReplace(tmp: tmp, dst: path)

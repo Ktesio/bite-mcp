@@ -824,10 +824,9 @@ fn a_dead_crawl_reads_as_idle_with_its_leftover_as_history() {
         last["age_ms"].as_u64().unwrap_or(0) >= eleven_days.as_millis() as u64,
         "the leftover says how old it is: {status}"
     );
-    assert!(
-        !status.to_string().contains("\"attempt\""),
-        "nothing of it reads as current: {status}"
-    );
+    // Nothing of it reads as the present: the crawl says idle and nothing more.
+    let crawl = status["crawl"].as_object().expect("crawl");
+    assert_eq!(crawl.len(), 2, "alive and state, nothing else: {status}");
 }
 
 /// int-6e1r07#ac1: a crawl that is alive is the present: `crawl` carries
@@ -843,7 +842,14 @@ fn a_live_crawl_reads_as_running() {
 
     let status = home.status();
     assert_eq!(status["crawl"]["alive"], true, "status: {status}");
-    assert_ne!(status["crawl"]["state"], "idle", "status: {status}");
+    // A crawl that is alive and has written nothing yet reads as running; one
+    // that has written reads as the state it wrote.
+    assert!(
+        ["running", "waiting_mail"]
+            .iter()
+            .any(|word| status["crawl"]["state"] == *word),
+        "status: {status}"
+    );
     assert!(status.get("last_crawl").is_none(), "status: {status}");
     home.end_the_crawl();
 }

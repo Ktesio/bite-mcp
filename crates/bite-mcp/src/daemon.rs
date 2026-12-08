@@ -192,6 +192,9 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
         if !elapsed(input.now_ms, counted_from, backoff) {
             hold(counted_from.unwrap_or(0) + backoff, Gate::Backoff);
         }
+        // Past the backoff a crawl starts: the watermark is for crawls that
+        // are not failing, and a failing one has no watermark to wait for.
+        return due(held);
     }
     if let Some(at_ms) = watermark_due_at(input.now_ms, input.last_completed_ms) {
         hold(at_ms, Gate::Watermark);
@@ -288,9 +291,12 @@ pub struct Heartbeat {
     /// Whether launchd started this daemon. A daemon someone runs by hand
     /// under a registered login item makes launchd's copy give way every
     /// few seconds, which the status and the doctor name (dec-q12mp5).
-    /// Missing in a heartbeat written before this field, so false there.
-    #[serde(default)]
-    pub by_launchd: bool,
+    /// Missing in a heartbeat written before this field, which is unknown,
+    /// not "by hand": a daemon from before an upgrade may well be
+    /// launchd's, and naming it as run by hand would send a person to
+    /// uninstall a healthy install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_launchd: Option<bool>,
 }
 
 /// Whether launchd started this daemon, read once when it starts (see
@@ -402,9 +408,28 @@ fn write_heartbeat_to(path: &std::path::Path, beat: &Heartbeat) -> std::io::Resu
     bite_core::fsops::write_private(path, &serde_json::to_vec(beat)?)
 }
 
+/// The most a state file bite itself writes can be: a crawl state or a
+/// heartbeat is a few hundred bytes.
+const STATE_FILE_MAX_BYTES: u64 = 1 << 20;
+
+/// Read a small state file: a plain file, not a link, of a sane size.
+/// Anything else (a link to a device or a pipe, a file someone filled) is
+/// an `InvalidData` error and is read no further, so a status that reads
+/// it cannot block or spend the memory.
+pub fn read_state_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > STATE_FILE_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a plain state file of a sane size",
+        ));
+    }
+    std::fs::read(path)
+}
+
 /// The heartbeat at `path`, when there is a readable one.
 pub fn read_heartbeat(path: &std::path::Path) -> Option<Heartbeat> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_slice(&read_state_file(path).ok()?).ok()
 }
 
 /// The crawl-start stamp a daemon may inherit from `beat`. One the clock
@@ -908,7 +933,7 @@ impl Seen {
 /// cannot be read or parsed, or with no string `state`, is `unknown`,
 /// which is not the same thing: only the first may start a crawl.
 fn read_crawl_state_from(data: &std::path::Path) -> Seen {
-    let text = match std::fs::read(data.join("crawl-state.json")) {
+    let text = match read_state_file(&data.join("crawl-state.json")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return seen_from_state(None),
         Err(_) => return Seen::unknown(),
@@ -1209,7 +1234,7 @@ fn tick() -> Tick {
             crawl_started_ms,
             silent_failures: silent,
             detail: Value::Object(detail),
-            by_launchd: BY_LAUNCHD.load(Ordering::SeqCst),
+            by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
         },
         clean: error.is_none(),
         stopped_early,
@@ -1350,7 +1375,7 @@ fn step_aside(path: &std::path::Path, count: u64) -> Value {
                 "count": count,
             },
         }),
-        by_launchd: BY_LAUNCHD.load(Ordering::SeqCst),
+        by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
     };
     if let Err(e) = write_heartbeat(&beat) {
         // The reason to go stands whatever this says.
@@ -2309,13 +2334,22 @@ mod tests {
             )),
             Now
         );
-        // the backoff and the watermark both hold: the later one
+        // a failing crawl is held by its backoff and nothing after it: the
+        // watermark is for crawls that are not failing, as `decide` always
+        // had it, so a fresh one neither adds a hold nor lifts the backoff
         failing.crawl_state = "failed";
         failing.last_completed_ms = Some(now - 60 * SECOND);
         assert_eq!(
             crawl_due_at(&failing),
-            at(now - 60 * SECOND + interval, Gate::Watermark)
+            at(now - 1_000 * SECOND + 2 * interval, Gate::Backoff)
         );
+        failing.updated_at_ms = Some(now - 3_000 * SECOND);
+        assert_eq!(
+            crawl_due_at(&failing),
+            Now,
+            "past the backoff a failing crawl starts, a fresh watermark or not"
+        );
+        failing.updated_at_ms = Some(now - 1_000 * SECOND);
         failing.last_completed_ms = Some(now - 1_000 * SECOND);
         assert_eq!(
             crawl_due_at(&failing),
@@ -2430,6 +2464,43 @@ mod tests {
         }
     }
 
+    /// A state file that is a link, a directory or far larger than bite
+    /// writes it is not read.
+    #[test]
+    fn a_state_file_must_be_a_plain_file_of_a_sane_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.json");
+        std::fs::write(&plain, b"{}").unwrap();
+        assert_eq!(read_state_file(&plain).unwrap(), b"{}");
+        assert_eq!(
+            read_state_file(&dir.path().join("missing.json"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        assert_eq!(
+            read_state_file(&link).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_state_file(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b' '; STATE_FILE_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_state_file(&big).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        // so a heartbeat that is a link reads as none
+        let whole = serde_json::to_vec(&beat(Action::None, serde_json::Value::Null)).unwrap();
+        std::fs::write(&plain, whole).unwrap();
+        assert!(read_heartbeat(&plain).is_some());
+        assert!(read_heartbeat(&link).is_none());
+    }
+
     /// int-6e1r07#ac4 (dec-q12mp5): the heartbeat says whether launchd
     /// started the daemon. launchd is the parent, or named the process as
     /// the agent's service; a name inherited from the app that started a
@@ -2452,11 +2523,15 @@ mod tests {
         assert!(!started_by_launchd_from(36719, None));
         // the field is written with the heartbeat and read back
         let mut beat = beat(Action::None, serde_json::Value::Null);
-        assert!(!beat.by_launchd);
-        beat.by_launchd = true;
+        beat.by_launchd = None;
+        assert_eq!(beat.by_launchd, None);
+        beat.by_launchd = Some(true);
         let text = serde_json::to_string(&beat).unwrap();
         assert!(text.ends_with(",\"by_launchd\":true}"), "{text}");
-        assert!(serde_json::from_str::<Heartbeat>(&text).unwrap().by_launchd);
+        assert_eq!(
+            serde_json::from_str::<Heartbeat>(&text).unwrap().by_launchd,
+            Some(true)
+        );
     }
 
     #[test]
@@ -2489,7 +2564,7 @@ mod tests {
             crawl_started_ms: Some(4_000),
             silent_failures: 0,
             detail,
-            by_launchd: false,
+            by_launchd: Some(false),
         }
     }
 
@@ -2894,7 +2969,7 @@ mod tests {
             crawl_started_ms: Some(5),
             silent_failures: 2,
             detail: serde_json::json!({ "crawl_pid": 11 }),
-            by_launchd: true,
+            by_launchd: Some(true),
         };
         let text = serde_json::to_string(&beat).unwrap();
         assert_eq!(
@@ -2909,9 +2984,12 @@ mod tests {
         .unwrap();
         assert_eq!(older.silent_failures, 0);
         assert!(older.detail.is_null());
-        // a heartbeat from before the field existed reads as one launchd
-        // did not start: by hand is the safe way to be wrong
-        assert!(!older.by_launchd);
+        // a heartbeat from before the field existed does not say who
+        // started the daemon: unknown, and not written back as a guess
+        assert_eq!(older.by_launchd, None);
+        assert!(!serde_json::to_string(&older)
+            .unwrap()
+            .contains("by_launchd"));
     }
 
     /// int-ahed10#ac2: with no crawler alive and the last completed crawl

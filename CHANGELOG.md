@@ -19,7 +19,7 @@ it can ship.
   days no longer shows as `waiting_mail`, attempt 272. `coverage` lists
   Mail, Calendar, Reminders, Contacts, Notes and Messages with their rows,
   whether each is synced and, when not, why (`needs_permission`,
-  `app_not_running`, `never_crawled`, and the others docs/protocol.md
+  `stale`, `never_crawled`, and the others docs/protocol.md
   lists); Mail also carries its watermark and its indexed span against the
   365-day horizon, and `coverage.complete` is true only when every source
   is synced and the Mail watermark is within the refresh interval.

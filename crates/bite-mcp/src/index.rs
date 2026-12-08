@@ -640,7 +640,7 @@ fn app_name(source: &str) -> &'static str {
 /// A tick is told the first from the second, and so is the status.
 fn crawl_state_file() -> Option<Value> {
     let path = bite_core::config::data_dir().join("crawl-state.json");
-    match std::fs::read(&path) {
+    match crate::daemon::read_state_file(&path) {
         Ok(text) => {
             Some(serde_json::from_slice(&text).unwrap_or_else(|_| json!({ "state": "unknown" })))
         }
@@ -757,7 +757,11 @@ fn status_json(parts: StatusParts<'_>) -> Value {
     // background failures are only visible here — the auto-ingest / FTS
     // paths never fail the tool call that carried them
     if !parts.last_errors.is_empty() {
-        base["last_errors"] = json!(parts.last_errors);
+        base["last_errors"] = json!(parts
+            .last_errors
+            .iter()
+            .map(|error| scrub(error, 240))
+            .collect::<Vec<_>>());
     }
     base
 }
@@ -800,16 +804,23 @@ fn crawl_state_name(file: Option<&Value>) -> &str {
 /// What a crawl state file says of one crawl, under `crawl` while a worker
 /// is alive and under `last_crawl` when it is what a dead one left. Every
 /// key is always there.
-fn crawl_detail(file: Option<&Value>, state: &str, age_ms: Option<u64>) -> Value {
+fn crawl_detail(file: Option<&Value>, state: &str, age_ms: Option<u64>, bulk: bool) -> Value {
     let field = |key: &str| {
         file.and_then(|file| file.get(key))
             .cloned()
             .unwrap_or(Value::Null)
     };
+    // The window is the worker's diagnostic label and reaches every client:
+    // it is cut and stripped of anything that names a local path, and a
+    // bulk job's, which can name a mailbox and an account, is not shown.
+    let window = match field("window") {
+        Value::String(text) if !bulk => json!(scrub(&text, 240)),
+        _ => Value::Null,
+    };
     json!({
         "state": state,
         "job_id": field("job_id"),
-        "window": field("window"),
+        "window": window,
         "updated_at": field("updated_at"),
         "age_ms": age_ms,
         "failures": field("failures"),
@@ -832,6 +843,7 @@ fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Op
                 Some(file),
                 crawl_state_name(Some(file)),
                 seen.updated_at_ms.map(|at| parts.now_ms.saturating_sub(at)),
+                seen.bulk,
             )
         });
         return (json!({ "alive": false, "state": "idle" }), last);
@@ -847,7 +859,13 @@ fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Op
     } else {
         None
     };
-    let mut crawl = crawl_detail(file, state, age_ms);
+    // A state the live worker has not written yet is the previous crawl's:
+    // none of its fields is the present either (int-6e1r07#ac1).
+    let mut crawl = if is_live_crawl_state(name) {
+        crawl_detail(file, state, age_ms, seen.bulk)
+    } else {
+        crawl_detail(None, state, age_ms, false)
+    };
     crawl["alive"] = json!(true);
     (crawl, None)
 }
@@ -876,7 +894,11 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
     let mut coverage = serde_json::Map::new();
     coverage.insert("mail".to_string(), mail);
     for source in &SOURCES[1..] {
-        let reason = mirror_reason(record.and_then(|record| record.get(*source)), parts.alive);
+        let reason = mirror_reason(
+            record.and_then(|record| record.get(*source)),
+            parts.alive,
+            parts.now_ms,
+        );
         complete &= reason.is_none();
         coverage.insert(
             source.to_string(),
@@ -937,22 +959,36 @@ fn mail_coverage(
 /// `mirrors` record: `None` when it is synced. No entry is `never_crawled`.
 /// A `pending` entry belongs to a pass: one that is alive has not reached
 /// the mirror yet, and one that is dead ended before it (`not_reached`).
-/// Any other reason is the mirror's own word, passed through as written,
-/// so a reason this build does not know still reaches the reader.
-fn mirror_reason(entry: Option<&Value>, crawl_alive: bool) -> Option<String> {
+/// A synced entry with no crawl alive is `stale` once it is older than
+/// the refresh interval, the way Mail's watermark is: a mirror nobody has
+/// synced for days is not current. Any other reason is the mirror's own
+/// word, passed through when it is a plain token (lowercase letters and
+/// underscores, at most 32), so a reason this build does not know still
+/// reaches the reader, and anything else reads `unknown`.
+fn mirror_reason(entry: Option<&Value>, crawl_alive: bool, now_ms: u64) -> Option<String> {
     let Some(entry) = entry else {
         return Some("never_crawled".to_string());
     };
     if entry.get("synced").and_then(Value::as_bool) == Some(true) {
-        return None;
+        let at_ms = entry.get("at_ms").and_then(Value::as_u64);
+        let old = at_ms.is_some_and(|at| {
+            now_ms.saturating_sub(at) > crate::daemon::CRAWL_DUE_MS && at <= now_ms
+        });
+        return (!crawl_alive && old).then(|| "stale".to_string());
     }
     match entry.get("reason").and_then(Value::as_str) {
         Some(reason) if !reason.is_empty() => Some(match (reason, crawl_alive) {
             ("pending", false) => "not_reached".to_string(),
-            _ => reason.to_string(),
+            (reason, _) if is_reason_token(reason) => reason.to_string(),
+            _ => "unknown".to_string(),
         }),
         _ => Some("never_crawled".to_string()),
     }
+}
+
+/// A reason a mirror may name: `[a-z_]{1,32}`.
+fn is_reason_token(reason: &str) -> bool {
+    (1..=32).contains(&reason.len()) && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// The heartbeat's fields for `indexer` when no tick ever wrote one: all
@@ -991,6 +1027,10 @@ fn indexer_status_json(parts: &StatusParts<'_>, input: &crate::daemon::TickInput
     let tick_failed = beat
         .and_then(|beat| beat.detail.get("error"))
         .is_some_and(|error| !error.is_null());
+    if let Some(Value::String(error)) = indexer.pointer("/detail/error") {
+        let error = scrub(error, 240);
+        indexer["detail"]["error"] = json!(error);
+    }
     indexer["installed"] = json!(agent.installed);
     indexer["by_hand"] = json!(crate::login_item::run_by_hand(agent.alive, beat));
     indexer["state"] = match agent.state {
@@ -1006,6 +1046,26 @@ fn indexer_status_json(parts: &StatusParts<'_>, input: &crate::daemon::TickInput
         crate::daemon::nothing_scheduled()
     };
     indexer
+}
+
+/// Text from a worker, a store or an OS error, made fit for every client
+/// that reads the status: each word that names a file (it starts with `/`
+/// or `~`, or holds two slashes) reads `<path>`, whitespace runs become
+/// one space, and the whole is cut to `max` characters. A path with a space
+/// in it (`Application Support`) falls apart into words, each of which
+/// holds a slash or is harmless.
+fn scrub(text: &str, max: usize) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        let bare =
+            word.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '`' | ',' | ';'));
+        let path = bare.starts_with('/') || bare.starts_with('~') || bare.matches('/').count() >= 2;
+        let word = if path { "<path>" } else { word };
+        if word != "<path>" || words.last() != Some(&"<path>") {
+            words.push(word);
+        }
+    }
+    clip(&words.join(" "), max)
 }
 
 /// A reason as the worker wrote it, cut to `max` characters with an
@@ -1119,15 +1179,33 @@ fn status_hint(
                 .to_string(),
         );
     }
-    if let Some(error) = parts
-        .beat
-        .as_ref()
-        .and_then(|beat| beat.detail.get("error"))
-        .and_then(Value::as_str)
-    {
-        return Some(format!(
-            "the indexer's last tick could not do what it decided: {error}"
-        ));
+    // A crawl left `blocked` waits for a person, whatever blocked it.
+    if !parts.alive && seen.state == "blocked" {
+        return Some(
+            "the last crawl is blocked until a person acts: `bite doctor` says what, and \
+             `bite doctor --fix` opens the settings pane; then `bite index rebuild --full` \
+             starts a crawl now"
+                .to_string(),
+        );
+    }
+    // The daemon that is alive could not do what it decided. A daemon that
+    // is gone has its last words in the heartbeat, which are history.
+    if agent.alive {
+        if let Some(error) = parts
+            .beat
+            .as_ref()
+            .and_then(|beat| beat.detail.get("error"))
+            .filter(|error| !error.is_null())
+        {
+            let error = match error {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            return Some(format!(
+                "the indexer's last tick could not do what it decided: {}",
+                scrub(&error, 160)
+            ));
+        }
     }
     // A bulk job shares the crawl state's writer, and its failure is not a
     // crawl's.
@@ -1146,6 +1224,13 @@ fn status_hint(
              (`indexer.next` says until when): `bite index rebuild --full` starts one now",
             input.failures
         ));
+    }
+    // Whatever else blocks the indexer still needs a person, and says so.
+    if out["indexer"]["state"] == "blocked" {
+        return Some(
+            "the indexer is blocked and needs a person: `bite doctor` says what is missing"
+                .to_string(),
+        );
     }
     // What waits for the index.
     if parts.staged > 0 {
@@ -3556,21 +3641,27 @@ mod tests {
     /// state's `mirrors` record.
     #[test]
     fn mirrors_record_gives_each_mirror_its_reason() {
-        let synced = json!({ "synced": true, "reason": null, "at_ms": 1, "rows": 3 });
-        let pending = json!({ "synced": false, "reason": "pending", "at_ms": 1, "rows": null });
+        const NOW: u64 = 1_800_000_000_000;
+        let synced = json!({ "synced": true, "reason": null, "at_ms": NOW - 60_000, "rows": 3 });
+        let pending =
+            json!({ "synced": false, "reason": "pending", "at_ms": NOW - 60_000, "rows": null });
         // synced, whatever its reason says
         assert_eq!(
-            mirror_reason(Some(&json!({ "synced": true, "reason": "pending" })), false),
+            mirror_reason(
+                Some(&json!({ "synced": true, "reason": "pending" })),
+                false,
+                NOW
+            ),
             None
         );
-        assert_eq!(mirror_reason(Some(&synced), true), None);
+        assert_eq!(mirror_reason(Some(&synced), true, NOW), None);
         // pending: a live pass has not reached it, a dead one ended before it
         assert_eq!(
-            mirror_reason(Some(&pending), true).as_deref(),
+            mirror_reason(Some(&pending), true, NOW).as_deref(),
             Some("pending")
         );
         assert_eq!(
-            mirror_reason(Some(&pending), false).as_deref(),
+            mirror_reason(Some(&pending), false, NOW).as_deref(),
             Some("not_reached")
         );
         // the mirror's own word, as written
@@ -3580,24 +3671,59 @@ mod tests {
             "read_failed",
             "write_failed",
             "full_disk_access",
-            "a word this build does not know",
         ] {
             let entry = json!({ "synced": false, "reason": reason });
-            assert_eq!(mirror_reason(Some(&entry), false).as_deref(), Some(reason));
-            assert_eq!(mirror_reason(Some(&entry), true).as_deref(), Some(reason));
+            assert_eq!(
+                mirror_reason(Some(&entry), false, NOW).as_deref(),
+                Some(reason)
+            );
+            assert_eq!(
+                mirror_reason(Some(&entry), true, NOW).as_deref(),
+                Some(reason)
+            );
         }
+        // a word that is not a plain token is not passed on: it could be
+        // anything a file says, and reaches every client
+        for word in [
+            "a word this build does not know",
+            "/Users/x/Library/Application Support/bite/x",
+            "UPPER",
+            "this_one_is_far_too_long_to_be_a_reason_token",
+        ] {
+            let entry = json!({ "synced": false, "reason": word });
+            assert_eq!(
+                mirror_reason(Some(&entry), false, NOW).as_deref(),
+                Some("unknown"),
+                "{word}"
+            );
+        }
+        // a mirror synced days ago, with no crawl alive, is not current
+        // (the way Mail's watermark is not); one a crawl is working on is
+        let old =
+            json!({ "synced": true, "reason": null, "at_ms": NOW - 3 * 86_400_000, "rows": 3 });
+        assert_eq!(
+            mirror_reason(Some(&old), false, NOW).as_deref(),
+            Some("stale")
+        );
+        assert_eq!(mirror_reason(Some(&old), true, NOW), None);
+        // inside the interval, and one stamped ahead of the clock, it is synced
+        let ahead = json!({ "synced": true, "reason": null, "at_ms": NOW + 60_000, "rows": 3 });
+        assert_eq!(mirror_reason(Some(&ahead), false, NOW), None);
         // no entry, or one that is not an entry: never crawled as far as the status can tell
-        assert_eq!(mirror_reason(None, false).as_deref(), Some("never_crawled"));
         assert_eq!(
-            mirror_reason(Some(&json!({ "synced": false })), false).as_deref(),
+            mirror_reason(None, false, NOW).as_deref(),
             Some("never_crawled")
         );
         assert_eq!(
-            mirror_reason(Some(&json!("synced")), false).as_deref(),
+            mirror_reason(Some(&json!({ "synced": false })), false, NOW).as_deref(),
             Some("never_crawled")
         );
         assert_eq!(
-            mirror_reason(Some(&json!({ "synced": false, "reason": "" })), false).as_deref(),
+            mirror_reason(Some(&json!("synced")), false, NOW).as_deref(),
+            Some("never_crawled")
+        );
+        assert_eq!(
+            mirror_reason(Some(&json!({ "synced": false, "reason": "" })), false, NOW).as_deref(),
             Some("never_crawled")
         );
     }
@@ -4203,7 +4329,7 @@ mod tests {
                 crawl_started_ms: None,
                 silent_failures: 0,
                 detail: json!({}),
-                by_launchd,
+                by_launchd: Some(by_launchd),
             }
         }
 
@@ -4221,7 +4347,7 @@ mod tests {
             json!({
                 "synced": synced,
                 "reason": reason,
-                "at_ms": 1,
+                "at_ms": NOW - MINUTE,
                 "rows": if synced { json!(3) } else { Value::Null },
             })
         }
@@ -4452,7 +4578,18 @@ mod tests {
             let v = s.status();
             assert_eq!(v["crawl"]["state"], "running");
             assert!(v["crawl"]["age_ms"].is_null(), "{v}");
-            assert_eq!(v["crawl"]["job_id"], "crawl-1");
+            // none of the leftover is the present: not its job, window,
+            // counters or failures
+            for key in [
+                "job_id",
+                "window",
+                "updated_at",
+                "failures",
+                "processed",
+                "found",
+            ] {
+                assert!(v["crawl"][key].is_null(), "{key}: {v}");
+            }
             assert!(v.get("last_crawl").is_none());
 
             // a mirror's skip leaves its label in the file for a moment: still
@@ -5144,6 +5281,133 @@ mod tests {
 
         /// `last_errors` surfaces exactly when non-empty; the rest of the
         /// payload is unchanged by it.
+        /// Whatever a worker, the store or the OS wrote into a file or an
+        /// error reaches every client that reads the status, so nothing that
+        /// names a local path or a mailbox does: `window`, the hint, the tick's
+        /// error and `last_errors` are all stripped.
+        #[test]
+        fn what_the_status_prints_names_no_local_path() {
+            let leak = "cannot create batch tmp /Users/me/Library/Application Support/bite/crawl-1-3.x.tmp";
+            let mut file = done(NOW - 20 * MINUTE);
+            file["state"] = json!("failed");
+            file["window"] = json!(format!("mirror batch write failed — {leak}"));
+            file["failures"] = json!(1);
+            let mut s = Situation::new(Some(file));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            let v = s.status();
+            let text = v.to_string();
+            assert!(!text.contains("/Users"), "{text}");
+            assert!(!text.contains("Library"), "{text}");
+            assert!(!text.contains("Application"), "{text}");
+            assert!(
+                v["last_crawl"]["window"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<path>"),
+                "the window is kept, with the path gone: {v}"
+            );
+            assert!(
+                v["hint"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("the last crawl failed ("),
+                "{v}"
+            );
+
+            // the tick's error, in the heartbeat and in the hint
+            s.file = Some(done(NOW - 20 * MINUTE));
+            s.beat.as_mut().unwrap().detail =
+                json!({ "error": format!("index: unable to open {leak}") });
+            let v = s.status();
+            let text = v.to_string();
+            assert!(
+                !text.contains("/Users") && !text.contains("Library"),
+                "{text}"
+            );
+            assert!(
+                v["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not do what it decided: index: unable to open"),
+                "{v}"
+            );
+            // an error that is not a string is still a thing a person must see
+            s.beat.as_mut().unwrap().detail = json!({ "error": { "code": 5 } });
+            assert!(
+                s.status()["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not do what it decided"),
+                "{}",
+                s.status()
+            );
+            // a daemon that is gone has only history in its heartbeat
+            s.agent = agent(State::Starting, false, 0);
+            assert!(
+                !s.status()
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .contains("last tick"),
+                "{}",
+                s.status()
+            );
+
+            // background failures
+            s.last_errors = vec![format!("auto-ingest: {leak}")];
+            let v = s.status();
+            assert!(!v["last_errors"].to_string().contains("/Users"), "{v}");
+
+            // a bulk job's window can name a mailbox and an account
+            let mut bulk = done(NOW - 20 * MINUTE);
+            bulk["job_id"] = json!("bulk-1");
+            bulk["window"] = json!("'Receipts' in 'me@example.com'");
+            let v = Situation::new(Some(bulk)).status();
+            assert!(v["last_crawl"]["window"].is_null(), "{v}");
+        }
+
+        /// The indexer is blocked only when a person has something to do,
+        /// and the hint says what: whatever blocked it.
+        #[test]
+        fn a_blocked_indexer_always_has_a_hint() {
+            let mut file = done(NOW - 20 * MINUTE);
+            file["state"] = json!("blocked");
+            let mut s = Situation::new(Some(file));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            let v = s.status();
+            assert_eq!(v["indexer"]["state"], "blocked", "{v}");
+            let hint = v["hint"].as_str().expect("a hint");
+            assert!(
+                hint.contains("`bite doctor --fix`")
+                    && hint.contains("`bite index rebuild --full`"),
+                "{hint}"
+            );
+        }
+
+        /// Text from files is cut down to words that name no file.
+        #[test]
+        fn scrub_replaces_every_word_that_names_a_file_and_cuts_the_rest() {
+            assert_eq!(scrub("plain words stay", 80), "plain words stay");
+            assert_eq!(scrub("and/or a/b stay", 80), "and/or a/b stay");
+            assert_eq!(
+                scrub(
+                    "open '/Users/x/Library/Application Support/bite/index' failed",
+                    80
+                ),
+                "open <path> failed"
+            );
+            assert_eq!(
+                scrub("see ~/Library/x and /tmp/y", 80),
+                "see <path> and <path>"
+            );
+            assert_eq!(scrub("  a \n\t b  ", 80), "a b");
+            let long = scrub(&"word ".repeat(100), 20);
+            assert_eq!(long.chars().count(), 20);
+            assert!(long.ends_with('…'));
+        }
+
         #[test]
         fn status_json_surfaces_last_errors_only_when_present() {
             let mut s = Situation::new(Some(done(NOW - MINUTE)));
