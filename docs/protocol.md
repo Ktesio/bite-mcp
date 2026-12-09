@@ -394,12 +394,13 @@ skeleton, every conditional key present:
 
 ```json
 {
-  "total": 49461,
+  "total": 49752,
   "per_app": [
     { "app": "mail", "rows": 48210 },
     { "app": "calendar", "rows": 812 },
     { "app": "reminders", "rows": 37 },
-    { "app": "contacts", "rows": 402 }
+    { "app": "contacts", "rows": 402 },
+    { "app": "notes", "rows": 291 }
   ],
   "newest_updated_ms": 1733700380000,
   "fts_indexed": true,
@@ -430,8 +431,8 @@ skeleton, every conditional key present:
     "calendar": { "rows": 812, "synced": true, "reason": null },
     "reminders": { "rows": 37, "synced": false, "reason": "needs_permission" },
     "contacts": { "rows": 402, "synced": true, "reason": null },
-    "notes": { "rows": 0, "synced": false, "reason": "never_crawled" },
-    "messages": { "rows": 0, "synced": false, "reason": "never_crawled" }
+    "notes": { "rows": 291, "synced": true, "reason": null },
+    "messages": { "rows": 0, "synced": false, "reason": "full_disk_access" }
   },
   "indexer": {
     "state": "idle",
@@ -474,7 +475,7 @@ client.
 
 | Key | Meaning |
 |-----|---------|
-| `total`, `per_app[]` | rows in the index, and per app |
+| `total`, `per_app[]` | rows in the index, and per app in the order mail, calendar, reminders, contacts, notes, messages; an app with no rows is left out. Notes rows are notes and Messages rows are messages, from their mirrors |
 | `newest_updated_ms` | the newest `updated_ms` over every app |
 | `fts_indexed` | whether staged rows are folded into the full-text index |
 | `pending_batches` | staged and quarantined batch files, together |
@@ -485,22 +486,23 @@ client.
 | `indexer` | always there, one shape. The heartbeat's fields, null until a tick wrote one: `last_tick_ms`, `age_ms`, `action`, `pid`, `version`, `crawl_started_ms`, `silent_failures`, `detail`. Beside them `installed` (a login item is registered), `alive` (the daemon that wrote the heartbeat is a live `bite daemon run`), `by_hand` (it is alive and launchd did not start it), `state` and `next` |
 | `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; or the last tick could not do what it decided), or `backoff` (five crawls or more failed in a row) |
 | `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, or none may start until a person acts). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. A `blocked` crawl is probed again by a crawl start held by its reason instead of the interval: 2 minutes after the block for `mail_not_running`, 5 for `needs_permission`, 15 for any other reason or none, from the state's last word (`spacing`) and from the daemon's own start (`own_start`); the backoff and the watermark never hold it, and a probe stamp in `access-granted` at or after the block's last word makes it due now. The rules are the daemon's own, so the status and a tick cannot disagree |
-| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`), or did not answer in time (`bite doctor --fix`); an app is not running (open it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
+| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`); a mirror needs Full Disk Access (Messages), which nothing can ask for (add the indexer's program, which `bite daemon status` names, in System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens); a mirror did not answer in time (`bite doctor --fix`); an app is not running (open it: bite never opens it, and the next pass reads it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
 | `purge_scopes` | scopes `index_forget` recorded, so later crawls skip them; only when there are any |
 
 A source that is not synced names one reason. `never_crawled` (no crawl
-ever completed for it, or no mirror record exists, as for Notes and
-Messages until their mirrors land), `pending` (a crawl is alive and has not
+ever completed for it, or the mirrors record has no entry for it, as in
+a state file a worker without that mirror wrote), `pending` (a crawl is alive and has not
 reached the mirror), `not_reached` (the last pass ended before the mirror),
 `crawling` (Mail's first or catch-up crawl is alive and no watermark is
 fresh), `waiting_mail` (Mail is not answering the crawler), `crawl_failed`
 (the last crawl failed), `stale` (the last sync is older than the refresh
 interval and nothing is crawling), `mail_not_running` (Mail is closed: only
-Mail's own reason, from a blocked crawl; the Notes part's `app_not_running`
-is the same word for the other apps), and a mirror's own outcome in the last
-pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`. A crawl
+Mail's own reason, from a blocked crawl; `app_not_running` is the same word
+for Notes), and a mirror's own outcome in the last
+pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`,
+`app_not_running` and `full_disk_access`. A crawl
 left `blocked` gives Mail the block's own reason, `needs_permission` or
 `mail_not_running` (`unknown` when the state names no token), unless its
 watermark is still fresh; the pass ended before the mirrors, so theirs read

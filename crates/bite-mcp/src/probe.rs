@@ -29,13 +29,14 @@ use serde::Serialize;
 use serde_json::Value;
 
 /// How long the worker may wait for a person before the probe gives up.
-/// The worker asks up to four times in a row (Mail, then each of Calendar,
-/// Reminders and Contacts not yet decided), and each ask may wait five
-/// minutes for its answer, so the deadline covers the whole sequence (4 x
-/// 5 minutes) with five minutes of slack: a Mail grant given after three
-/// minutes must not end as `timed_out`, with no stamp, because a mirror's
-/// dialog was still open when a shorter deadline ran out.
-pub const DEADLINE: Duration = Duration::from_secs(25 * 60);
+/// The worker asks up to five times in a row (Mail, then each of Calendar,
+/// Reminders, Contacts and Notes' automation not yet decided), and each ask
+/// may wait five minutes for its answer, so the deadline covers the whole
+/// sequence (5 x 5 minutes) with five minutes of slack: a Mail grant given
+/// after three minutes must not end as `timed_out`, with no stamp, because
+/// a mirror's dialog was still open when a shorter deadline ran out.
+/// Messages is never asked: Full Disk Access has no dialog.
+pub const DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// How long the worker's output may still be read once it has exited. A
 /// grandchild it left holding the pipe would otherwise keep the read, and
@@ -68,7 +69,7 @@ pub struct Verdict {
     pub probe: Option<String>,
     /// Whether each mirror may now read its source, after the worker asked
     /// for the ones nobody had been asked about (`Mirrors.askForAccess`).
-    /// Only when the worker printed exactly these three booleans.
+    /// Only when the worker printed exactly these five booleans.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirrors: Option<MirrorGrants>,
 }
@@ -79,14 +80,19 @@ pub struct MirrorGrants {
     pub calendar: bool,
     pub reminders: bool,
     pub contacts: bool,
+    /// Notes' automation is allowed.
+    pub notes: bool,
+    /// chat.db can be read: Full Disk Access, which nothing asks for.
+    pub messages: bool,
 }
 
 impl MirrorGrants {
-    /// `value` when it is an object of exactly `calendar`, `reminders`
-    /// and `contacts`, each a boolean; anything else is no answer. Pure.
+    /// `value` when it is an object of exactly `calendar`, `reminders`,
+    /// `contacts`, `notes` and `messages`, each a boolean; anything else is
+    /// no answer. Pure.
     fn from_value(value: Option<&Value>) -> Option<Self> {
         let object = value?.as_object()?;
-        if object.len() != 3 {
+        if object.len() != 5 {
             return None;
         }
         let flag = |key: &str| object.get(key).and_then(Value::as_bool);
@@ -94,6 +100,8 @@ impl MirrorGrants {
             calendar: flag("calendar")?,
             reminders: flag("reminders")?,
             contacts: flag("contacts")?,
+            notes: flag("notes")?,
+            messages: flag("messages")?,
         })
     }
 }
@@ -119,7 +127,7 @@ pub fn crawl_bin() -> PathBuf {
 /// The verdict in what `bite-crawl --probe-mail` printed. Pure. Only its
 /// own three words are taken as they are; anything else reads `unknown`,
 /// and `reason` and `probe` only as tokens, so no free text from the
-/// worker reaches whoever reads this. `mirrors` is passed on as three
+/// worker reaches whoever reads this. `mirrors` is passed on as five
 /// booleans, or not at all; it never changes the Mail verdict.
 pub fn verdict_from(stdout: &[u8]) -> Verdict {
     let text = String::from_utf8_lossy(stdout);
@@ -389,25 +397,32 @@ mod tests {
         assert_eq!(v.reason, None);
     }
 
-    /// The mirrors the worker asked for are passed on as three booleans,
-    /// beside the Mail verdict and never in place of it; anything that is
-    /// not exactly those three booleans is left out.
+    /// The mirrors the worker asked for are passed on as five booleans
+    /// (Messages: chat.db is readable, nothing asked), beside the Mail
+    /// verdict and never in place of it; anything that is not exactly those
+    /// five booleans is left out.
     #[test]
-    fn the_mirrors_are_passed_on_as_three_booleans_only() {
+    fn the_mirrors_are_passed_on_as_five_booleans_only() {
         let v = verdict_from(
-            br#"{"mail_automation": "authorized", "accounts": 1, "asked": true, "mirrors": {"calendar": true, "reminders": false, "contacts": true}}"#,
+            br#"{"mail_automation": "authorized", "accounts": 1, "asked": true, "mirrors": {"calendar": true, "reminders": false, "contacts": true, "notes": true, "messages": false}}"#,
         );
         assert_eq!(
             serde_json::to_value(&v).unwrap(),
             json!({
                 "granted": true,
                 "mail_automation": "authorized",
-                "mirrors": { "calendar": true, "reminders": false, "contacts": true },
+                "mirrors": {
+                    "calendar": true,
+                    "reminders": false,
+                    "contacts": true,
+                    "notes": true,
+                    "messages": false,
+                },
             })
         );
         // A refused Mail keeps its verdict; the mirrors ride along.
         let v = verdict_from(
-            br#"{"mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": {"calendar": false, "reminders": false, "contacts": false}}"#,
+            br#"{"mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": {"calendar": false, "reminders": false, "contacts": false, "notes": false, "messages": true}}"#,
         );
         assert!(!v.granted);
         assert_eq!(v.reason.as_deref(), Some("needs_permission"));
@@ -416,16 +431,20 @@ mod tests {
             Some(MirrorGrants {
                 calendar: false,
                 reminders: false,
-                contacts: false
+                contacts: false,
+                notes: false,
+                messages: true,
             })
         );
         for mirrors in [
             r#""yes""#,
-            r#"[true, true, true]"#,
+            r#"[true, true, true, true, true]"#,
             r#"{"calendar": true, "reminders": true}"#,
-            r#"{"calendar": true, "reminders": true, "contacts": "true"}"#,
+            r#"{"calendar": true, "reminders": true, "contacts": true}"#,
             r#"{"calendar": true, "reminders": true, "contacts": true, "notes": true}"#,
-            r#"{"calendar": true, "reminders": true, "photos": true}"#,
+            r#"{"calendar": true, "reminders": true, "contacts": true, "notes": true, "messages": "true"}"#,
+            r#"{"calendar": true, "reminders": true, "contacts": true, "notes": true, "photos": true}"#,
+            r#"{"calendar": true, "reminders": true, "contacts": true, "notes": true, "messages": true, "photos": true}"#,
             r#"null"#,
         ] {
             let printed = format!(r#"{{"mail_automation": "authorized", "mirrors": {mirrors}}}"#);
@@ -509,11 +528,12 @@ exit 0"#,
         );
     }
 
-    /// The deadline covers the worker asking four times in a row, five
-    /// minutes each.
+    /// The deadline covers the worker asking five times in a row (Mail,
+    /// Calendar, Reminders, Contacts and Notes), five minutes each, with
+    /// slack.
     #[test]
-    fn the_deadline_covers_four_dialogs_in_a_row() {
-        assert!(DEADLINE >= 4 * Duration::from_secs(5 * 60));
+    fn the_deadline_covers_five_dialogs_in_a_row() {
+        assert!(DEADLINE > 5 * Duration::from_secs(5 * 60));
     }
 
     fn leave_on_drop_count() -> usize {

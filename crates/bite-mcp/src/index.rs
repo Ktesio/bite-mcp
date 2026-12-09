@@ -1166,12 +1166,22 @@ fn status_hint(
             .map(|source| app_name(source))
             .collect()
     };
-    let refused = missing(&["needs_permission", "full_disk_access", "read_failed"]);
+    let refused = missing(&["needs_permission", "read_failed"]);
     if !refused.is_empty() {
         return Some(format!(
             "{} did not sync in the last pass: access was refused or the read failed, so \
              `bite doctor --fix` opens the settings pane to grant it",
             refused.join(", ")
+        ));
+    }
+    // Full Disk Access has no dialog: the person adds the program by hand.
+    let no_disk_access = missing(&["full_disk_access"]);
+    if !no_disk_access.is_empty() {
+        return Some(format!(
+            "{} needs Full Disk Access, which nothing can ask for: add the indexer's program \
+             (`bite daemon status` names it) in System Settings > Privacy & Security > Full \
+             Disk Access, a pane `bite doctor --fix` opens",
+            no_disk_access.join(", ")
         ));
     }
     let timed_out = missing(&["timeout"]);
@@ -1184,7 +1194,15 @@ fn status_hint(
     }
     let closed = missing(&["app_not_running"]);
     if !closed.is_empty() {
-        return Some(format!("open {}: it is not running", closed.join(", ")));
+        let (subject, it) = if closed.len() == 1 {
+            ("it is", "it")
+        } else {
+            ("they are", "them")
+        };
+        return Some(format!(
+            "open {}: {subject} not running, and bite never opens {it}; the next pass reads {it}",
+            closed.join(", "),
+        ));
     }
     // What the crawls ran into.
     if !parts.alive && seen.state == "unknown" {
@@ -3798,7 +3816,9 @@ mod tests {
             "read_failed",
             "write_failed",
             "full_disk_access",
+            "app_not_running",
         ] {
+            assert!(is_reason_token(reason), "{reason}");
             let entry = json!({ "synced": false, "reason": reason });
             assert_eq!(
                 mirror_reason(Some(&entry), false, NOW).as_deref(),
@@ -4838,6 +4858,105 @@ mod tests {
             assert_eq!(coverage["calendar"]["synced"], false);
         }
 
+        /// int-zaz9hs#ac3: a Notes or Messages mirror that could not read
+        /// its source names its reason in `coverage`, every reason the two
+        /// mirrors write passes through as written, and the other sources
+        /// of the same pass still read synced with their rows. A synced
+        /// mirror with rows reads `synced: true`.
+        #[test]
+        fn notes_and_messages_name_their_reason_and_the_other_sources_still_sync() {
+            let mut s = Situation::new(None);
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s.stats = stats(&[
+                ("mail", 12),
+                ("calendar", 812),
+                ("reminders", 37),
+                ("contacts", 402),
+                ("notes", 9),
+                ("messages", 1_204),
+            ]);
+            for reason in [
+                "needs_permission",
+                "full_disk_access",
+                "app_not_running",
+                "read_failed",
+                "timeout",
+                "write_failed",
+            ] {
+                for (failed, other) in [("notes", "messages"), ("messages", "notes")] {
+                    s.file = Some(passed(
+                        MINUTE,
+                        Some(record(&[
+                            ("calendar", entry(true, None)),
+                            ("reminders", entry(true, None)),
+                            ("contacts", entry(true, None)),
+                            (failed, entry(false, Some(reason))),
+                            (other, entry(true, None)),
+                        ])),
+                    ));
+                    let v = s.status();
+                    let coverage = &v["coverage"];
+                    let rows = if failed == "notes" { 9 } else { 1_204 };
+                    assert_eq!(
+                        coverage[failed],
+                        json!({ "rows": rows, "synced": false, "reason": reason }),
+                        "{failed} {reason}"
+                    );
+                    let rows = if other == "notes" { 9 } else { 1_204 };
+                    assert_eq!(
+                        coverage[other],
+                        json!({ "rows": rows, "synced": true, "reason": null }),
+                        "{other} beside {failed} {reason}"
+                    );
+                    for source in ["calendar", "reminders", "contacts"] {
+                        assert_eq!(coverage[source]["synced"], true, "{source}");
+                    }
+                    assert_eq!(coverage["mail"]["synced"], true);
+                    assert_eq!(coverage["complete"], false, "{failed} {reason}");
+                    // A reason a person can act on is named in the hint; a
+                    // batch that could not be written fails the job, whose
+                    // own line says so.
+                    if reason != "write_failed" {
+                        assert!(
+                            v["hint"]
+                                .as_str()
+                                .is_some_and(|hint| hint.contains(app_name(failed))),
+                            "{failed} {reason}: {v}"
+                        );
+                    }
+                }
+            }
+            // Both synced: complete, with their rows.
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                    ("notes", entry(true, None)),
+                    ("messages", entry(true, None)),
+                ])),
+            ));
+            let v = s.status();
+            assert_eq!(
+                v["coverage"]["messages"],
+                json!({ "rows": 1_204, "synced": true, "reason": null })
+            );
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert_eq!(
+                v["per_app"],
+                json!([
+                    { "app": "mail", "rows": 12 },
+                    { "app": "calendar", "rows": 812 },
+                    { "app": "reminders", "rows": 37 },
+                    { "app": "contacts", "rows": 402 },
+                    { "app": "notes", "rows": 9 },
+                    { "app": "messages", "rows": 1_204 },
+                ])
+            );
+        }
+
         /// int-6e1r07#ac3: `coverage.complete` is true only when every source
         /// is synced and the Mail watermark is within the refresh interval of
         /// now.
@@ -5180,7 +5299,8 @@ mod tests {
                 Some(record(&[
                     ("calendar", entry(true, None)),
                     ("reminders", entry(false, Some("needs_permission"))),
-                    ("contacts", entry(false, Some("full_disk_access"))),
+                    ("contacts", entry(false, Some("needs_permission"))),
+                    ("messages", entry(false, Some("full_disk_access"))),
                 ])),
             ));
             let hint = s.hint();
@@ -5188,9 +5308,25 @@ mod tests {
                 hint.starts_with(
                     "Reminders, Contacts did not sync in the last pass: access was refused"
                 ),
-                "{hint}"
+                "a permission comes before Full Disk Access: {hint}"
             );
             assert!(hint.contains(DOCTOR), "{hint}");
+            // ... one that needs Full Disk Access, which nothing can ask for:
+            // the person adds the indexer's program by hand
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("notes", entry(false, Some("app_not_running"))),
+                    ("messages", entry(false, Some("full_disk_access"))),
+                ])),
+            ));
+            assert_eq!(
+                s.hint(),
+                "Messages needs Full Disk Access, which nothing can ask for: add the \
+                 indexer's program (`bite daemon status` names it) in System Settings > \
+                 Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens"
+            );
             // ... one that did not answer in time
             s.file = Some(passed(
                 MINUTE,
@@ -5206,7 +5342,7 @@ mod tests {
                 s.hint()
             );
             assert!(s.hint().contains(DOCTOR), "{}", s.hint());
-            // ... one whose app is not running (a later part writes this)
+            // ... one whose app is not running, which bite never opens
             s.file = Some(passed(
                 MINUTE,
                 Some(record(&[
@@ -5215,7 +5351,10 @@ mod tests {
                     ("contacts", entry(true, None)),
                 ])),
             ));
-            assert_eq!(s.hint(), "open Notes: it is not running");
+            assert_eq!(
+                s.hint(),
+                "open Notes: it is not running, and bite never opens it; the next pass reads it"
+            );
             // ... one whose read failed, which used to pass as an empty list
             s.file = Some(passed(
                 MINUTE,
@@ -6032,6 +6171,8 @@ mod tests {
                     ("calendar", entry(true, None)),
                     ("reminders", entry(false, Some("needs_permission"))),
                     ("contacts", entry(true, None)),
+                    ("notes", entry(true, None)),
+                    ("messages", entry(false, Some("full_disk_access"))),
                 ]),
             })));
             s.stats = stats(&[
@@ -6039,6 +6180,7 @@ mod tests {
                 ("calendar", 812),
                 ("reminders", 37),
                 ("contacts", 402),
+                ("notes", 291),
             ]);
             s.agent = agent(State::Running, true, 4242);
             s.beat = Some(beat(NOW - 20_000, true));

@@ -1349,6 +1349,119 @@ fn doctor_fix_asks_for_a_mirror_that_needs_permission_as_the_indexer() {
     assert_eq!(opened(&home).len(), 1, "and opens nothing more");
 }
 
+/// A mirror's entry in the crawl state's `mirrors` record.
+fn mirror_entry(synced: bool, reason: Value) -> Value {
+    json!({
+        "synced": synced,
+        "reason": reason,
+        "at_ms": 1,
+        "rows": if synced { json!(4) } else { Value::Null },
+        "watermark_ms": Value::Null,
+    })
+}
+
+/// int-zaz9hs#ac3, dec-b3hffa: a Messages mirror that may not open chat.db
+/// says `full_disk_access`, which nothing can ask for: `bite doctor --fix`
+/// opens only the Full Disk Access pane, says the grant is added by hand
+/// to the program `bite daemon status` names, and asks launchd nothing.
+/// It is coverage, not a problem: exit 0.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_opens_full_disk_access_for_messages_and_asks_nothing() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    crawl_state(
+        &home,
+        json!({
+            "state": "done",
+            "failures": 0,
+            "mirrors": {
+                "job_id": "crawl-1",
+                "calendar": mirror_entry(true, Value::Null),
+                "reminders": mirror_entry(true, Value::Null),
+                "contacts": mirror_entry(true, Value::Null),
+                "notes": mirror_entry(true, Value::Null),
+                "messages": mirror_entry(false, json!("full_disk_access")),
+            },
+        }),
+    );
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    let report = ok(&out, "bite doctor --fix --json");
+    assert_eq!(report["problems"], 0, "a mirror is coverage, not a problem");
+    assert_eq!(
+        home.calls()[before..],
+        [] as [String; 0],
+        "no launchctl: the probe asks nothing about Full Disk Access"
+    );
+    assert_eq!(
+        opened(&home),
+        ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+        "only the Full Disk Access pane"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Messages needs Full Disk Access, which nothing can ask for"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("`bite daemon status` names it"), "{stderr}");
+    assert!(!stderr.contains("asked launchd"), "{stderr}");
+}
+
+/// int-zaz9hs#ac3: a Notes mirror whose automation was refused or never
+/// asked says `needs_permission`: `bite doctor --fix` has launchd run the
+/// probe as the indexer, which asks for Notes, and opens only the
+/// Automation pane. Exit 0: a mirror is coverage.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_asks_for_notes_as_the_indexer_through_the_automation_pane() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    crawl_state(
+        &home,
+        json!({
+            "state": "done",
+            "failures": 0,
+            "mirrors": {
+                "job_id": "crawl-1",
+                "calendar": mirror_entry(true, Value::Null),
+                "reminders": mirror_entry(true, Value::Null),
+                "contacts": mirror_entry(true, Value::Null),
+                "notes": mirror_entry(false, json!("needs_permission")),
+                "messages": mirror_entry(true, Value::Null),
+            },
+        }),
+    );
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    let report = ok(&out, "bite doctor --fix --json");
+    assert_eq!(report["problems"], 0, "a mirror is coverage, not a problem");
+    let label = format!("{LABEL}.probe");
+    assert_eq!(
+        home.calls()[before..],
+        [
+            format!("remove {label}"),
+            format!(
+                "submit -l {label} -- {} daemon probe",
+                env!("CARGO_BIN_EXE_bite")
+            ),
+        ]
+    );
+    assert_eq!(opened(&home), [AUTOMATION_PANE], "only the Automation pane");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "asked launchd to run the probe as the indexer: answer the dialog for Notes;"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Full Disk Access"), "{stderr}");
+}
+
 /// int-s3zjz1#ac5: `bite doctor` exits 2 while the crawl is blocked and 0
 /// once it is done, and without `--fix` asks nothing: no launchctl, no
 /// pane, and the worker's Mail check never with the flag that asks.
