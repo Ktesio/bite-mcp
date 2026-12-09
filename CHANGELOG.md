@@ -13,6 +13,23 @@ it can ship.
 
 ### Added
 
+- Notes and Messages are indexed and kept current by the same pass that
+  crawls Mail, Calendar, Reminders and Contacts, so `search` finds them
+  from the index and `bite index status` counts them under `per_app` and
+  `coverage`. The Notes mirror reads folders and notes through Apple
+  Events, never launches Notes (a closed Notes reads `app_not_running`),
+  and strips the HTML body to text. The Messages mirror opens
+  `~/Library/Messages/chat.db` read-only, in pages, and needs Full Disk
+  Access for the indexer's program: macOS offers no way to ask for it, so
+  `bite doctor --fix` opens the pane and the status says what to add
+  (`full_disk_access`). Later passes read only what is newer than the
+  mirror's own watermark (messages also by ROWID, so rows an iCloud
+  backfill adds with old dates are read), `bite index rebuild --full`
+  reads everything, and a mirror that cannot read says why and never
+  stops the crawl or the other sources. A message deleted or unsent after
+  it was indexed stays until a wipe and a full rebuild. `bite doctor
+  --fix` now asks for Notes automation too (#118).
+
 - A crawl that cannot reach Mail now says why and stops waiting. The worker
   checks access before it sends anything, with a call that cannot raise a
   dialog, and writes `blocked` with a `reason` (`needs_permission`,
