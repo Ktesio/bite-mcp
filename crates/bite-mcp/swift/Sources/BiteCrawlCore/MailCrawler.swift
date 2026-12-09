@@ -245,7 +245,7 @@ public enum MailCrawler {
     ]
 
     static func isTerminalState(_ state: String) -> Bool {
-        state == "done" || state == "failed" || state == "cancelled"
+        state == "done" || state == "failed" || state == "cancelled" || state == "blocked"
     }
 
     /// Failure counter carried in crawl-state ("failures", additive
@@ -313,8 +313,23 @@ public enum MailCrawler {
         return obj["skipped"] as? Int ?? 0
     }
 
+    /// The `reason` and `probe` tokens the state file holds when it says
+    /// `blocked`, nil for any other state.
+    static func existingBlock() -> (reason: String?, probe: String?) {
+        guard let data = try? Data(contentsOf: statePath()),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              obj["state"] as? String == "blocked" else { return (nil, nil) }
+        return (obj["reason"] as? String, obj["probe"] as? String)
+    }
+
+    /// `reason` and `probe` (additive keys, dec-39q2g1) are written only
+    /// when given: they describe this one write, so a later `running` or
+    /// `done` carries none. The one exception is a `blocked` write that
+    /// names neither, the progress echo of a block, which keeps the tokens
+    /// the block wrote.
     public static func writeState(jobID: String, state: String, processed: Int, found: Int,
-                                  window: String?, failures: Int? = nil, skipped: Int? = nil) {
+                                  window: String?, failures: Int? = nil, skipped: Int? = nil,
+                                  reason: String? = nil, probe: String? = nil) {
         // once cancellation is armed ONLY the terminal cancelled state may
         // be written: heartbeats must not clobber it, and a post-cancel
         // failure write must not undo a user cancel (auto-respawn treats
@@ -356,6 +371,12 @@ public enum MailCrawler {
         if let mirrors = MirrorLog.shared.current() {
             dict["mirrors"] = mirrors
         }
+        var block = (reason: reason, probe: probe)
+        if state == "blocked" && reason == nil && probe == nil {
+            block = existingBlock()
+        }
+        if let r = block.reason { dict["reason"] = r }
+        if let p = block.probe { dict["probe"] = p }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) else { return }
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -469,11 +490,12 @@ public enum MailCrawler {
         // echo and the post-mirror writes alike — goes through writeState,
         // so the scope lives on the shared state rather than a parameter
         state.setMailboxFiltered(mailboxFilter != nil)
-        guard MailAE.mailRunning() else {
-            writeState(jobID: jobID, state: "failed", processed: 0, found: 0,
-                       window: "Mail is not running", failures: existingFailureCount() + 1)
-            progress("failed", 0, 0)
-            return "failed"
+        // access first, before any script: a script against a Mail that
+        // has not been asked would raise the automation dialog
+        let accounts: [String]
+        switch awaitMailAccess(jobID: jobID, progress: progress) {
+        case .accounts(let list): accounts = list
+        case .stopped(let terminal): return terminal
         }
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -488,30 +510,6 @@ public enum MailCrawler {
             planLabel = "full: \(plan.count) windows"
         } else {
             planLabel = planKind
-        }
-
-        // Mail's AE layer can stay saturated for many hours; keep retrying
-        // for ~24 h before giving up (the control plane auto-respawns later
-        // if we ever do exit). Heartbeat the state file every attempt.
-        var accounts: [String]? = nil
-        let maxWaitAttempts = 1440  // 24 h at 60 s intervals
-        for attempt in 0..<maxWaitAttempts {
-            if CrawlState.shared.isCancelled { break }
-            if let list = MailAE.accountList() {
-                accounts = list
-                break
-            }
-            let diag = lastError.map { " — \($0)" } ?? ""
-            writeState(jobID: jobID, state: "waiting_mail", processed: 0, found: 0,
-                       window: "attempt \(attempt + 1)/\(maxWaitAttempts)\(diag)")
-            progress("waiting_mail", 0, 0)
-            Thread.sleep(forTimeInterval: 60)
-        }
-        guard let accounts else {
-            writeState(jobID: jobID, state: "failed", processed: 0, found: 0,
-                       window: "Mail unresponsive for 24 h", failures: existingFailureCount() + 1)
-            progress("failed", 0, 0)
-            return "failed"
         }
 
         var targets: [(account: String, index: Int, name: String)] = []
@@ -597,6 +595,64 @@ public enum MailCrawler {
                    failures: counters.failures, skipped: counters.skipped)
         progress(finalState, processed, found)
         return finalState
+    }
+
+    /// How the wait for Mail ended: its accounts, or the terminal state
+    /// already written (`blocked`, `failed`).
+    enum MailAccess: Equatable {
+        case accounts([String])
+        case stopped(String)
+    }
+
+    /// The account listing, and the error number it failed with.
+    static func listAccounts() -> (names: [String]?, code: Int?) {
+        let names = MailAE.accountList()
+        return (names, names == nil ? lastTransportError().number : nil)
+    }
+
+    /// Gate the crawl on access to Mail. A refused permission or a closed
+    /// Mail is a person's to fix, so the crawl writes `blocked` once and
+    /// stops, leaving `failures` as it was (a block is not a failure, and
+    /// must not engage the respawn backoff); the indexer re-probes it.
+    /// A Mail that is open and allowed but not answering keeps the bounded
+    /// wait: its AE layer can stay saturated for many hours, so retry for
+    /// ~24 h, heartbeating the state file every attempt, then fail. Each
+    /// attempt probes again, so a permission revoked or Mail quit during
+    /// the wait turns it into a block at once.
+    static func awaitMailAccess(jobID: String,
+                                maxWaitAttempts: Int = 1440,  // 24 h at 60 s intervals
+                                waitInterval: TimeInterval = 60,
+                                access: () -> AccessProbe = { MailAE.automationAccess() },
+                                accounts: () -> (names: [String]?, code: Int?) = { listAccounts() },
+                                sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                                progress: (String, Int, Int) -> Void) -> MailAccess {
+        func block(_ reason: AccessReason, _ probe: AccessProbe) -> MailAccess {
+            writeState(jobID: jobID, state: "blocked", processed: 0, found: 0,
+                       window: reason.sentence, reason: reason.rawValue, probe: probe.token)
+            progress("blocked", 0, 0)
+            return .stopped("blocked")
+        }
+        for attempt in 0..<maxWaitAttempts {
+            if CrawlState.shared.isCancelled { break }
+            let check = access()
+            if let reason = check.reason, reason.blocks { return block(reason, check) }
+            // granted, or a check that did not answer plainly: the listing
+            // decides, as it did before the check existed, so an odd answer
+            // from TCC can only cost a wait, never the crawl
+            let answer = accounts()
+            if let names = answer.names { return .accounts(names) }
+            let listing = AccessProbe(name: AccessProbe.mailAccounts, code: answer.code)
+            if let reason = listing.reason, reason.blocks { return block(reason, listing) }
+            let diag = check.reason == nil ? (lastError ?? listing.token) : check.token
+            writeState(jobID: jobID, state: "waiting_mail", processed: 0, found: 0,
+                       window: "attempt \(attempt + 1)/\(maxWaitAttempts) — \(diag)")
+            progress("waiting_mail", 0, 0)
+            sleep(waitInterval)
+        }
+        writeState(jobID: jobID, state: "failed", processed: 0, found: 0,
+                   window: "Mail unresponsive for 24 h", failures: existingFailureCount() + 1)
+        progress("failed", 0, 0)
+        return .stopped("failed")
     }
 
     /// Walk one mailbox for one date window in index-range chunks. Order
@@ -1334,7 +1390,7 @@ public enum MailCrawler {
     }
 
     /// Synchronous crawl used by the detached `bite-crawl` worker process.
-    /// Returns the terminal state ("done"/"failed"/"cancelled") plus the
+    /// Returns the terminal state ("done"/"failed"/"cancelled"/"blocked") plus the
     /// batch sequence counter so mirror crawls continue the same job's
     /// numbering instead of colliding with mail batches. jobID comes from
     /// the caller — one source of truth for the state file and batch names.

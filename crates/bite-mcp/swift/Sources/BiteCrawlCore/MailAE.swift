@@ -532,6 +532,44 @@ public enum MailAE {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty
     }
 
+    /// How long the permission check may take: it asks tccd, not Mail, so
+    /// anything slower is a system that is not answering.
+    static let accessCheckSeconds: TimeInterval = 10
+
+    /// May this process automate Mail? Answered by TCC without ever showing
+    /// the automation dialog, so a detached crawl can ask it unattended: a
+    /// script against Mail that has not been asked yet would raise the
+    /// dialog with nobody there to answer it. A closed Mail is answered here
+    /// (-600, as TCC would) without any Apple Event, so it is never launched.
+    public static func automationAccess() -> AccessProbe {
+        guard mailRunning() else { return AccessProbe(name: AccessProbe.mailAutomation, code: -600) }
+        return AccessProbe(name: AccessProbe.mailAutomation,
+                           code: determinePermission(askUserIfNeeded: false, deadline: accessCheckSeconds))
+    }
+
+    /// The one call that may show macOS's automation dialog, for
+    /// `bite-crawl --probe-mail --ask` only: a person ran that command and
+    /// is there to answer. The crawl never calls it.
+    public static func automationAccessAskingUser() -> AccessProbe {
+        guard mailRunning() else { return AccessProbe(name: AccessProbe.mailAutomation, code: -600) }
+        // the dialog waits on a person, so the deadline is theirs
+        return AccessProbe(name: AccessProbe.mailAutomation,
+                           code: determinePermission(askUserIfNeeded: true, deadline: 300))
+    }
+
+    /// AEDeterminePermissionToAutomateTarget for any event to Mail, under a
+    /// deadline; nil when it did not answer in time.
+    private static func determinePermission(askUserIfNeeded: Bool, deadline: TimeInterval) -> Int? {
+        let answer = Mirrors.withDeadline(deadline) { () -> Int? in
+            let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.mail")
+            return withExtendedLifetime(target) {
+                guard let desc = target.aeDesc else { return nil }
+                return Int(AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, askUserIfNeeded))
+            }
+        }
+        return answer ?? nil
+    }
+
     /// True when Mail answers a trivial scripted event within `seconds`.
     public static func healthy(timeoutSeconds: Int32 = 15) -> Bool {
         guard mailRunning() else {

@@ -7,6 +7,31 @@ import Foundation
 import EventKit
 import Contacts
 
+/// Whether a mirror may read its source, from the state macOS holds. It
+/// never asks: neither the indexer nor its worker may raise a permission
+/// dialog (dec-b3hffa), so a source nobody has been asked about yet reads
+/// as not granted, which is `needs_permission`, and `bite doctor --fix` is
+/// where the question is put.
+enum MirrorAccess {
+    static func eventGranted() -> Bool {
+        if #available(macOS 14.0, *) {
+            return EKEventStore.authorizationStatus(for: .event) == .fullAccess
+        }
+        return EKEventStore.authorizationStatus(for: .event) == .authorized
+    }
+
+    static func reminderGranted() -> Bool {
+        if #available(macOS 14.0, *) {
+            return EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        }
+        return EKEventStore.authorizationStatus(for: .reminder) == .authorized
+    }
+
+    static func contactsGranted() -> Bool {
+        CNContactStore.authorizationStatus(for: .contacts) == .authorized
+    }
+}
+
 public final class SeqCounter {
     public var value: Int
     public init(_ v: Int = 0) { value = v }
@@ -114,7 +139,7 @@ public final class MirrorLog {
         case .pending:
             entry["reason"] = "pending"
         case .denied:
-            entry["reason"] = "needs_permission"
+            entry["reason"] = AccessReason.needsPermission.rawValue
         case .timedOut:
             entry["reason"] = "timeout"
         case .writeFailed:
@@ -205,14 +230,9 @@ public enum Mirrors {
                 records.removeAll(keepingCapacity: true)
             }
             let store = EKEventStore()
-            let sem = DispatchSemaphore(value: 0)
-            var granted = false
-            if #available(macOS 14.0, *) {
-                store.requestFullAccessToEvents { ok, _ in granted = ok; sem.signal() }
-            } else {
-                store.requestAccess(to: .event) { ok, _ in granted = ok; sem.signal() }
-            }
-            sem.wait()
+            // The state is read, never asked for: a dialog from a worker nobody
+            // is watching arrives with no context (dec-b3hffa); `bite doctor --fix` asks.
+            let granted = MirrorAccess.eventGranted()
             // Refused: nothing can be read, and reading anyway would stage
             // nothing while looking like an empty calendar.
             guard granted else { return .denied }
@@ -261,14 +281,9 @@ public enum Mirrors {
                 records.removeAll(keepingCapacity: true)
             }
             let store = EKEventStore()
-            let sem = DispatchSemaphore(value: 0)
-            var granted = false
-            if #available(macOS 14.0, *) {
-                store.requestFullAccessToReminders { ok, _ in granted = ok; sem.signal() }
-            } else {
-                store.requestAccess(to: .reminder) { ok, _ in granted = ok; sem.signal() }
-            }
-            sem.wait()
+            // The state is read, never asked for: a dialog from a worker nobody
+            // is watching arrives with no context (dec-b3hffa); `bite doctor --fix` asks.
+            let granted = MirrorAccess.reminderGranted()
             guard granted else { return .denied }
 
             let lists = store.calendars(for: .reminder)
@@ -323,10 +338,8 @@ public enum Mirrors {
                 records.removeAll(keepingCapacity: true)
             }
             let store = CNContactStore()
-            let sem = DispatchSemaphore(value: 0)
-            var granted = false
-            store.requestAccess(for: .contacts) { ok, _ in granted = ok; sem.signal() }
-            sem.wait()
+            // Read, never asked for: see the calendar mirror.
+            let granted = MirrorAccess.contactsGranted()
             guard granted else { return .denied }
 
             let keys = [

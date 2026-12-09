@@ -245,11 +245,13 @@ like `bulk-<unix time>`; a bulk job overwrites the previous job's terminal
 state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 `found`, `window` (diagnostic label), `updated_at` (ISO 8601), `failures`
 (consecutive failed crawl jobs — drives respawn backoff), `skipped`
-(cumulative skipped mailboxes). States:
+(cumulative skipped mailboxes), and on a `blocked` write only, `reason`
+and `probe`. States:
 
 | state | meaning |
 |-------|---------|
-| `waiting_mail` | Mail not answering; 60 s probe heartbeats, 24 h cap |
+| `blocked` | the crawl cannot reach Mail until a person acts; written once, then the worker exits (preserves `failures`) |
+| `waiting_mail` | Mail open and allowed but not answering; 60 s probe heartbeats, 24 h cap |
 | `running` | crawling (or a bulk op in flight) |
 | `done` | crawl job finished (`failures` reset to 0) |
 | `failed` | crawl transport/identity/write failure (`failures` incremented) |
@@ -258,6 +260,21 @@ state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 
 The `failures` counter contract belongs to crawl jobs: bulk terminal writes
 (`done`/`partial`/`failed`) always preserve it.
+
+Before any script, the worker asks whether it may automate Mail
+(`AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false, so
+no dialog is ever shown; a closed Mail is seen through the running
+applications, without an Apple Event, so it is never launched). `reason`
+is one word from the vocabulary the mirrors' `reason` shares:
+`needs_permission` (the automation permission is refused, -1743, or was
+never asked, -1744), `mail_not_running` (-600), or `mail_unresponsive`
+(a timeout or any other answer). The first two write `blocked`; the third
+is the `waiting_mail` wait, which ends in `failed`. `probe` names the check
+that failed and its code, `<name>:<code>` (`mail_automation:-1743`,
+`mail_accounts:-1744`; `none` for a check that got no answer). Both are
+tokens, never free text, and a later write of any other state carries
+neither. Only `bite-crawl --probe-mail --ask` may show the automation
+dialog.
 
 Counters: `processed` counts rows scanned (unreadable rows included) for
 crawls, or the estimated/remaining selection count for bulk ops; `found`

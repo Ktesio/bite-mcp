@@ -6,7 +6,8 @@
 //                               (delta window since the last completed crawl
 //                               when fresh; --full forces the full schedule)
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
-//   --probe-mail                doctor diagnostic (one-shot Mail OSA probe)
+//   --probe-mail [--ask]        doctor diagnostic (one-shot Mail OSA probe;
+//                               only --ask may show the automation dialog)
 //
 // ALL Mail access happens in THIS process through the OSA transport
 // (NSAppleScript on a serialized executor — raw Apple Event sending returns
@@ -118,14 +119,31 @@ while let arg = it.next() {
         // Doctor diagnostic: can THIS binary read Mail data through OSA?
         // 0 accounts is a configuration state, not a TCC denial — report
         // it distinctly so doctor doesn't send users permission-chasing.
-        let n = MailAE.probeMailAccounts()
+        // Without --ask the permission is checked first and the count runs
+        // only once it is granted, so the probe never raises the dialog;
+        // --ask (passed by `bite daemon probe`, a command a person runs)
+        // is the one way this binary asks.
+        let ask = CommandLine.arguments.contains("--ask")
+        let access = ask ? MailAE.automationAccessAskingUser() : MailAE.automationAccess()
+        let blocked = access.reason.flatMap { $0.blocks ? $0 : nil }
+        let n = blocked == nil ? MailAE.probeMailAccounts() : nil
         let verdict: String
         switch n {
         case .some(let c) where c > 0: verdict = "authorized"
         case .some(let c) where c == 0: verdict = "no_accounts"
         default: verdict = "denied_or_empty"
         }
-        print("{\"mail_automation\": \"\(verdict)\", \"accounts\": \(n ?? -1)}")
+        var line = "{\"mail_automation\": \"\(verdict)\", \"accounts\": \(n ?? -1)"
+        if n == nil {
+            // the probe that failed: the check when it refused, else the count
+            let failed = blocked != nil
+                ? access
+                : AccessProbe(name: AccessProbe.mailAccounts, code: lastTransportError().number)
+            let reason = AccessReason.forProbe(code: failed.code)
+            line += ", \"reason\": \"\(reason.rawValue)\", \"probe\": \"\(failed.token)\""
+        }
+        if ask { line += ", \"asked\": true" }
+        print(line + "}")
         exit(0)
     default: break
     }
@@ -169,6 +187,9 @@ case "crawl":
     let crawl = MailCrawler.runCrawlWorker(jobID: jobID, windowDays: windowDays, storeBody: storeBody,
                                            mailboxFilter: mailboxFilter, forceFull: fullCrawl,
                                            progress: progress)
+    // only a done crawl goes on to the mirrors: a blocked one has written
+    // its one state with reason and probe and exits 0 as it is, so the
+    // indexer reads the block rather than a done or failed over it
     if crawl.state == "done" {
         var mirrorsOK = true
         if mirrors {
