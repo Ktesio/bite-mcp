@@ -53,11 +53,12 @@ pub fn run(all_clients: bool, yes: bool) -> Result<i32, bite_core::BiteError> {
                     eprintln!("  {line}");
                 }
             }
-            // The daemon's first tick starts the first crawl at once, and
-            // macOS asks once, for the indexer this time, before it may
-            // control Mail. Said here, so the prompt is expected.
+            // The daemon's first tick starts the first crawl at once. It
+            // shows no dialog (dec-b3hffa): without Mail access it stops
+            // as blocked, and the one command that asks as the indexer is
+            // named here, so the person knows where the dialog comes from.
             if report.bootstrapped {
-                println!("  macOS may now ask to let bite control Mail: that is the indexer's first crawl. Approve it.");
+                println!("  if the first crawl stops as `blocked`, `bite doctor` names why and `bite doctor --fix` has the indexer ask macOS for Mail, Calendar, Reminders and Contacts.");
             }
         }
         Err(e) if e.code() == "daemon_unavailable" => println!("skipped: {}", e.0.message),

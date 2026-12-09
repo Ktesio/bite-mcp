@@ -968,6 +968,102 @@ pub fn uninstall() -> Result<UninstallReport, BiteError> {
     uninstall_with(&launchctl, &home, euid())
 }
 
+/// The label of the one-shot job `bite doctor --fix` has launchd run:
+/// the indexer's, and `.probe`. It reads as bite's in `launchctl list`,
+/// beside the agent it asks for.
+pub fn probe_label() -> String {
+    format!("{LABEL}.probe")
+}
+
+/// What `run_probe_as_indexer` asked of launchd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProbeRun {
+    /// The label the probe runs under.
+    pub label: String,
+    /// launchd held a probe job from an earlier run, and let go of it.
+    pub replaced: bool,
+}
+
+/// Have launchd run `<program> daemon probe` as a job of its own, so the
+/// Mail dialog it may raise is answered for the program launchd runs, the
+/// identity the indexer's crawls have, and not for the terminal `bite
+/// doctor --fix` was typed into (dec-83tkc1).
+///
+/// `launchctl submit` rather than a second plist: a plist would be written
+/// under `~/Library/LaunchAgents`, registered, and removed again for one
+/// run, and a crash between those steps leaves a login item behind.
+/// `submit` takes no file. It is deprecated but still there; a macOS that
+/// drops it refuses the call, which comes back as a `launchctl_refused`
+/// error in launchd's words, with the Settings pane already opened. A
+/// submitted job is kept alive (launchd starts it again ten seconds after
+/// every exit, measured on macOS 27), so `bite daemon probe` removes its
+/// own job when launchd started it, and a leftover one is removed here
+/// first: `submit` keeps the job it already holds under a label, and
+/// would not run this program.
+///
+/// The arguments are fixed: the label, `--`, the program and `daemon
+/// probe`; no shell and no text from anywhere else. `program` is held to
+/// the rules `bite daemon install` holds it to, since launchd runs it as
+/// this account.
+pub fn run_probe_as_indexer(
+    launchctl: &Path,
+    uid: u32,
+    program: &Path,
+) -> Result<ProbeRun, BiteError> {
+    trusted_program(program).map_err(|reason| {
+        refusal(
+            "daemon_untrusted_program",
+            format!(
+                "refusing to have launchd run {program} for the probe: {reason}",
+                program = program.display()
+            ),
+            "install bite where only you or root can write, run `bite daemon install`, then `bite doctor --fix` again",
+        )
+    })?;
+    let program = plist_program(program)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| {
+            refusal(
+                "daemon_program_unusable",
+                format!(
+                    "launchd cannot be handed the path of this bite ({})",
+                    program.display()
+                ),
+                "start bite by an absolute path that is plain text, then run `bite doctor --fix` again",
+            )
+        })?;
+    let label = probe_label();
+    // A leftover probe: "Could not find service" (3) is the usual answer,
+    // and any other is no reason not to try the submit, which says more.
+    let replaced = run_launchctl(launchctl, "clear the last probe of", &["remove", &label])?
+        .status
+        .success();
+    let out = run_launchctl(
+        launchctl,
+        "run the probe as",
+        &["submit", "-l", &label, "--", program, "daemon", "probe"],
+    )?;
+    if !out.status.success() {
+        let mut refused =
+            launchctl_refused(uid, "run the probe as the indexer (launchctl submit)", &out);
+        refused.0.fix = Some(format!(
+            "nothing asked for Mail: `launchctl print {}/{label}` says what launchd holds; then run `bite doctor --fix` again",
+            domain(uid)
+        ));
+        return Err(refused);
+    }
+    Ok(ProbeRun { label, replaced })
+}
+
+/// Remove the probe's one-shot job: what `bite daemon probe` does last
+/// when launchd started it, or launchd would run it again every ten
+/// seconds. launchd ends the process that asks, so nothing may follow
+/// this call. Best effort: a job that is already gone is what was asked.
+pub fn clear_probe_job(launchctl: &Path) {
+    let _ = run_launchctl(launchctl, "clear the probe of", &["remove", &probe_label()]);
+}
+
 /// How the indexer is, in the one word `bite doctor` and `bite daemon
 /// status` show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1654,5 +1750,101 @@ mod tests {
     fn the_service_is_the_domain_and_the_label() {
         assert_eq!(domain(501), "gui/501");
         assert_eq!(service(501), "gui/501/dev.ktesio.bite.indexer");
+    }
+
+    /// A launchctl that records its arguments, one call per line, and
+    /// refuses `submit` when `refuse` is set; and a `bite` this account
+    /// alone can change, in the same folder.
+    fn probe_scene(refuse: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("calls");
+        let launchctl = dir.path().join("launchctl");
+        let refusal = if refuse {
+            "[ \"$1\" = submit ] && { echo 'Submitting job failed: 5: Input/output error' >&2; exit 5; }\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &launchctl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{refusal}[ \"$1\" = remove ] && exit 3\nexit 0\n",
+                log.display()
+            ),
+        )
+        .expect("the stand-in");
+        let program = dir.path().join("bite");
+        std::fs::write(&program, "#!/bin/sh\n").expect("a program");
+        for path in [&launchctl, &program] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("runnable");
+        }
+        (dir, launchctl, program)
+    }
+
+    fn calls_in(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// int-s3zjz1#ac5: the probe is a one-shot job under the indexer's
+    /// label and `.probe`, with fixed arguments: a leftover is removed,
+    /// then the program is submitted with `daemon probe`.
+    #[test]
+    fn the_probe_is_submitted_under_its_own_label_with_fixed_arguments() {
+        assert_eq!(probe_label(), "dev.ktesio.bite.indexer.probe");
+        let (dir, launchctl, program) = probe_scene(false);
+        let run = run_probe_as_indexer(&launchctl, 501, &program).expect("submitted");
+        assert_eq!(
+            run,
+            ProbeRun {
+                label: "dev.ktesio.bite.indexer.probe".to_string(),
+                replaced: false,
+            },
+            "`remove` found nothing (3), and that is no failure"
+        );
+        assert_eq!(
+            calls_in(dir.path()),
+            [
+                "remove dev.ktesio.bite.indexer.probe".to_string(),
+                format!(
+                    "submit -l dev.ktesio.bite.indexer.probe -- {} daemon probe",
+                    program.display()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_submit_is_reported_in_launchds_words() {
+        let (dir, launchctl, program) = probe_scene(true);
+        let err = run_probe_as_indexer(&launchctl, 501, &program).expect_err("refused");
+        assert_eq!(err.code(), "launchctl_refused");
+        assert!(
+            err.0.message.contains("Input/output error"),
+            "{}",
+            err.0.message
+        );
+        assert!(
+            err.0
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("gui/501/dev.ktesio.bite.indexer.probe")),
+            "{:?}",
+            err.0.fix
+        );
+        assert_eq!(calls_in(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn an_untrusted_program_is_refused_before_launchd_is_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, launchctl, program) = probe_scene(false);
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
+            .expect("loosen it");
+        let err = run_probe_as_indexer(&launchctl, 501, &program).expect_err("refused");
+        assert_eq!(err.code(), "daemon_untrusted_program");
+        assert!(calls_in(dir.path()).is_empty(), "launchd was asked nothing");
     }
 }

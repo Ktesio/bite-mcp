@@ -60,9 +60,10 @@ One command, five stages, in order:
    replace it. This is the one thing `bite setup` registers at the OS
    level, and nothing is registered before it runs. Running setup again
    changes no file and asks launchd for nothing it does not already
-   hold. The indexer's first crawl starts at once, so Mail indexing and
-   its one-time "wants to control Mail" prompt begin right after this
-   stage, on their own (see Step 3). If the registration is refused
+   hold. The indexer's first crawl starts at once. It never raises a
+   prompt itself: if the indexer may not control Mail yet, the crawl
+   stops as `blocked`, `bite doctor` names why, and `bite doctor --fix`
+   has the indexer ask macOS (see Step 3). If the registration is refused
    (launchd said no, the `bite` is in a folder others can write, or this
    ran with `sudo`), the rendered error says which and setup exits 2; on
    a platform without launchd this stage is a note.
@@ -73,8 +74,10 @@ One command, five stages, in order:
    it warns first; see [permissions.md](permissions.md)). Add `--json`
    for the same report as one compact machine-readable object (exit codes
    unchanged: 0 clean, 2 problems). A denied crawler Mail probe counts as
-   a problem (exit 2), and so does an indexer that is registered with no
-   daemon running; an indexer that is not installed is a warning (○)
+   a problem (exit 2) only when no indexer is registered (with one, the
+   crawls run as the indexer, and a blocked crawl is what counts); so
+   does an indexer that is registered with no daemon running, and a crawl
+   left `blocked`; an indexer that is not installed is a warning (○)
    that names `bite daemon install`, and the missing Swift toolchain
    shows as a warning (○) too — neither ever counts.
 5. **Agent clients** — for every agent CLI it detects (by config file or
@@ -195,11 +198,14 @@ The first real call per app family raises macOS's own prompt once:
   your agent CLI's name), attributed to the parent app of the process
   chain.
 - **Mail indexing** — the crawl worker is a separate binary with its own
-  TCC identity, so it raises one more "wants to control Mail" prompt the
-  first time indexing starts. Once the indexer is registered, that first
-  crawl starts right after `bite setup`, so this prompt arrives on its
-  own, from the indexer: approve it when it appears. If it was dismissed,
-  allow `bite` under System Settings → Privacy & Security → Automation.
+  TCC identity, and it never shows a dialog by itself: once the indexer
+  is registered its first crawl starts right after `bite setup`, and
+  without Mail access it stops as blocked. `bite doctor` then names the
+  blocked crawl; `bite doctor --fix` opens the Automation pane and has
+  launchd run `bite daemon probe` as the indexer, so the "wants to
+  control Mail" dialog asks for the indexer's program. Approve it once;
+  the indexer resumes within minutes. A plain `bite doctor` checks the
+  terminal's own Mail access, not the indexer's.
 
 Approve the first four from a real terminal when they appear (prompts
 raised from deep inside an agent session can be awkward to attribute —
@@ -263,4 +269,4 @@ moment setup registered it — see the README's Performance section.
 | agent doesn't list bite tools | restart the CLI; then `bite doctor` (client lines) |
 | setup exit 2 | read stderr: either a client config it left untouched (fix the syntax it names), or the indexer's login item it could not register (the error names which) — then re-run |
 | permission denied on a call | `bite doctor --fix`; details in [permissions.md](permissions.md) |
-| Mail tools work but indexing fails (`bite doctor` exits 2 on the crawler line) | crawler TCC identity — approve the Mail automation prompt once from your terminal; see the macOS 27+ section of [permissions.md](permissions.md) |
+| Mail tools work but indexing fails (`bite doctor` exits 2 on a blocked crawl) | the indexer's Mail access: `bite doctor --fix` has launchd run the probe as the indexer: answer the dialog for Mail, and those for any of Calendar, Reminders and Contacts not yet decided; for `mail_not_running`, open Mail. See the macOS 27+ section of [permissions.md](permissions.md) |

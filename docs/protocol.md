@@ -245,11 +245,13 @@ like `bulk-<unix time>`; a bulk job overwrites the previous job's terminal
 state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 `found`, `window` (diagnostic label), `updated_at` (ISO 8601), `failures`
 (consecutive failed crawl jobs — drives respawn backoff), `skipped`
-(cumulative skipped mailboxes). States:
+(cumulative skipped mailboxes), and on a `blocked` write only, `reason`
+and `probe`. States:
 
 | state | meaning |
 |-------|---------|
-| `waiting_mail` | Mail not answering; 60 s probe heartbeats, 24 h cap |
+| `blocked` | the crawl cannot reach Mail until a person acts; written once, then the worker exits (preserves `failures`) |
+| `waiting_mail` | Mail open and allowed but not answering; 60 s probe heartbeats, 24 h cap |
 | `running` | crawling (or a bulk op in flight) |
 | `done` | crawl job finished (`failures` reset to 0) |
 | `failed` | crawl transport/identity/write failure (`failures` incremented) |
@@ -258,6 +260,21 @@ state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 
 The `failures` counter contract belongs to crawl jobs: bulk terminal writes
 (`done`/`partial`/`failed`) always preserve it.
+
+Before any script, the worker asks whether it may automate Mail
+(`AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false, so
+no dialog is ever shown; a closed Mail is seen through the running
+applications, without an Apple Event, so it is never launched). `reason`
+is one word from the vocabulary the mirrors' `reason` shares:
+`needs_permission` (the automation permission is refused, -1743, or was
+never asked, -1744), `mail_not_running` (-600), or `mail_unresponsive`
+(a timeout or any other answer). The first two write `blocked`; the third
+is the `waiting_mail` wait, which ends in `failed`. `probe` names the check
+that failed and its code, `<name>:<code>` (`mail_automation:-1743`,
+`mail_accounts:-1744`; `none` for a check that got no answer). Both are
+tokens, never free text, and a later write of any other state carries
+neither. Only `bite-crawl --probe-mail --ask` may show the automation
+dialog.
 
 Counters: `processed` counts rows scanned (unreadable rows included) for
 crawls, or the estimated/remaining selection count for bulk ops; `found`
@@ -407,13 +424,13 @@ client.
 | `fts_indexed` | whether staged rows are folded into the full-text index |
 | `pending_batches` | staged and quarantined batch files, together |
 | `crawl` | the present. No crawler alive: `alive` false and `state` `idle`, and nothing else. One alive: `alive` true, `state` (`running` or `waiting_mail`), `job_id`, `window`, `updated_at`, `age_ms`, `failures`, `processed` and `found`. Until a worker just started has written, the file still holds the last crawl's last word: that is not what is happening, so a state a live worker does not write reads as `running`, with every other field null. `window` is the worker's diagnostic label with anything that names a file read `<path>` and cut to 240 characters; a bulk job's is null, since it can name a mailbox and an account |
-| `last_crawl` | only when no crawler is alive and a crawl state file exists: what the dead crawl left, with `age_ms`. A file that cannot be read is `state` `unknown`, with every other field null. A never-crawled install has none |
+| `last_crawl` | only when no crawler is alive and a crawl state file exists: what the dead crawl left, with `age_ms`. A file that cannot be read is `state` `unknown`, with every other field null. A never-crawled install has none. A `blocked` state adds `reason` (`needs_permission`, `mail_not_running`, or another word of the vocabulary) and `probe` (`<name>:<code>`, such as `mail_automation:-1743`), each only when it is a token (`[a-z_]{1,32}`, and `[a-z_]{1,32}:(-?[0-9]{1,6}\|none)`) and left out otherwise; no other state has either key |
 | `coverage` | each source, in the order mail, calendar, reminders, contacts, notes, messages: `rows`, `synced`, and `reason`, null only when synced. Mail also carries `watermark_ms` (the crawl state's `mail_completed_at`), `watermark_age_ms`, `newest_ms` and `oldest_ms` (its indexed span) and `horizon_ms` (365 days back) |
 | `coverage.complete` | true only when every source is synced and the Mail watermark is within the refresh interval (15 minutes) of now |
 | `indexer` | always there, one shape. The heartbeat's fields, null until a tick wrote one: `last_tick_ms`, `age_ms`, `action`, `pid`, `version`, `crawl_started_ms`, `silent_failures`, `detail`. Beside them `installed` (a login item is registered), `alive` (the daemon that wrote the heartbeat is a live `bite daemon run`), `by_hand` (it is alive and launchd did not start it), `state` and `next` |
 | `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; or the last tick could not do what it decided), or `backoff` (five crawls or more failed in a row) |
-| `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, or none may start until a person acts). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. The rules are the daemon's own, so the status and a tick cannot disagree |
-| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`), or did not answer in time (`bite doctor --fix`); an app is not running (open it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is not answering the crawler (open Mail, and approve its automation prompt); a crawl left `blocked` (`bite doctor --fix`, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
+| `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, or none may start until a person acts). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. A `blocked` crawl is probed again by a crawl start held by its reason instead of the interval: 2 minutes after the block for `mail_not_running`, 5 for `needs_permission`, 15 for any other reason or none, from the state's last word (`spacing`) and from the daemon's own start (`own_start`); the backoff and the watermark never hold it, and a probe stamp in `access-granted` at or after the block's last word makes it due now. The rules are the daemon's own, so the status and a tick cannot disagree |
+| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`), or did not answer in time (`bite doctor --fix`); an app is not running (open it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
 | `purge_scopes` | scopes `index_forget` recorded, so later crawls skip them; only when there are any |
@@ -425,8 +442,14 @@ reached the mirror), `not_reached` (the last pass ended before the mirror),
 `crawling` (Mail's first or catch-up crawl is alive and no watermark is
 fresh), `waiting_mail` (Mail is not answering the crawler), `crawl_failed`
 (the last crawl failed), `stale` (the last sync is older than the refresh
-interval and nothing is crawling), and a mirror's own outcome in the last
-pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`. A reason
+interval and nothing is crawling), `mail_not_running` (Mail is closed: only
+Mail's own reason, from a blocked crawl; the Notes part's `app_not_running`
+is the same word for the other apps), and a mirror's own outcome in the last
+pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`. A crawl
+left `blocked` gives Mail the block's own reason, `needs_permission` or
+`mail_not_running` (`unknown` when the state names no token), unless its
+watermark is still fresh; the pass ended before the mirrors, so theirs read
+`not_reached`. A reason
 this build does not know is passed through when it is a plain token
 (lowercase letters and underscores, at most 32) and reads `unknown`
 otherwise, since it reaches every client. `app_not_running` and
@@ -596,6 +619,12 @@ else — `done`, `cancelled`, `partial` (a bulk op's terminal state, with no
 live process afterwards), `waiting_mail`, and a crashed worker's residual
 `running` — comes back only via staleness (default 24 h). Any bulk op's
 terminal write refreshes `updated_at`, resetting that clock.
+A `blocked` crawl is the exception: a person has to grant access or open
+Mail, so the daemon re-probes it by itself, every 2 minutes when Mail is
+closed (`mail_not_running`), every 5 when a permission is missing
+(`needs_permission`) and every 15 otherwise, and a `bite daemon probe` that
+found access granted lifts the wait at once. A server's own lazy start reads
+the same hold.
 
 `bite index status` reports the present and what a person can act on,
 in the shape pinned under [`index_status` shape](#index_status-shape):
@@ -614,7 +643,9 @@ gone — `bite index rebuild` respawns it at once, and `bite daemon run`
 does so once its spacing allows, which `indexer.next` reports. While the
 indexer is on duty (registered as a login item, with its daemon alive or
 only just registered), a server starts no crawl itself on a search: the
-daemon's ticks are the only thing that does. A crawl that has finished
+daemon's ticks are the only thing that does. With no indexer on duty, a
+server probes a crawl left `blocked` on the daemon's own rule (the hold of
+its reason, or at once after `access-granted`), never on staleness. A crawl that has finished
 but not yet been collected by its parent does not count as alive, and a
 pidfile written under two seconds ago is kept while its pid is: a crawl
 that is still starting shows the spawner's name until its exec completes.
@@ -642,6 +673,15 @@ one. It names the version that wrote it; the path of the replaced `bite`
 is printed by `bite daemon run` itself. Whether an agent is registered, and
 whether its daemon is alive, is `bite daemon status` — the object
 `bite doctor --json` shows as `indexer`, which is not this heartbeat.
+
+`<data-dir>/access-granted` is the stamp a probe leaves when it finds
+access granted: `{"at_ms": <epoch ms>}`, written 0600 through the same
+private writer as the heartbeat, best effort. It is read only as a plain
+file of at most 1 MiB, never through a link. A stamp at or after a
+`blocked` state's `updated_at`, from a clock no more than one interval
+ahead, lifts the block: the next tick (or a server's lazy refresh) starts a
+normal crawl. A crawl start after the stamp spends it, so a crawl that dies
+before writing waits out its block's hold like any other.
 
 Skipped mailboxes are not persisted per-mailbox: the reason lives transiently
 in `window` and `skipped` is a cumulative count, so zero-yield mailboxes are

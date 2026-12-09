@@ -18,7 +18,7 @@ pub const LOG: &str = "BITE_FAKE_LAUNCHCTL_LOG";
 /// The file whose presence stands for "launchd holds the label".
 pub const HELD: &str = "BITE_FAKE_LAUNCHCTL_HELD";
 
-/// Names the one subcommand (`print`, `bootstrap`, `bootout`) the stand-in
+/// Names the one subcommand (`print`, `bootstrap`, `bootout`, `submit`) the stand-in
 /// refuses, the way launchctl does; `already-loaded` has `bootstrap`
 /// refuse while holding the label, as it does when a second install
 /// loses the race.
@@ -128,7 +128,9 @@ const STAND_IN: &str = r#"#!/bin/sh
 # registers and forgets a service, and it exits with launchd's own codes:
 # `print` 113 and `bootout` 3 for a service that is not held.
 # BITE_FAKE_LAUNCHCTL_FAIL names the one subcommand that refuses, as
-# launchd does, with a code that is neither answer.
+# launchd does, with a code that is neither answer. `submit` holds a
+# one-shot job under its label (the held marker with `.probe`), and
+# `remove` lets go of it, 3 when there is none, as launchctl answers.
 printf '%s\n' "$*" >> "$BITE_FAKE_LAUNCHCTL_LOG" || exit 70
 if [ -n "$BITE_FAKE_LAUNCHCTL_NO_SESSION" ] && { [ "$1" = print ] || [ "$1" = bootout ]; }; then
   echo "Bad request." >&2
@@ -144,6 +146,7 @@ if [ -n "$BITE_FAKE_LAUNCHCTL_FAIL" ] && [ "$1" = "$BITE_FAKE_LAUNCHCTL_FAIL" ];
   case "$1" in
     bootstrap) echo "Bootstrap failed: 5: Input/output error" >&2 ;;
     bootout) echo "Boot-out failed: 5: Input/output error" >&2 ;;
+    submit) echo "Submitting job failed: 5: Input/output error" >&2 ;;
     *) echo "Could not find service: bad request" >&2 ;;
   esac
   exit 5
@@ -162,6 +165,11 @@ case "$1" in
     else
       rm -f "$BITE_FAKE_LAUNCHCTL_HELD"
     fi
+    exit 0 ;;
+  submit) : > "$BITE_FAKE_LAUNCHCTL_HELD.probe"; exit 0 ;;
+  remove)
+    [ -e "$BITE_FAKE_LAUNCHCTL_HELD.probe" ] || { echo "Could not find specified service" >&2; exit 3; }
+    rm -f "$BITE_FAKE_LAUNCHCTL_HELD.probe"
     exit 0 ;;
 esac
 echo "unknown subcommand: $1" >&2

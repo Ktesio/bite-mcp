@@ -248,6 +248,14 @@ pub enum DaemonCmd {
     Uninstall,
     /// Whether the indexer is installed and running, as JSON
     Status,
+    /// Ask macOS whether bite may control Mail, Calendar, Reminders and Contacts
+    ///
+    /// The one command that may show those dialogs; Calendar, Reminders and
+    /// Contacts are asked for only when not yet decided. Prints the verdict
+    /// as JSON; a Mail grant lifts a blocked crawl at the indexer's next
+    /// tick. Exit 0 when Mail is granted, 2 when not. `bite doctor --fix`
+    /// has launchd run it as the indexer
+    Probe,
 }
 
 #[derive(Subcommand, Debug)]

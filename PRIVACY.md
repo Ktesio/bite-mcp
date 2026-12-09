@@ -41,6 +41,12 @@ with your data. bite itself adds no network hop; choose agents you trust.
 - Every permission is granted through macOS's own TCC prompts and can be
   reviewed or revoked at any time in **System Settings → Privacy & Security**
   (and Full Disk Access). Revoking takes effect immediately.
+- Neither the indexer nor a crawl ever raises a macOS permission dialog:
+  a crawl without access writes `blocked` with a one-word reason and a
+  probe code to the crawl state, and waits. The indexer's dialogs come
+  only from `bite daemon probe` (which runs the crawl worker's one asking
+  mode), and `bite doctor --fix` has launchd run it on your behalf.
+  Nothing about the permission leaves the machine.
 - `bite index status` (the `index_status` tool) tells whoever calls it what
   is indexed and what is missing: row counts, when each source last synced,
   why one did not, the indexer's state and one hint. It names no mailbox,
@@ -48,9 +54,12 @@ with your data. bite itself adds no network hop; choose agents you trust.
   has anything that names a file replaced by `<path>` before it is shown.
 - `bite doctor`'s status checks show, without triggering any prompt, which
   permissions are granted, pending, or denied. Once the crawl worker is
-  installed, `bite doctor` also live-probes crawler Mail automation — that
-  one check can raise the Mail prompt once (see
-  [docs/permissions.md](docs/permissions.md)).
+  installed, `bite doctor` also checks crawler Mail automation, which asks
+  nothing.
+- `bite doctor --probe` live-tests Mail, Notes and Messages through the
+  helper and may show their prompts (it warns first).
+- Only `bite doctor --fix`, through `bite daemon probe`, asks as the
+  indexer (see [docs/permissions.md](docs/permissions.md)).
 - Destructive operations (deleting events/reminders/mail/notes/contacts,
   moving mail) always return a preview first and require an explicit
   `confirm: true`.

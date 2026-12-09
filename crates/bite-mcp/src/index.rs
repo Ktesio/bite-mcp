@@ -16,8 +16,11 @@ use serde_json::{json, Value};
 use crate::helper::BridgeHandle;
 
 static INDEX: Mutex<Option<Arc<bite_index::EntityIndex>>> = Mutex::new(None);
-/// Epoch-ms of the last crawl spawn attempt (auto-refresh or explicit).
-static LAST_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The lazy path's clocks in this process (see `lazy_spawn_due`).
+static LAZY: LazyClocks = LazyClocks {
+    last_call_ms: AtomicU64::new(0),
+    last_probe_ms: AtomicU64::new(0),
+};
 /// Epoch-ms of the last opportunistic auto-ingest attempt.
 static LAST_AUTO_INGEST_MS: AtomicU64 = AtomicU64::new(0);
 /// Set while `ingest_pending` runs its own (reporting) ingest, so the
@@ -667,6 +670,9 @@ pub fn status() -> Result<Value, BiteError> {
             agent: &agent,
             beat: crate::daemon::read_heartbeat(&crate::daemon::heartbeat_path()),
             failure_backoff_ms: crate::daemon::backoff_cap_ms(),
+            access_granted_ms: crate::daemon::read_access_granted(
+                &crate::daemon::access_granted_path(),
+            ),
             uid: crate::login_item::euid(),
             now_ms: now_ms(),
         });
@@ -717,6 +723,9 @@ struct StatusParts<'a> {
     beat: Option<crate::daemon::Heartbeat>,
     /// `auto_refresh_hours` in ms: the most a failing crawl is left alone.
     failure_backoff_ms: u64,
+    /// When a probe last found access granted (`access-granted`), which
+    /// lifts a block it postdates.
+    access_granted_ms: Option<u64>,
     /// The account's uid, for the line that asks launchd why.
     uid: u32,
     now_ms: u64,
@@ -789,6 +798,8 @@ fn tick_input<'a>(
             .beat
             .as_ref()
             .and_then(|beat| crate::daemon::trusted_crawl_started(beat, parts.now_ms)),
+        blocked_reason: seen.reason.as_deref(),
+        access_granted_ms: parts.access_granted_ms,
     }
 }
 
@@ -803,7 +814,7 @@ fn crawl_state_name(file: Option<&Value>) -> &str {
 
 /// What a crawl state file says of one crawl, under `crawl` while a worker
 /// is alive and under `last_crawl` when it is what a dead one left. Every
-/// key is always there.
+/// key is always there (`crawl_json` adds a block's two tokens).
 fn crawl_detail(file: Option<&Value>, state: &str, age_ms: Option<u64>, bulk: bool) -> Value {
     let field = |key: &str| {
         file.and_then(|file| file.get(key))
@@ -839,12 +850,21 @@ fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Op
     let file = parts.crawl_state.as_ref();
     if !parts.alive {
         let last = file.map(|file| {
-            crawl_detail(
+            let mut last = crawl_detail(
                 Some(file),
                 crawl_state_name(Some(file)),
                 seen.updated_at_ms.map(|at| parts.now_ms.saturating_sub(at)),
                 seen.bulk,
-            )
+            );
+            // A `blocked` state adds its `reason` and `probe`, each only when
+            // it is a token (`seen_from_state` reads nothing else, and reads
+            // them for no other state: dec-39q2g1).
+            for (key, token) in [("reason", &seen.reason), ("probe", &seen.probe)] {
+                if let Some(token) = token {
+                    last[key] = json!(token);
+                }
+            }
+            last
         });
         return (json!({ "alive": false, "state": "idle" }), last);
     }
@@ -911,7 +931,9 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
 
 /// `coverage.mail`: synced when the watermark is within the refresh
 /// interval of now, and else the one reason why: a crawl that is alive
-/// (`crawling`, or `waiting_mail`), a dead crawl left waiting for Mail
+/// (`crawling`, or `waiting_mail`), a crawl left `blocked` (its reason,
+/// `needs_permission` or `mail_not_running`, or `unknown` when it names no
+/// token), a dead crawl left waiting for Mail
 /// (`waiting_mail`) or failed (`crawl_failed`; a bulk job's failed state
 /// says nothing about crawls), no watermark (`never_crawled`), and
 /// anything else `stale`. The cause comes before
@@ -934,6 +956,8 @@ fn mail_coverage(
         } else {
             "crawling"
         })
+    } else if seen.state == "blocked" {
+        Some(seen.reason.as_deref().unwrap_or("unknown"))
     } else if seen.state == "waiting_mail" {
         Some("waiting_mail")
     } else if seen.state == "failed" && !seen.bulk {
@@ -986,8 +1010,8 @@ fn mirror_reason(entry: Option<&Value>, crawl_alive: bool, now_ms: u64) -> Optio
     }
 }
 
-/// A reason a mirror may name: `[a-z_]{1,32}`.
-fn is_reason_token(reason: &str) -> bool {
+/// A reason a mirror or a blocked crawl may name: `[a-z_]{1,32}`.
+pub(crate) fn is_reason_token(reason: &str) -> bool {
     (1..=32).contains(&reason.len()) && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
@@ -1174,19 +1198,32 @@ fn status_hint(
         || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
     if waiting_for_mail {
         return Some(
-            "Mail is not answering the crawler: open Mail, and approve its automation prompt \
-             if it is showing; a crawl that waits 24 h gives up"
+            "Mail is open and allowed but not answering the crawler: give it a moment, or quit \
+             and reopen it; a crawl that waits 24 h gives up"
                 .to_string(),
         );
     }
-    // A crawl left `blocked` waits for a person, whatever blocked it.
+    // A crawl left `blocked` waits for a person, and its reason says for
+    // what. The indexer probes again by itself, so no rebuild is needed
+    // once the person has acted.
     if !parts.alive && seen.state == "blocked" {
-        return Some(
-            "the last crawl is blocked until a person acts: `bite doctor` says what, and \
-             `bite doctor --fix` opens the settings pane; then `bite index rebuild --full` \
-             starts a crawl now"
+        return Some(match seen.reason.as_deref() {
+            Some("needs_permission") => format!(
+                "the crawler is not allowed to automate Mail: run `bite doctor --fix`, which \
+                 opens the Automation pane and has launchd ask as the indexer; crawls resume \
+                 by themselves within about {} minutes of the grant",
+                crate::daemon::NEEDS_PERMISSION_HOLD_MS / 60_000
+            ),
+            Some("mail_not_running") => format!(
+                "Mail is not running, and bite never opens it: open Mail, and the indexer \
+                 retries every {} minutes",
+                crate::daemon::MAIL_NOT_RUNNING_HOLD_MS / 60_000
+            ),
+            _ => "the last crawl is blocked until a person acts: `bite doctor` says what, and \
+                  `bite doctor --fix` opens the settings pane; then `bite index rebuild --full` \
+                  starts a crawl now"
                 .to_string(),
-        );
+        });
     }
     // The daemon that is alive could not do what it decided. A daemon that
     // is gone has its last words in the heartbeat, which are history.
@@ -1882,7 +1919,9 @@ pub fn try_search_local(params: &Value) -> Option<Result<Value, BiteError>> {
 /// Self-healing: if the index is stale/never built and no crawler runs,
 /// respawn it — at most once per 15 minutes (cooldown), from any process,
 /// unless the indexer is on duty (see `login_item::on_duty`): then the
-/// daemon's ticks are the only thing that starts crawls.
+/// daemon's ticks are the only thing that starts crawls. A `blocked` crawl
+/// is probed again on the daemon's own cadence instead (see
+/// `lazy_spawn_due`).
 fn auto_refresh_if_stale() {
     // First, before the cooldown is spent: while the indexer is on duty
     // (registered as a login item, and its daemon alive or only just
@@ -1892,35 +1931,95 @@ fn auto_refresh_if_stale() {
     if crate::login_item::agent_on_duty() {
         return;
     }
-    const COOLDOWN_MS: u64 = 15 * 60 * 1000;
-    let now_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let last = LAST_SPAWN_MS.load(std::sync::atomic::Ordering::SeqCst);
-    if now_ms.saturating_sub(last) < COOLDOWN_MS {
-        return;
-    }
-    LAST_SPAWN_MS.store(now_ms, std::sync::atomic::Ordering::SeqCst);
-
+    // Read on every call, a few hundred bytes: whether the crawl is
+    // blocked decides which cooldown applies.
     let state = crawl_state();
+    let hours = bite_core::config::Config::cached()
+        .auto_refresh_hours
+        .unwrap_or(24);
+    if lazy_spawn_due(
+        &state,
+        now_ms(),
+        &LAZY,
+        || crate::daemon::read_access_granted(&crate::daemon::access_granted_path()),
+        crate::daemon::backoff_cap_ms(),
+        hours,
+        crawl_running_cached,
+    ) {
+        let _ = spawn_crawl(&json!({}));
+    }
+}
+
+/// The lazy path's memory, per process.
+struct LazyClocks {
+    /// The last call that passed the 15-minute cooldown, for any crawl
+    /// state but `blocked`.
+    last_call_ms: AtomicU64,
+    /// When this process last started a crawl for a `blocked` crawl state:
+    /// the re-probe's own start, which the block's hold is counted from and
+    /// which spends an access-granted stamp.
+    last_probe_ms: AtomicU64,
+}
+
+/// The per-process cooldown of the lazy path, for any crawl state but
+/// `blocked`.
+const LAZY_COOLDOWN_MS: u64 = 15 * 60 * 1000;
+
+/// Whether the lazy path starts a crawl now, given the crawl state it read,
+/// and the clock it is stamped on when it does. The access-granted stamp
+/// and whether a crawler runs are read only when the decision needs them.
+///
+/// A crawl left `blocked` waits for a person: it is probed again on the
+/// daemon's own cadence for its reason (`daemon::blocked_hold_ms`, from the
+/// block's last word and from this process's last re-probe), or at once
+/// after a probe found access granted, and never on staleness, the failure
+/// counter or the 15-minute cooldown, which a block neither spends nor
+/// waits for. Any other state passes the cooldown first, spending it on the
+/// call, not on a start: a server's read path asks on every call.
+fn lazy_spawn_due(
+    state: &Value,
+    now_ms: u64,
+    clocks: &LazyClocks,
+    access_granted_ms: impl FnOnce() -> Option<u64>,
+    failure_backoff_ms: u64,
+    auto_refresh_hours: u64,
+    crawl_running: impl FnOnce() -> bool,
+) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
     let state_str = state
         .get("state")
         .and_then(|v| v.as_str())
         .unwrap_or("never_run");
+    if state_str == "blocked" {
+        let last_probe = match clocks.last_probe_ms.load(SeqCst) {
+            0 => None,
+            at => Some(at),
+        };
+        if !blocked_probe_due(
+            state,
+            last_probe,
+            access_granted_ms(),
+            now_ms,
+            failure_backoff_ms,
+        ) {
+            return false;
+        }
+        clocks.last_probe_ms.store(now_ms, SeqCst);
+        return true;
+    }
+    let last = clocks.last_call_ms.load(SeqCst);
+    if now_ms.saturating_sub(last) < LAZY_COOLDOWN_MS {
+        return false;
+    }
+    clocks.last_call_ms.store(now_ms, SeqCst);
     let failures = state.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
     // cached liveness: this is only the early stand-down check — the
     // authoritative already_running check inside spawn_crawl is always
     // fresh, so a stale "alive" can delay a respawn by the TTL at most and
     // can never double-spawn.
-    let is_running = state_str == "running" && crawl_running_cached();
-    if is_running {
-        return;
+    if state_str == "running" && crawl_running() {
+        return false;
     }
-    let hours: u64 = {
-        let cfg = bite_core::config::Config::cached();
-        cfg.auto_refresh_hours.unwrap_or(24)
-    };
     let stale = state
         .get("updated_at")
         .and_then(|v| v.as_str())
@@ -1932,11 +2031,39 @@ fn auto_refresh_if_stale() {
         .unwrap_or(u64::MAX);
     // never_run → immediately useful; failed → retry (but a crash loop
     // backs off to 24 h staleness after 5 consecutive failures — the
-    // LAST_SPAWN cooldown is per-process and can't bound fresh CLIs);
+    // cooldown is per-process and can't bound fresh CLIs);
     // cancelled is user intent — never eagerly respawned.
-    if respawn_eligible(state_str, stale, hours, failures) {
-        let _ = spawn_crawl(&json!({}));
-    }
+    respawn_eligible(state_str, stale, auto_refresh_hours, failures)
+}
+
+/// Whether the lazy path probes a `blocked` crawl state again now: the
+/// daemon's own rule (`daemon::crawl_due_at`), read from the same file the
+/// way a tick reads it, so a server with no indexer on duty never probes
+/// inside a block's hold. `last_spawn_ms` is this process's last re-probe
+/// of a blocked crawl (`LazyClocks::last_probe_ms`), never a mere call.
+fn blocked_probe_due(
+    state: &Value,
+    last_spawn_ms: Option<u64>,
+    access_granted_ms: Option<u64>,
+    now_ms: u64,
+    failure_backoff_ms: u64,
+) -> bool {
+    let seen = crate::daemon::seen_from_state(Some(state));
+    let input = crate::daemon::TickInput {
+        crawl_state: &seen.state,
+        bulk_job: seen.bulk,
+        crawler_alive: false,
+        last_completed_ms: seen.last_completed_ms,
+        updated_at_ms: seen.updated_at_ms,
+        now_ms,
+        failures: seen.failures,
+        failure_backoff_ms,
+        staged: 0,
+        last_spawn_ms,
+        blocked_reason: seen.reason.as_deref(),
+        access_granted_ms,
+    };
+    crate::daemon::decide(&input).spawn
 }
 
 /// Auto-refresh decision. `age_ms` is the crawl-state updated_at age,
@@ -4383,6 +4510,7 @@ mod tests {
             last_errors: Vec<String>,
             purge_scopes: Vec<bite_index::PurgeScope>,
             jobs: Value,
+            access_granted_ms: Option<u64>,
         }
 
         impl Situation {
@@ -4398,6 +4526,7 @@ mod tests {
                     last_errors: Vec::new(),
                     purge_scopes: Vec::new(),
                     jobs: json!({ "jobs": [], "pending_batches": 0 }),
+                    access_granted_ms: None,
                 }
             }
 
@@ -4415,6 +4544,7 @@ mod tests {
                         agent: &self.agent,
                         beat: self.beat.clone(),
                         failure_backoff_ms: 24 * 60 * MINUTE,
+                        access_granted_ms: self.access_granted_ms,
                         uid: 501,
                         now_ms: NOW,
                     }),
@@ -5120,14 +5250,14 @@ mod tests {
             s.alive = true;
             assert!(
                 s.hint()
-                    .starts_with("Mail is not answering the crawler: open Mail"),
+                    .starts_with("Mail is open and allowed but not answering the crawler"),
                 "{}",
                 s.hint()
             );
             s.alive = false;
             assert!(
                 s.hint()
-                    .starts_with("Mail is not answering the crawler: open Mail"),
+                    .starts_with("Mail is open and allowed but not answering the crawler"),
                 "{}",
                 s.hint()
             );
@@ -5384,6 +5514,360 @@ mod tests {
                     && hint.contains("`bite index rebuild --full`"),
                 "{hint}"
             );
+        }
+
+        /// A crawl state the worker left `blocked` for `reason`, with its
+        /// probe, written `age_ms` ago after a pass that ended before the
+        /// mirrors.
+        fn blocked_state(reason: &str, probe: &str, age_ms: u64) -> Value {
+            json!({
+                "job_id": "crawl-9", "state": "blocked", "processed": 0, "found": 0,
+                "window": "blocked: Mail is not running", "failures": 2,
+                "updated_at": rfc3339(NOW - age_ms), "mail_completed_at": NOW - 3 * DAY,
+                "reason": reason, "probe": probe,
+                "mirrors": record(&[
+                    ("calendar", entry(false, Some("pending"))),
+                    ("reminders", entry(false, Some("pending"))),
+                    ("contacts", entry(false, Some("pending"))),
+                ]),
+            })
+        }
+
+        /// int-s3zjz1#ac3, #ac6 (dec-39q2g1, dec-5012a0): a blocked crawl names
+        /// its reason and probe under `last_crawl`, as tokens and nowhere
+        /// else; Mail's coverage names the reason and the mirrors were not
+        /// reached; the indexer is blocked, `next` reports the hold of the
+        /// reason, and the hint says what a person does for it.
+        #[test]
+        fn a_blocked_crawl_names_its_reason_its_hold_and_what_to_do() {
+            let mut s = Situation::new(Some(blocked_state(
+                "needs_permission",
+                "mail_automation:-1743",
+                MINUTE,
+            )));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - 30_000, true));
+            let v = s.status();
+            let last = &v["last_crawl"];
+            assert_eq!(last["state"], "blocked");
+            assert_eq!(last["reason"], "needs_permission");
+            assert_eq!(last["probe"], "mail_automation:-1743");
+            assert_eq!(last["failures"], 2, "a block leaves the counter");
+            assert_eq!(
+                sorted_keys(last),
+                [
+                    "age_ms",
+                    "failures",
+                    "found",
+                    "job_id",
+                    "probe",
+                    "processed",
+                    "reason",
+                    "state",
+                    "updated_at",
+                    "window"
+                ]
+            );
+            assert_eq!(v["crawl"], json!({ "alive": false, "state": "idle" }));
+            let coverage = &v["coverage"];
+            assert_eq!(coverage["mail"]["synced"], false);
+            assert_eq!(coverage["mail"]["reason"], "needs_permission");
+            for source in ["calendar", "reminders", "contacts"] {
+                assert_eq!(coverage[source]["reason"], "not_reached", "{source}");
+            }
+            assert_eq!(coverage["complete"], false);
+            let indexer = &v["indexer"];
+            assert_eq!(indexer["state"], "blocked");
+            assert_eq!(
+                indexer["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW + 4 * MINUTE,
+                    "in_ms": 4 * MINUTE,
+                    "held_by": "spacing",
+                }),
+                "a missing permission is probed again 5 minutes after the block"
+            );
+            let hint = v["hint"].as_str().expect("a hint");
+            assert!(hint.contains("`bite doctor --fix`"), "{hint}");
+            assert!(hint.contains("Automation"), "{hint}");
+            assert!(hint.contains("launchd"), "{hint}");
+            assert!(
+                hint.ends_with("crawls resume by themselves within about 5 minutes of the grant"),
+                "{hint}"
+            );
+
+            // Mail closed: its own word, a 2-minute hold, and open Mail
+            s.file = Some(blocked_state(
+                "mail_not_running",
+                "mail_automation:-600",
+                MINUTE,
+            ));
+            let v = s.status();
+            assert_eq!(v["last_crawl"]["reason"], "mail_not_running");
+            assert_eq!(v["last_crawl"]["probe"], "mail_automation:-600");
+            assert_eq!(v["coverage"]["mail"]["reason"], "mail_not_running");
+            assert_eq!(v["indexer"]["state"], "blocked");
+            assert_eq!(
+                v["indexer"]["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW + MINUTE,
+                    "in_ms": MINUTE,
+                    "held_by": "spacing",
+                })
+            );
+            assert_eq!(
+                v["hint"],
+                "Mail is not running, and bite never opens it: open Mail, and the indexer retries every 2 minutes"
+            );
+
+            // a reason this build does not know: the crawl interval, and
+            // `bite doctor` says what
+            s.file = Some(blocked_state("something_new", "mail_accounts:none", MINUTE));
+            let v = s.status();
+            assert_eq!(v["last_crawl"]["reason"], "something_new");
+            assert_eq!(v["coverage"]["mail"]["reason"], "something_new");
+            assert_eq!(v["indexer"]["next"]["in_ms"], 14 * MINUTE);
+            assert!(
+                v["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`bite doctor` says what"),
+                "{v}"
+            );
+
+            // tokens only: anything else is left out, and Mail reads unknown
+            let mut file = blocked_state("x", "y", MINUTE);
+            file["reason"] = json!("Mail at /Users/me/Library is closed");
+            file["probe"] = json!("mail_automation:-1743 /Users/me");
+            s.file = Some(file);
+            let v = s.status();
+            assert!(v["last_crawl"].get("reason").is_none(), "{v}");
+            assert!(v["last_crawl"].get("probe").is_none(), "{v}");
+            assert_eq!(v["coverage"]["mail"]["reason"], "unknown");
+            assert_eq!(v["indexer"]["next"]["in_ms"], 14 * MINUTE);
+            assert!(!v.to_string().contains("/Users"), "{v}");
+
+            // a fresh watermark is still synced: the block holds no data back
+            let mut file = blocked_state("mail_not_running", "mail_automation:-600", MINUTE);
+            file["mail_completed_at"] = json!(NOW - 2 * MINUTE);
+            s.file = Some(file);
+            let v = s.status();
+            assert_eq!(v["coverage"]["mail"]["synced"], true);
+            assert_eq!(v["coverage"]["mail"]["reason"], Value::Null);
+            assert_eq!(
+                v["indexer"]["next"]["held_by"], "spacing",
+                "no watermark gate while blocked"
+            );
+
+            // a probe that found access granted after the block lifts it
+            s.file = Some(blocked_state(
+                "needs_permission",
+                "mail_automation:-1743",
+                MINUTE,
+            ));
+            s.access_granted_ms = Some(NOW - 10_000);
+            assert_eq!(
+                s.status()["indexer"]["next"],
+                json!({ "action": "crawl", "at_ms": NOW, "in_ms": 0, "held_by": null })
+            );
+            s.access_granted_ms = None;
+
+            // any other state carries neither key, whatever the file holds
+            for state in ["failed", "done", "cancelled", "waiting_mail", "running"] {
+                let mut file = blocked_state("needs_permission", "mail_automation:-1743", MINUTE);
+                file["state"] = json!(state);
+                s.file = Some(file);
+                s.alive = false;
+                let v = s.status();
+                assert!(v["last_crawl"].get("reason").is_none(), "{state}: {v}");
+                assert!(v["last_crawl"].get("probe").is_none(), "{state}: {v}");
+                assert_ne!(
+                    v["coverage"]["mail"]["reason"], "needs_permission",
+                    "{state}"
+                );
+                s.alive = true;
+                let v = s.status();
+                assert!(v["crawl"].get("reason").is_none(), "{state}: {v}");
+                assert!(v["crawl"].get("probe").is_none(), "{state}: {v}");
+            }
+            // a worker alive beside a blocked file is the present: a crawl
+            // starting, with none of the block's words
+            let mut s = Situation::new(Some(blocked_state(
+                "needs_permission",
+                "mail_automation:-1743",
+                MINUTE,
+            )));
+            s.alive = true;
+            let v = s.status();
+            assert_eq!(v["crawl"]["state"], "running");
+            assert!(v["crawl"].get("reason").is_none(), "{v}");
+        }
+
+        /// int-s3zjz1#ac3: a `bite mcp` server with no indexer on duty starts
+        /// crawls itself, and probes a blocked crawl on the daemon's own
+        /// rule: never inside the hold of its reason, at once after a probe
+        /// found access granted, and whatever the failure counter says.
+        #[test]
+        fn the_lazy_path_probes_a_blocked_crawl_on_the_daemons_cadence() {
+            let cap = 24 * 60 * MINUTE;
+            let due = |reason: &str, age_ms: u64, failures: u64, granted: Option<u64>| {
+                let mut file = blocked_state(reason, "mail_automation:-1743", age_ms);
+                file["failures"] = json!(failures);
+                blocked_probe_due(&file, None, granted, NOW, cap)
+            };
+            for (reason, hold) in [
+                ("mail_not_running", 2 * MINUTE),
+                ("needs_permission", 5 * MINUTE),
+                ("something_new", 15 * MINUTE),
+            ] {
+                assert!(!due(reason, hold - 1, 0, None), "{reason}: inside the hold");
+                assert!(due(reason, hold, 0, None), "{reason}: the hold has passed");
+                assert!(due(reason, hold, 9, None), "{reason}: no failure backoff");
+                assert!(
+                    due(reason, MINUTE, 0, Some(NOW - 10_000)),
+                    "{reason}: a grant after the block lifts it"
+                );
+                assert!(
+                    !due(reason, MINUTE, 0, Some(NOW - 2 * MINUTE)),
+                    "{reason}: a grant before the block does not"
+                );
+            }
+            // this process's own last attempt holds as long as the block's word
+            let file = blocked_state("needs_permission", "mail_automation:-1743", 20 * MINUTE);
+            assert!(!blocked_probe_due(
+                &file,
+                Some(NOW - MINUTE),
+                None,
+                NOW,
+                cap
+            ));
+            assert!(blocked_probe_due(
+                &file,
+                Some(NOW - 5 * MINUTE),
+                None,
+                NOW,
+                cap
+            ));
+        }
+
+        /// int-s3zjz1#ac3, through the lazy path's whole decision with its
+        /// clocks: a server called every minute while the crawl is blocked
+        /// for a permission re-probes it every 5 minutes (the block's hold,
+        /// not the 15-minute cooldown), only a real re-probe is stamped, a
+        /// grant lifts the block at the next call, and a block neither
+        /// spends nor waits for the cooldown of the other states.
+        #[test]
+        fn the_lazy_path_holds_a_blocked_crawl_by_its_own_hold_and_lifts_it_on_a_grant() {
+            let cap = 24 * 60 * MINUTE;
+            let clocks = LazyClocks {
+                last_call_ms: AtomicU64::new(0),
+                last_probe_ms: AtomicU64::new(0),
+            };
+            // The block's last word, 20 minutes before NOW; every re-probe
+            // ends blocked again, which a server reads as the same word
+            // moved on (the worker rewrites the state).
+            let mut file = blocked_state("needs_permission", "mail_automation:-1743", 20 * MINUTE);
+            let mut grant: Option<u64> = None;
+            let call = |at: u64, file: &Value, grant: Option<u64>| {
+                lazy_spawn_due(
+                    file,
+                    at,
+                    &clocks,
+                    || grant,
+                    cap,
+                    24,
+                    || panic!("a blocked crawl never asks whether a crawler runs"),
+                )
+            };
+            let mut probes = Vec::new();
+            for minute in 0..16 {
+                let at = NOW + minute * MINUTE;
+                if call(at, &file, grant) {
+                    probes.push(minute);
+                    // the re-probe ends blocked again a second later
+                    file["updated_at"] = json!(rfc3339(at + 1000));
+                }
+            }
+            assert_eq!(
+                probes,
+                vec![0, 6, 12],
+                "every 5 minutes after the last word"
+            );
+            assert_eq!(
+                clocks.last_probe_ms.load(Ordering::SeqCst),
+                NOW + 12 * MINUTE
+            );
+            assert_eq!(
+                clocks.last_call_ms.load(Ordering::SeqCst),
+                0,
+                "a block spends no cooldown"
+            );
+            // a person grants access a minute after the last re-probe: the
+            // next call probes at once, though the hold has 3 minutes to go
+            let after = NOW + 13 * MINUTE;
+            grant = Some(after);
+            assert!(
+                call(after + 1000, &file, grant),
+                "the grant lifts the block"
+            );
+            // ... once: that start spent it, and a crawl that died before
+            // writing waits out the hold like any other
+            assert!(!call(after + 2000, &file, grant), "the grant is spent");
+            assert!(!call(after + 4 * MINUTE, &file, grant));
+            assert!(call(after + 1000 + 5 * MINUTE, &file, grant));
+            // a stamp from the future (the clock stepped back) lifts nothing
+            let mut fresh = blocked_state("needs_permission", "mail_automation:-1743", MINUTE);
+            fresh["updated_at"] = json!(rfc3339(NOW + 40 * MINUTE));
+            let clocks = LazyClocks {
+                last_call_ms: AtomicU64::new(0),
+                last_probe_ms: AtomicU64::new(NOW + 40 * MINUTE),
+            };
+            assert!(!lazy_spawn_due(
+                &fresh,
+                NOW + 41 * MINUTE,
+                &clocks,
+                || Some(NOW + 50 * MINUTE),
+                cap,
+                24,
+                || false,
+            ));
+
+            // any other state keeps the 15-minute cooldown per call, a
+            // block before it notwithstanding
+            let clocks = LazyClocks {
+                last_call_ms: AtomicU64::new(0),
+                last_probe_ms: AtomicU64::new(0),
+            };
+            let never = json!({ "state": "never_run" });
+            assert!(lazy_spawn_due(
+                &never,
+                NOW,
+                &clocks,
+                || None,
+                cap,
+                24,
+                || false
+            ));
+            assert!(!lazy_spawn_due(
+                &never,
+                NOW + 14 * MINUTE,
+                &clocks,
+                || None,
+                cap,
+                24,
+                || false
+            ));
+            assert!(lazy_spawn_due(
+                &never,
+                NOW + 15 * MINUTE,
+                &clocks,
+                || None,
+                cap,
+                24,
+                || false
+            ));
         }
 
         /// Text from files is cut down to words that name no file.

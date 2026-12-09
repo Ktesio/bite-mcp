@@ -171,9 +171,11 @@ note. Run as root over another account's home folder
 (`sudo` keeps `HOME` on macOS), `bite daemon install`, `bite daemon
 uninstall` and `bite setup` refuse before writing anything.
 
-The indexer's first crawl starts as soon as it is registered, so Mail
-indexing, and the one-time "wants to control Mail" prompt, begin right
-after `bite setup` or `bite daemon install`, from launchd. The agent
+The indexer's first crawl starts as soon as it is registered, right
+after `bite setup` or `bite daemon install`, from launchd. It never
+raises a prompt itself: if the indexer may not control Mail yet, the
+crawl stops as `blocked`, `bite doctor` names why, and `bite doctor
+--fix` has the indexer ask macOS. The agent
 keeps no log of its own (launchd drops what the daemon prints): what a
 tick did, and what it ran into, is in the heartbeat that
 `bite index status` shows under `indexer`.
@@ -233,6 +235,20 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
   indexed time against the 365-day horizon and the age of its watermark.
   `coverage.complete` is true only when every source is synced and the Mail
   watermark is no older than 15 minutes.
+- A **blocked** crawl is waiting for you, not failing: `crawl` or
+  `last_crawl` reads `blocked` with a `reason` and the `probe` that
+  found it: `needs_permission` (macOS has not let bite control Mail, or
+  never asked) or `mail_not_running` (bite never opens Mail; open it).
+  The crawl worker stops after that one check instead of retrying for a
+  day, and the indexer checks again by itself: every 2 minutes while Mail
+  is closed, every 5 while a permission is missing. Neither the indexer
+  nor its worker ever shows a permission dialog. For a permission, run
+  `bite doctor --fix`: it opens the Settings pane and has launchd run
+  `bite daemon probe` as the indexer, the one command that may ask, so the
+  grant lands on the program that crawls and not on your terminal. Answer
+  the dialog and the next check carries on; `bite doctor` exits 2 until
+  then. Full Disk Access cannot be asked for at all: it is added by hand
+  in Settings.
 - **`indexer`** says whether the indexer is installed and its daemon
   alive, what it is doing (`idle`, `running`, `blocked` or `backoff`; with
   no daemon, the login item's own word) and, under `next`, what it does

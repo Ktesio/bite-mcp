@@ -621,6 +621,19 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
             // Read-only, and it asks nothing of launchd: one JSON object,
             // exit 0 whatever it says.
             crate::cli::DaemonCmd::Status => finish(as_json(crate::login_item::agent_status())?),
+            // The one command that may show the Mail dialog: it prints its
+            // verdict, then a probe launchd started removes its own job, on
+            // every way out (a job left behind is started again every ten
+            // seconds): after printing, and through the guard on an error
+            // or a panic.
+            crate::cli::DaemonCmd::Probe => {
+                let _job = crate::probe::LeaveOnDrop::launchd();
+                let (code, out) = crate::probe::run();
+                let printed = finish(out);
+                crate::probe::leave_launchd();
+                printed?;
+                Ok(code)
+            }
         },
 
         Cmd::Index { cmd } => {
