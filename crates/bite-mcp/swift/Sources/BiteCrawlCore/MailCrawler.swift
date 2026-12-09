@@ -319,7 +319,12 @@ public enum MailCrawler {
         guard let data = try? Data(contentsOf: statePath()),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               obj["state"] as? String == "blocked" else { return (nil, nil) }
-        return (obj["reason"] as? String, obj["probe"] as? String)
+        // re-checked against the vocabulary and the token shape: the file
+        // may have been edited or written by a worker of another build, and
+        // an echo must not reassert what the worker itself never wrote
+        let reason = (obj["reason"] as? String).flatMap { AccessReason(rawValue: $0)?.rawValue }
+        let probe = (obj["probe"] as? String).flatMap { AccessProbe.isToken($0) ? $0 : nil }
+        return (reason, probe)
     }
 
     /// `reason` and `probe` (additive keys, dec-39q2g1) are written only
@@ -636,14 +641,21 @@ public enum MailCrawler {
             if CrawlState.shared.isCancelled { break }
             let check = access()
             if let reason = check.reason, reason.blocks { return block(reason, check) }
-            // granted, or a check that did not answer plainly: the listing
-            // decides, as it did before the check existed, so an odd answer
-            // from TCC can only cost a wait, never the crawl
-            let answer = accounts()
-            if let names = answer.names { return .accounts(names) }
-            let listing = AccessProbe(name: AccessProbe.mailAccounts, code: answer.code)
-            if let reason = listing.reason, reason.blocks { return block(reason, listing) }
-            let diag = check.reason == nil ? (lastError ?? listing.token) : check.token
+            // Only a granted check (code 0) lets a script run. A check that
+            // did not answer, or answered with a code nobody maps, may mean
+            // access was never asked: a script now would raise the dialog
+            // with nobody there (dec-b3hffa), so it costs a wait, and the
+            // next attempt asks the check again.
+            var diag = check.token
+            if check.reason == nil {
+                let answer = accounts()
+                if let names = answer.names { return .accounts(names) }
+                let listing = AccessProbe(name: AccessProbe.mailAccounts, code: answer.code)
+                if let reason = listing.reason, reason.blocks { return block(reason, listing) }
+                // the token, never Mail's own error text: it can name an
+                // account or a mailbox, and the window reaches the status
+                diag = listing.token
+            }
             writeState(jobID: jobID, state: "waiting_mail", processed: 0, found: 0,
                        window: "attempt \(attempt + 1)/\(maxWaitAttempts) — \(diag)")
             progress("waiting_mail", 0, 0)

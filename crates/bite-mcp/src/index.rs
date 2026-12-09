@@ -1195,8 +1195,8 @@ fn status_hint(
         || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
     if waiting_for_mail {
         return Some(
-            "Mail is not answering the crawler: open Mail, and approve its automation prompt \
-             if it is showing; a crawl that waits 24 h gives up"
+            "Mail is open and allowed but not answering the crawler: give it a moment, or quit \
+             and reopen it; a crawl that waits 24 h gives up"
                 .to_string(),
         );
     }
@@ -5201,14 +5201,14 @@ mod tests {
             s.alive = true;
             assert!(
                 s.hint()
-                    .starts_with("Mail is not answering the crawler: open Mail"),
+                    .starts_with("Mail is open and allowed but not answering the crawler"),
                 "{}",
                 s.hint()
             );
             s.alive = false;
             assert!(
                 s.hint()
-                    .starts_with("Mail is not answering the crawler: open Mail"),
+                    .starts_with("Mail is open and allowed but not answering the crawler"),
                 "{}",
                 s.hint()
             );

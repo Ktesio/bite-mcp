@@ -1,4 +1,6 @@
 import XCTest
+import EventKit
+import Contacts
 @testable import BiteCrawlCore
 
 /// int-s3zjz1: a crawl that cannot reach Mail names one reason and stops
@@ -167,6 +169,70 @@ final class CrawlAccessTests: XCTestCase {
         XCTAssertEqual(try stateFile()["probe"] as? String, "mail_accounts:-1743")
     }
 
+    func testACheckThatDoesNotAnswerRunsNoScript() throws {
+        // dec-b3hffa: only a granted check (code 0) lets a script run; a
+        // slow or unmapped answer may mean access was never asked
+        for code in [nil, -1712, -50, 1] as [Int?] {
+            var states: [String] = []
+            let out = MailCrawler.awaitMailAccess(
+                jobID: "crawl-1", maxWaitAttempts: 2, waitInterval: 1,
+                access: { AccessProbe(name: AccessProbe.mailAutomation, code: code) },
+                accounts: { XCTFail("no script before a granted check (\(String(describing: code)))"); return (nil, nil) },
+                sleep: { _ in },
+                progress: { state, p, f in states.append(state); self.echo(state, p, f) })
+            XCTAssertEqual(out, .stopped("failed"), "\(String(describing: code))")
+            XCTAssertEqual(states, ["waiting_mail", "waiting_mail", "failed"])
+        }
+    }
+
+    func testTheWaitingWindowNamesNoMailText() throws {
+        // dec-8rh1vh: Mail's own error text can name an account or a mailbox
+        lastError = "Can't get account \"x@y.com\" of mailbox \"Clients\""
+        _ = MailCrawler.awaitMailAccess(
+            jobID: "crawl-1", maxWaitAttempts: 1, waitInterval: 1,
+            access: { AccessProbe(name: AccessProbe.mailAutomation, code: 0) },
+            accounts: { (nil, -1712) },
+            sleep: { _ in }, progress: { state, p, f in
+                if state == "waiting_mail" {
+                    let window = (try? self.stateFile()["window"] as? String) ?? ""
+                    XCTAssertFalse(window.contains("x@y.com"), window)
+                    XCTAssertFalse(window.contains("Clients"), window)
+                }
+                self.echo(state, p, f)
+            })
+    }
+
+    func testAnEchoOfABlockOnlyKeepsTokensTheWorkerCouldHaveWritten() throws {
+        MailCrawler.writeState(jobID: "crawl-1", state: "blocked", processed: 0, found: 0, window: "w",
+                               reason: "/Users/x/Mail", probe: "/Users/x/Mail/Clients")
+        echo("blocked", 0, 0)
+        let file = try stateFile()
+        XCTAssertNil(file["reason"], "a word outside the vocabulary is not echoed")
+        XCTAssertNil(file["probe"], "a probe outside the token shape is not echoed")
+    }
+
+    func testTheProbeTokenShapeIsOneFunction() {
+        for text in ["mail_automation:-1743", "mail_accounts:none", "a:0"] { XCTAssertTrue(AccessProbe.isToken(text), text) }
+        for text in ["", ":1", "a:", "a:1:2", "A:1", "mail accounts:1", "/Users/x:1", "a:1234567", "a:--1", "a:x",
+                     String(repeating: "a", count: 33) + ":1"] {
+            XCTAssertFalse(AccessProbe.isToken(text), text)
+        }
+    }
+
+    func testOnlyAFullGrantLetsAMirrorRead() {
+        for status in [EKAuthorizationStatus.notDetermined, .restricted, .denied] {
+            XCTAssertFalse(MirrorAccess.granted(status), "\(status)")
+        }
+        if #available(macOS 14.0, *) {
+            XCTAssertTrue(MirrorAccess.granted(EKAuthorizationStatus.fullAccess))
+            XCTAssertFalse(MirrorAccess.granted(EKAuthorizationStatus.writeOnly))
+        }
+        XCTAssertTrue(MirrorAccess.granted(CNAuthorizationStatus.authorized))
+        for status in [CNAuthorizationStatus.notDetermined, .restricted, .denied] {
+            XCTAssertFalse(MirrorAccess.granted(status), "\(status)")
+        }
+    }
+
     func testAGrantedProbeGoesOnToTheAccounts() throws {
         // int-s3zjz1#ac2
         seedFailures(2)
@@ -308,9 +374,13 @@ final class CrawlAccessTests: XCTestCase {
         let check = try span(mailAE, from: "func automationAccess()", to: "\n    }\n")
         XCTAssertTrue(check.contains("askUserIfNeeded: false"))
         // main.swift reaches the ask only behind --ask
-        let probe = try span(main, from: "case \"--probe-mail\":", to: "exit(0)")
-        XCTAssertTrue(probe.contains("ask ? MailAE.automationAccessAskingUser() : MailAE.automationAccess()"))
+        let probe = try span(main, from: "if probeMail {", to: "exit(0)")
+        XCTAssertTrue(probe.contains("askRequested ? MailAE.automationAccessAskingUser() : MailAE.automationAccess()"))
         XCTAssertEqual(count("AskingUser", in: code(main)), 1)
+        // the permission call has one definition and two wrappers, and its
+        // only other argument position is a literal in them
+        XCTAssertEqual(count("determinePermission(", in: code(all)), 3)
+        XCTAssertEqual(count("AEDeterminePermissionToAutomateTarget", in: code(all)), 1)
     }
 
     func testTheCrawlJobCallsNothingThatCanRaiseADialog() throws {
@@ -331,6 +401,8 @@ final class CrawlAccessTests: XCTestCase {
         let gate = try XCTUnwrap(runJob.range(of: "awaitMailAccess("))
         let script = try XCTUnwrap(runJob.range(of: "MailAE.mailboxList("))
         XCTAssertLessThan(gate.lowerBound, script.lowerBound)
+        // nothing talks to Mail before the gate, whatever it is called
+        XCTAssertFalse(runJob[..<gate.lowerBound].contains("MailAE."), "a script call before the gate")
         XCTAssertTrue(job.contains("MailAE.automationAccess()"))
     }
 
@@ -338,9 +410,10 @@ final class CrawlAccessTests: XCTestCase {
         // dec-b3hffa: the worker reads the state macOS holds and never asks
         for (name, text) in try coreSources() {
             let body = code(text)
-            for banned in ["requestAccess", "requestFullAccess"] {
-                XCTAssertFalse(body.contains(banned), "\(name) calls \(banned)")
-            }
+            let asking = try NSRegularExpression(pattern: "request\\w*Access")
+            let hits = asking.matches(in: body, range: NSRange(body.startIndex..., in: body))
+                .compactMap { Range($0.range, in: body).map { String(body[$0]) } }
+            XCTAssertEqual(hits, [], "\(name) asks for access")
         }
     }
 

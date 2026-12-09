@@ -42,8 +42,8 @@ public enum AccessReason: String, CaseIterable {
     /// The `window` sentence a person reads in the crawl state.
     public var sentence: String {
         switch self {
-        case .needsPermission: return "blocked: bite-crawl is not allowed to automate Mail"
-        case .mailNotRunning: return "blocked: Mail is not running"
+        case .needsPermission: return "Mail has not allowed bite to control it: run `bite doctor --fix`"
+        case .mailNotRunning: return "Mail is not running: open Mail, and the indexer carries on"
         case .mailUnresponsive: return "Mail is not answering"
         }
     }
@@ -87,5 +87,16 @@ public struct AccessProbe: Equatable {
             codeText = "none"
         }
         return "\(cleanName.isEmpty ? "probe" : cleanName):\(codeText)"
+    }
+
+    /// Whether `text` has the shape `token(name:code:)` writes:
+    /// `[a-z_]{1,32}:(-?[0-9]{1,6}|none)`.
+    public static func isToken(_ text: String) -> Bool {
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, (1...32).contains(parts[0].count),
+              parts[0].allSatisfy({ $0 == "_" || ("a"..."z").contains($0) }) else { return false }
+        if parts[1] == "none" { return true }
+        let digits = parts[1].hasPrefix("-") ? parts[1].dropFirst() : parts[1]
+        return (1...6).contains(digits.count) && digits.allSatisfy { ("0"..."9").contains($0) }
     }
 }

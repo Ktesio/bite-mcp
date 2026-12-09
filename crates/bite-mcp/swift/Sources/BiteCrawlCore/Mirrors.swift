@@ -13,22 +13,24 @@ import Contacts
 /// as not granted, which is `needs_permission`, and `bite doctor --fix` is
 /// where the question is put.
 enum MirrorAccess {
-    static func eventGranted() -> Bool {
-        if #available(macOS 14.0, *) {
-            return EKEventStore.authorizationStatus(for: .event) == .fullAccess
-        }
-        return EKEventStore.authorizationStatus(for: .event) == .authorized
+    static func eventGranted() -> Bool { granted(EKEventStore.authorizationStatus(for: .event)) }
+
+    static func reminderGranted() -> Bool { granted(EKEventStore.authorizationStatus(for: .reminder)) }
+
+    static func contactsGranted() -> Bool { granted(CNContactStore.authorizationStatus(for: .contacts)) }
+
+    /// Only full access reads events and reminders: not determined, refused,
+    /// restricted and write-only (an app that may add but not read) are all
+    /// a mirror that cannot run.
+    static func granted(_ status: EKAuthorizationStatus) -> Bool {
+        if #available(macOS 14.0, *) { return status == .fullAccess }
+        return status == .authorized
     }
 
-    static func reminderGranted() -> Bool {
-        if #available(macOS 14.0, *) {
-            return EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
-        }
-        return EKEventStore.authorizationStatus(for: .reminder) == .authorized
-    }
-
-    static func contactsGranted() -> Bool {
-        CNContactStore.authorizationStatus(for: .contacts) == .authorized
+    /// Only a full grant reads contacts; any narrower one stages part of the
+    /// book and would pass for the whole of it.
+    static func granted(_ status: CNAuthorizationStatus) -> Bool {
+        status == .authorized
     }
 }
 

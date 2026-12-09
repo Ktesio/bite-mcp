@@ -32,6 +32,8 @@ var bulkSelection = BulkSelection()
 var setRead: Bool?
 var setFlagged: Bool?
 var setJunk: Bool?
+var probeMail = false
+var askRequested = false
 
 func fatalArg(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("[worker] \(msg)\n".utf8))
@@ -115,38 +117,43 @@ while let arg = it.next() {
             fatalArg("--set-junk expects true|false")
         }
         setJunk = v
-    case "--probe-mail":
-        // Doctor diagnostic: can THIS binary read Mail data through OSA?
-        // 0 accounts is a configuration state, not a TCC denial — report
-        // it distinctly so doctor doesn't send users permission-chasing.
-        // Without --ask the permission is checked first and the count runs
-        // only once it is granted, so the probe never raises the dialog;
-        // --ask (passed by `bite daemon probe`, a command a person runs)
-        // is the one way this binary asks.
-        let ask = CommandLine.arguments.contains("--ask")
-        let access = ask ? MailAE.automationAccessAskingUser() : MailAE.automationAccess()
-        let blocked = access.reason.flatMap { $0.blocks ? $0 : nil }
-        let n = blocked == nil ? MailAE.probeMailAccounts() : nil
-        let verdict: String
-        switch n {
-        case .some(let c) where c > 0: verdict = "authorized"
-        case .some(let c) where c == 0: verdict = "no_accounts"
-        default: verdict = "denied_or_empty"
-        }
-        var line = "{\"mail_automation\": \"\(verdict)\", \"accounts\": \(n ?? -1)"
-        if n == nil {
-            // the probe that failed: the check when it refused, else the count
-            let failed = blocked != nil
-                ? access
-                : AccessProbe(name: AccessProbe.mailAccounts, code: lastTransportError().number)
-            let reason = AccessReason.forProbe(code: failed.code)
-            line += ", \"reason\": \"\(reason.rawValue)\", \"probe\": \"\(failed.token)\""
-        }
-        if ask { line += ", \"asked\": true" }
-        print(line + "}")
-        exit(0)
+    case "--probe-mail": probeMail = true
+    case "--ask": askRequested = true
     default: break
     }
+}
+if probeMail {
+    // Doctor diagnostic: can THIS binary read Mail data through OSA?
+    // 0 accounts is a configuration state, not a TCC denial — report
+    // it distinctly so doctor doesn't send users permission-chasing.
+    // Without --ask the permission is checked first and a script runs only
+    // once it is granted (code 0), so the probe never raises the dialog;
+    // --ask (passed by `bite daemon probe`, a command a person runs) is the
+    // one way this binary asks. Read as a flag of its own, wherever it
+    // stands in the arguments, never as another flag's value.
+    let access = askRequested ? MailAE.automationAccessAskingUser() : MailAE.automationAccess()
+    let n = access.code == 0 ? MailAE.probeMailAccounts() : nil
+    let verdict: String
+    switch n {
+    case .some(let c) where c > 0: verdict = "authorized"
+    case .some(let c) where c == 0: verdict = "no_accounts"
+    default: verdict = "denied_or_empty"
+    }
+    var line = "{\"mail_automation\": \"\(verdict)\", \"accounts\": \(n ?? -1)"
+    if n == nil {
+        // the probe that failed: the check when it did not grant, else the
+        // count; a code of 0 or none from the count says nothing, so it is
+        // written as none
+        let failed = access.code != 0
+            ? access
+            : AccessProbe(name: AccessProbe.mailAccounts,
+                          code: lastTransportError().number.flatMap { $0 == 0 ? nil : $0 })
+        let reason = AccessReason.forProbe(code: failed.code)
+        line += ", \"reason\": \"\(reason.rawValue)\", \"probe\": \"\(failed.token)\""
+    }
+    if askRequested { line += ", \"asked\": true" }
+    print(line + "}")
+    exit(0)
 }
 if workerMode == "bulk" {
     jobID = "bulk-\(Int(Date().timeIntervalSince1970))"
