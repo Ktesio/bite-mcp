@@ -141,10 +141,13 @@ bite daemon run (Rust): ticks every minute, starts a crawl when one is
    [docs/setup.md](docs/setup.md).
 2. First call per app shows macOS's own permission prompt once (Calendar,
    Reminders, Contacts, and one "wants to control Mail" prompt per SB app).
-   The crawl worker is a separate binary with its own TCC identity, so Mail
-   indexing raises one more "wants to control Mail" prompt of its own — see
+   The indexer and its crawl worker never raise a prompt themselves: a
+   crawl that cannot reach Mail says which permission is missing and waits
+   for you, then carries on once it is granted — see
    [docs/permissions.md](docs/permissions.md).
-3. Denied something? `bite doctor --fix` opens the right System Settings panes
+3. Denied something, or `bite index status` says a crawl is `blocked`?
+   `bite doctor --fix` opens the right System Settings panes and asks as
+   the indexer, so the grant lands on the program that crawls
    (`bite doctor --json` for scripts — same report, same exit codes).
 4. The indexer runs on its own from here: `bite daemon status` shows
    whether it is installed and alive, and `bite daemon uninstall` removes

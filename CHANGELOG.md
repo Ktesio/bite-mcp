@@ -13,6 +13,23 @@ it can ship.
 
 ### Added
 
+- A crawl that cannot reach Mail now says why and stops waiting. The worker
+  checks access before it sends anything, with a call that cannot raise a
+  dialog, and writes `blocked` with a `reason` (`needs_permission`,
+  `mail_not_running`) and the `probe` that found it, once, where it used
+  to retry every minute for a day in `waiting_mail`. A block is not a
+  failure and engages no backoff. The indexer checks again by itself,
+  every 2 minutes while Mail is closed and every 5 for a missing
+  permission, and carries on the moment access is there; bite never opens
+  Mail. `bite index status` names the reason and the fix. `bite doctor`
+  reports the block and exits 2 while it lasts; `bite doctor --fix` opens
+  the Settings pane and has launchd run the new `bite daemon probe` as
+  the indexer, the one command that asks for Mail, Calendar, Reminders
+  and Contacts, so the grant lands on the program that crawls and not on
+  your terminal. The Calendar, Reminders and Contacts mirrors no longer
+  ask for access from a background process either. A Mail that is open
+  but slow keeps its bounded wait and ends in `failed` (#117).
+
 - `bite index status` and the `index_status` tool report what is happening
   now and what is missing. `crawl` is a live crawl or `idle`, and what a
   dead crawl left is `last_crawl` with its age: a crawl dead for eleven
