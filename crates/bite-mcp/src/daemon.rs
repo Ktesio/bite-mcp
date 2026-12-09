@@ -513,16 +513,14 @@ pub fn access_granted_path() -> std::path::PathBuf {
 
 /// Record that a probe found access granted, now: best effort, through the
 /// same private writer as the heartbeat. A stamp that cannot be written
-/// only costs the wait for the block's own hold.
-// Called by `bite daemon probe`, which lands in its own task.
-#[allow(dead_code)]
+/// only costs the wait for the block's own hold. `bite daemon probe` calls
+/// it when it finds access granted.
 pub fn record_access_granted() {
     let _ = write_access_granted_to(&access_granted_path(), crate::index::now_ms());
 }
 
 /// The stamp itself, into any path, so the write is testable without the
 /// data dir: `{"at_ms": <epoch ms>}`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn write_access_granted_to(path: &std::path::Path, at_ms: u64) -> std::io::Result<()> {
     bite_core::fsops::write_private(path, &serde_json::to_vec(&json!({ "at_ms": at_ms }))?)
 }
@@ -1074,7 +1072,7 @@ fn block_tokens(state: &Value) -> (Option<String>, Option<String>) {
 /// Read `crawl-state.json` in `data`. No file is `never_run`; a file that
 /// cannot be read or parsed, or with no string `state`, is `unknown`,
 /// which is not the same thing: only the first may start a crawl.
-fn read_crawl_state_from(data: &std::path::Path) -> Seen {
+pub(crate) fn read_crawl_state_from(data: &std::path::Path) -> Seen {
     let text = match read_state_file(&data.join("crawl-state.json")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return seen_from_state(None),

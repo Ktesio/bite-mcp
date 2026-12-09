@@ -195,11 +195,14 @@ The first real call per app family raises macOS's own prompt once:
   your agent CLI's name), attributed to the parent app of the process
   chain.
 - **Mail indexing** — the crawl worker is a separate binary with its own
-  TCC identity, so it raises one more "wants to control Mail" prompt the
-  first time indexing starts. Once the indexer is registered, that first
-  crawl starts right after `bite setup`, so this prompt arrives on its
-  own, from the indexer: approve it when it appears. If it was dismissed,
-  allow `bite` under System Settings → Privacy & Security → Automation.
+  TCC identity, and it never shows a dialog by itself: once the indexer
+  is registered its first crawl starts right after `bite setup`, and
+  without Mail access it stops as blocked. `bite doctor` then names the
+  blocked crawl; `bite doctor --fix` opens the Automation pane and has
+  launchd run `bite daemon probe` as the indexer, so the "wants to
+  control Mail" dialog asks for the indexer's program. Approve it once;
+  the indexer resumes within minutes. A plain `bite doctor` checks the
+  terminal's own Mail access, not the indexer's.
 
 Approve the first four from a real terminal when they appear (prompts
 raised from deep inside an agent session can be awkward to attribute —
@@ -263,4 +266,4 @@ moment setup registered it — see the README's Performance section.
 | agent doesn't list bite tools | restart the CLI; then `bite doctor` (client lines) |
 | setup exit 2 | read stderr: either a client config it left untouched (fix the syntax it names), or the indexer's login item it could not register (the error names which) — then re-run |
 | permission denied on a call | `bite doctor --fix`; details in [permissions.md](permissions.md) |
-| Mail tools work but indexing fails (`bite doctor` exits 2 on the crawler line) | crawler TCC identity — approve the Mail automation prompt once from your terminal; see the macOS 27+ section of [permissions.md](permissions.md) |
+| Mail tools work but indexing fails (`bite doctor` exits 2 on a blocked crawl) | the indexer's Mail access: `bite doctor --fix` has launchd run the probe as the indexer, answer the dialog once; for `mail_not_running`, open Mail. See the macOS 27+ section of [permissions.md](permissions.md) |

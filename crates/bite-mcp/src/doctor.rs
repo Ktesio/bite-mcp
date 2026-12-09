@@ -27,6 +27,9 @@ pub struct DoctorReport {
     pub apps: Vec<AppStatus>,
     /// Crawler Mail-automation probe; None when `bite-crawl` isn't installed.
     pub crawler_mail: Option<CrawlerMailStatus>,
+    /// The crawl waits for a person: its state is `blocked` and no crawler
+    /// is alive. None otherwise.
+    pub crawl_block: Option<CrawlBlock>,
     /// The indexer as a login item: registered, and whether its daemon is
     /// alive. The object `bite daemon status` prints.
     pub indexer: AgentStatus,
@@ -66,6 +69,20 @@ pub struct CrawlerMailStatus {
     pub state: String,
     /// Raw probe output for the denied case.
     pub detail: Option<String>,
+}
+
+/// A crawl that waits for a person (dec-39q2g1), in tokens only: what the
+/// crawl state file says, never its free text (dec-8rh1vh).
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CrawlBlock {
+    /// `needs_permission` | `mail_not_running` | another token; `unknown`
+    /// when the file names none.
+    pub reason: String,
+    /// The check that failed and its code (`mail_automation:-1743`), when
+    /// the file names one.
+    pub probe: Option<String>,
+    /// How long ago the worker wrote it.
+    pub age_ms: Option<u64>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -243,17 +260,6 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
                 }
             }
         }
-        if fix {
-            // panes are deduped and settings-blind states skipped (see
-            // fix_panes) — opening happens after all probes so the loop
-            // above stays pure
-            for pane in fix_panes(&apps) {
-                let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
-                // stderr on purpose: stdout may carry the JSON report
-                eprintln!("        {DIM}→ opening System Settings…{RESET}");
-                let _ = std::process::Command::new("open").arg(url).status();
-            }
-        }
     }
 
     // ── Crawler Mail-automation identity ──
@@ -308,6 +314,28 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
     let indexer = crate::login_item::agent_status();
     problems = problems_with_indexer(problems, &indexer);
 
+    // ── A crawl that waits for a person ──
+    // Read from the crawl state file, as tokens; nothing is asked of Mail.
+    // Blocked with no crawler alive is a problem: the index stops growing
+    // until a person acts. The indexer re-probes on its own, so the count
+    // clears once access is granted or Mail is opened.
+    let seen = crate::daemon::read_crawl_state_from(&bite_core::config::data_dir());
+    let crawl_block =
+        crawl_block_from(&seen, crate::index::crawl_running(), crate::index::now_ms());
+    problems = problems_with_crawl_block(problems, &crawl_block);
+
+    if fix {
+        // Panes are deduped and settings-blind states skipped (see
+        // fix_panes), and opened after every probe, so the checks above
+        // stay pure. A crawl blocked for Mail automation needs the
+        // Automation pane, which the apps may already have asked for.
+        let block_fix = block_fix(crawl_block.as_ref(), &indexer);
+        for pane in panes_to_open(&apps, block_fix) {
+            open_settings_pane(pane);
+        }
+        ask_as_indexer(block_fix);
+    }
+
     // ── Storage ──
     let storage = collect_storage();
     let dev_target = collect_dev_target();
@@ -329,6 +357,7 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         helper,
         apps,
         crawler_mail,
+        crawl_block,
         indexer,
         storage,
         dev_target,
@@ -393,6 +422,126 @@ fn fix_panes(apps: &[AppStatus]) -> Vec<&'static str> {
         }
     }
     panes
+}
+
+/// The crawl's block, when the crawl state says `blocked` and no crawler
+/// is alive (a live one is the indexer's re-probe, and writes its own
+/// word). Pure.
+fn crawl_block_from(
+    seen: &crate::daemon::Seen,
+    crawler_alive: bool,
+    now_ms: u64,
+) -> Option<CrawlBlock> {
+    (seen.state == "blocked" && !crawler_alive).then(|| CrawlBlock {
+        reason: seen.reason.clone().unwrap_or_else(|| "unknown".to_string()),
+        probe: seen.probe.clone(),
+        age_ms: seen.updated_at_ms.map(|at| now_ms.saturating_sub(at)),
+    })
+}
+
+/// Problems counted from the crawl's block: one while it waits for a
+/// person, whatever the reason. Pure and extracted like
+/// `problems_with_crawler`.
+fn problems_with_crawl_block(base: usize, block: &Option<CrawlBlock>) -> usize {
+    base + usize::from(block.is_some())
+}
+
+/// What `--fix` does about a blocked crawl (dec-83tkc1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockFix {
+    /// Nothing is blocked, or it is blocked for something no Settings pane
+    /// grants (Mail not running): the report's hint is all there is.
+    Nothing,
+    /// Blocked for Mail automation with the indexer registered: open the
+    /// Automation pane and have launchd run the probe as the indexer.
+    AskAsIndexer,
+    /// Blocked for Mail automation with no indexer registered: open the
+    /// pane, and say to install the indexer first, since a dialog asked
+    /// from here would grant this terminal, not the program that crawls.
+    InstallFirst,
+    /// Blocked for Mail automation where there is no launchd: the pane.
+    PaneOnly,
+}
+
+/// Pure: the fix for `block`, given the indexer.
+fn block_fix(block: Option<&CrawlBlock>, indexer: &AgentStatus) -> BlockFix {
+    match block {
+        Some(block) if block.reason == "needs_permission" => {
+            if !indexer.available {
+                BlockFix::PaneOnly
+            } else if indexer.installed {
+                BlockFix::AskAsIndexer
+            } else {
+                BlockFix::InstallFirst
+            }
+        }
+        _ => BlockFix::Nothing,
+    }
+}
+
+/// Every pane `--fix` opens, each once: the apps' (`fix_panes`), and the
+/// Automation pane for a crawl blocked for Mail automation. Pure.
+fn panes_to_open(apps: &[AppStatus], block: BlockFix) -> Vec<&'static str> {
+    let mut panes = fix_panes(apps);
+    if block != BlockFix::Nothing && !panes.contains(&"Privacy_Automation") {
+        panes.push("Privacy_Automation");
+    }
+    panes
+}
+
+/// Where `open` is: `/usr/bin/open`, or `BITE_OPEN` when that is an
+/// absolute path to a file, which is how the tests stand in for it. Never
+/// a lookup on PATH.
+fn open_path() -> Option<std::path::PathBuf> {
+    match std::env::var_os("BITE_OPEN") {
+        None => Some(std::path::PathBuf::from("/usr/bin/open")),
+        Some(set) => {
+            let path = std::path::PathBuf::from(set);
+            (path.is_absolute() && path.is_file()).then_some(path)
+        }
+    }
+}
+
+/// Open one System Settings pane. stderr on purpose: stdout may carry the
+/// JSON report.
+fn open_settings_pane(pane: &str) {
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+    eprintln!("        {DIM}→ opening System Settings…{RESET}");
+    match open_path() {
+        Some(open) => {
+            let _ = std::process::Command::new(open).arg(url).status();
+        }
+        None => eprintln!(
+            "        {RED}→ BITE_OPEN is not an absolute path to a file: open {url} by hand{RESET}"
+        ),
+    }
+}
+
+/// `--fix` for a crawl blocked for Mail automation: have launchd run
+/// `bite daemon probe` as the indexer, the one place the dialog may come
+/// from, or say what has to come first. stderr, like the panes.
+fn ask_as_indexer(fix: BlockFix) {
+    match fix {
+        BlockFix::Nothing | BlockFix::PaneOnly => {}
+        BlockFix::InstallFirst => eprintln!(
+            "        {YELLOW}→ the indexer is not installed: run `bite daemon install`, then `bite doctor --fix` again. The grant must land on the indexer's program, not on this terminal{RESET}"
+        ),
+        BlockFix::AskAsIndexer => {
+            let asked = crate::login_item::launchctl_path().and_then(|launchctl| {
+                let program = crate::login_item::program_path()?;
+                crate::login_item::run_probe_as_indexer(&launchctl, uid(), &program)
+            });
+            match asked {
+                Ok(_) => eprintln!(
+                    "        {DIM}→ asked launchd to run the probe as the indexer: answer the dialog for Mail; the indexer picks it up within minutes{RESET}"
+                ),
+                Err(e) => eprintln!(
+                    "        {RED}→ could not ask launchd to run the probe as the indexer: {}{RESET}",
+                    e.render()
+                ),
+            }
+        }
+    }
 }
 
 /// Storage overview: data-dir size breakdown, batch backlog, and temp-dir
@@ -589,12 +738,20 @@ fn render_human(report: &DoctorReport) -> String {
                     "        {YELLOW}{}{RESET}",
                     crawl.detail.as_deref().unwrap_or_default()
                 );
-                line!("        {DIM}→ approve the Mail automation prompt once, from your terminal{RESET}");
+                line!(
+                    "        {DIM}→ this checks the terminal doctor runs in, not the indexer, and shows no dialog; \
+                     the indexer's own access shows as a blocked crawl, which `bite doctor --fix` fixes{RESET}"
+                );
             }
             _ => {
                 line!("        {DIM}probe failed to run{RESET}");
             }
         }
+    }
+
+    // ── A crawl that waits for a person ──
+    if let Some(block) = &report.crawl_block {
+        line!("{}", crawl_block_lines(block));
     }
 
     // ── Storage ──
@@ -901,6 +1058,37 @@ fn indexer_lines(indexer: &AgentStatus, uid: u32) -> String {
     }
 }
 
+/// The blocked crawl's lines in the human report: a failing status line
+/// naming the reason, and the fix under it. Tokens only.
+fn crawl_block_lines(block: &CrawlBlock) -> String {
+    let probe = block
+        .probe
+        .as_deref()
+        .map(|probe| format!(" (probe {probe})"))
+        .unwrap_or_default();
+    let (what, fix) = match block.reason.as_str() {
+        "needs_permission" => (
+            "crawl blocked: the indexer may not control Mail",
+            "run `bite doctor --fix`: it opens Settings and has launchd run the probe as \
+             the indexer, whose dialog asks for the process that crawls",
+        ),
+        "mail_not_running" => (
+            "crawl blocked: Mail is not running",
+            "open Mail; bite never opens it, and the indexer resumes within minutes",
+        ),
+        _ => ("crawl blocked", "`bite index status` says more"),
+    };
+    let what = if matches!(
+        block.reason.as_str(),
+        "needs_permission" | "mail_not_running"
+    ) {
+        format!("{what}{probe}")
+    } else {
+        format!("{what} ({}){probe}", block.reason)
+    };
+    format!("{}\n        {DIM}→ {fix}{RESET}", status_line(false, &what))
+}
+
 /// Warning variant of the `status_line` family: yellow ○ + a DIM note on
 /// the next line. Warnings are honest-but-not-failing — they never count
 /// toward `problems`/exit 2, so the icon must not read as an error (a red
@@ -1128,6 +1316,7 @@ mod tests {
                 state: "denied".to_string(),
                 detail: Some("not authorized".to_string()),
             }),
+            crawl_block: None,
             indexer: indexer_in(State::NotInstalled),
             storage: StorageReport {
                 data_dir: "/x/bite".to_string(),
@@ -1177,6 +1366,7 @@ mod tests {
             "helper",
             "apps",
             "crawler_mail",
+            "crawl_block",
             "indexer",
             "storage",
             "clients",
@@ -1255,7 +1445,14 @@ mod tests {
         let fenced = fenced.strip_prefix("json").unwrap_or(fenced).trim();
         let documented = serde_json::from_str::<serde_json::Value>(fenced)
             .expect("the documented skeleton must be valid JSON");
-        let live = serde_json::to_value(sample_report()).unwrap();
+        // Every optional object filled in, so its keys are compared too.
+        let mut report = sample_report();
+        report.crawl_block = Some(CrawlBlock {
+            reason: "needs_permission".to_string(),
+            probe: Some("mail_automation:-1743".to_string()),
+            age_ms: Some(120_000),
+        });
+        let live = serde_json::to_value(report).unwrap();
 
         fn assert_same_keys(path: &str, doc: &serde_json::Value, live: &serde_json::Value) {
             let (Some(doc_obj), Some(live_obj)) = (doc.as_object(), live.as_object()) else {
@@ -1587,5 +1784,182 @@ mod tests {
         let text = render_human(&r);
         assert!(text.contains("all checks passed"));
         assert!(!text.contains("issue(s) found"));
+    }
+
+    /// The crawl state as `read_crawl_state_from` gives it.
+    fn seen(state: &str, reason: Option<&str>, probe: Option<&str>) -> crate::daemon::Seen {
+        crate::daemon::Seen {
+            state: state.to_string(),
+            bulk: false,
+            terminal: true,
+            last_completed_ms: None,
+            updated_at_ms: Some(1_000),
+            failures: 0,
+            reason: reason.map(str::to_string),
+            probe: probe.map(str::to_string),
+        }
+    }
+
+    fn block(reason: &str) -> CrawlBlock {
+        CrawlBlock {
+            reason: reason.to_string(),
+            probe: Some("mail_automation:-1743".to_string()),
+            age_ms: Some(60_000),
+        }
+    }
+
+    /// int-s3zjz1#ac5: a crawl state `blocked` with no crawler alive is a
+    /// block, in tokens, and counts as one problem; anything else is none.
+    #[test]
+    fn a_blocked_crawl_with_no_crawler_alive_is_a_problem() {
+        let blocked = seen(
+            "blocked",
+            Some("needs_permission"),
+            Some("mail_automation:-1743"),
+        );
+        assert_eq!(
+            crawl_block_from(&blocked, false, 61_000),
+            Some(block("needs_permission"))
+        );
+        // A crawler that is alive is the indexer's re-probe: it writes its
+        // own word, and nothing waits for a person yet.
+        assert_eq!(crawl_block_from(&blocked, true, 61_000), None);
+        // A reason that was not a token reads `unknown`.
+        assert_eq!(
+            crawl_block_from(&seen("blocked", None, None), false, 500),
+            Some(CrawlBlock {
+                reason: "unknown".to_string(),
+                probe: None,
+                age_ms: Some(0),
+            })
+        );
+        for state in ["done", "failed", "waiting_mail", "never_run", "unknown"] {
+            assert_eq!(
+                crawl_block_from(&seen(state, None, None), false, 61_000),
+                None,
+                "{state}"
+            );
+        }
+        assert_eq!(
+            problems_with_crawl_block(3, &Some(block("needs_permission"))),
+            4
+        );
+        assert_eq!(
+            problems_with_crawl_block(3, &Some(block("mail_not_running"))),
+            4
+        );
+        assert_eq!(problems_with_crawl_block(3, &None), 3);
+    }
+
+    /// int-s3zjz1#ac5 (dec-83tkc1): only a block for Mail automation is
+    /// fixed by asking, and only as the indexer; Mail not running is the
+    /// person's to open.
+    #[test]
+    fn the_fix_for_a_block_asks_as_the_indexer_or_says_to_install_it() {
+        let registered = indexer_in(State::Running);
+        let absent = indexer_in(State::NotInstalled);
+        let no_launchd = indexer_in(State::Unavailable);
+        let needs = block("needs_permission");
+        assert_eq!(block_fix(Some(&needs), &registered), BlockFix::AskAsIndexer);
+        assert_eq!(
+            block_fix(Some(&needs), &indexer_in(State::NotRunning)),
+            BlockFix::AskAsIndexer,
+            "registered is enough: launchd runs the probe, not the daemon"
+        );
+        assert_eq!(block_fix(Some(&needs), &absent), BlockFix::InstallFirst);
+        assert_eq!(block_fix(Some(&needs), &no_launchd), BlockFix::PaneOnly);
+        assert_eq!(
+            block_fix(Some(&block("mail_not_running")), &registered),
+            BlockFix::Nothing
+        );
+        assert_eq!(
+            block_fix(Some(&block("unknown")), &registered),
+            BlockFix::Nothing
+        );
+        assert_eq!(block_fix(None, &registered), BlockFix::Nothing);
+    }
+
+    /// The Automation pane opens once, whether the apps or the block asked
+    /// for it.
+    #[test]
+    fn the_automation_pane_opens_once_for_the_apps_and_the_block() {
+        let app = |name: &str, ok: bool| AppStatus {
+            app: name.to_string(),
+            state: if ok { "authorized" } else { "denied" }.to_string(),
+            ok,
+            note: None,
+        };
+        assert_eq!(
+            panes_to_open(&[app("mail", false)], BlockFix::AskAsIndexer),
+            vec!["Privacy_Automation"]
+        );
+        assert_eq!(
+            panes_to_open(&[app("reminders", false)], BlockFix::InstallFirst),
+            vec!["Privacy_Reminders", "Privacy_Automation"]
+        );
+        assert_eq!(
+            panes_to_open(&[app("mail", true)], BlockFix::PaneOnly),
+            vec!["Privacy_Automation"]
+        );
+        assert!(panes_to_open(&[app("mail", true)], BlockFix::Nothing).is_empty());
+    }
+
+    /// int-s3zjz1#ac5: the report names the block's reason and its fix.
+    #[test]
+    fn a_blocked_crawl_is_named_with_its_fix() {
+        let mut r = sample_report();
+        r.crawl_block = Some(block("needs_permission"));
+        let text = render_human(&r);
+        assert!(
+            text.contains(&format!(
+                "{RED}✗{RESET} crawl blocked: the indexer may not control Mail (probe mail_automation:-1743)"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("run `bite doctor --fix`"), "{text}");
+
+        r.crawl_block = Some(CrawlBlock {
+            probe: Some("mail_automation:-600".to_string()),
+            ..block("mail_not_running")
+        });
+        let text = render_human(&r);
+        assert!(
+            text.contains("crawl blocked: Mail is not running (probe mail_automation:-600)"),
+            "{text}"
+        );
+        assert!(text.contains("open Mail; bite never opens it"), "{text}");
+        assert!(!text.contains("bite doctor --fix`: it opens"), "{text}");
+
+        r.crawl_block = Some(CrawlBlock {
+            probe: None,
+            ..block("unknown")
+        });
+        let text = render_human(&r);
+        assert!(text.contains("crawl blocked (unknown)"), "{text}");
+        assert!(text.contains("`bite index status` says more"), "{text}");
+
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v["crawl_block"],
+            serde_json::json!({ "reason": "unknown", "probe": null, "age_ms": 60_000 })
+        );
+        r.crawl_block = None;
+        let text = render_human(&r);
+        assert!(!text.contains("crawl blocked"), "{text}");
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["crawl_block"],
+            serde_json::Value::Null
+        );
+    }
+
+    /// The crawler's own Mail check speaks for the terminal, and says so.
+    #[test]
+    fn a_denied_crawler_probe_says_whose_access_it_checked() {
+        let text = render_human(&sample_report());
+        assert!(
+            text.contains("this checks the terminal doctor runs in, not the indexer"),
+            "{text}"
+        );
+        assert!(!text.contains("from your terminal"), "{text}");
     }
 }

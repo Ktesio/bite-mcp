@@ -11,6 +11,7 @@ mod index;
 mod jobs;
 mod login_item;
 mod mcp;
+mod probe;
 mod setup;
 mod toolchain;
 

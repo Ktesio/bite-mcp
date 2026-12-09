@@ -786,17 +786,20 @@ fn doctor_names_the_command_and_setup_leaves_the_indexer_installed() {
         "the command is named only while the indexer is not installed: {}",
         said(&human)
     );
-    // The note about the Mail prompt is printed for a registration that
+    // The note about Mail access is printed for a registration that
     // started the indexer, and not for one that found it registered.
     assert!(
-        printed.contains("macOS may now ask to let bite control Mail"),
+        printed.contains("the indexer asks for no permission by itself"),
         "{printed}"
     );
     let again = run(&["setup", "--yes"]);
     assert_eq!(again.status.code(), Some(0), "{}", said(&again));
     let again = said(&again);
     assert!(again.contains("already registered"), "{again}");
-    assert!(!again.contains("macOS may now ask"), "{again}");
+    assert!(
+        !again.contains("asks for no permission by itself"),
+        "{again}"
+    );
     assert_eq!(home.calls()[2..], [format!("print gui/{}/{LABEL}", uid())]);
 }
 
@@ -1093,4 +1096,329 @@ fn agent_plist_of(program: &str) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{LABEL}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{program}</string>\n\t\t<string>daemon</string>\n\t\t<string>run</string>\n\t</array>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Background</string>\n</dict>\n</plist>\n",
         program = program.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"),
     )
+}
+
+/// The data dir of a `bite` run against `home`.
+fn data_dir(home: &Home) -> PathBuf {
+    home.path()
+        .join("Library")
+        .join("Application Support")
+        .join("bite")
+}
+
+/// Leave `state` as the crawl state, as a worker writes it.
+fn crawl_state(home: &Home, state: Value) {
+    let data = data_dir(home);
+    std::fs::create_dir_all(&data).expect("the data dir");
+    std::fs::write(data.join("crawl-state.json"), state.to_string()).expect("the crawl state");
+}
+
+/// A crawl that waits for the person to grant Mail automation.
+fn blocked_for_permission() -> Value {
+    json!({
+        "state": "blocked",
+        "reason": "needs_permission",
+        "probe": "mail_automation:-1743",
+        "failures": 0,
+    })
+}
+
+/// A stand-in crawl worker in the data dir: it records its arguments in
+/// `crawl.log` and prints `verdict`, as `bite-crawl --probe-mail` does.
+fn fake_crawl(home: &Home, verdict: Value) {
+    let bin = data_dir(home).join("bin");
+    std::fs::create_dir_all(&bin).expect("the bin dir");
+    let path = bin.join("bite-crawl");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat <<'JSON'\n{verdict}\nJSON\n",
+            home.path().join("crawl.log").display()
+        ),
+    )
+    .expect("the stand-in worker");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make it runnable");
+}
+
+/// Every set of arguments the stand-in worker was given.
+fn crawl_calls(home: &Home) -> Vec<String> {
+    std::fs::read_to_string(home.path().join("crawl.log"))
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// `bite doctor` with `open` replaced by a stand-in that records the URL
+/// it is given, so no test opens System Settings.
+fn doctor(home: &Home, args: &[&str]) -> Output {
+    doctor_cmd(home)
+        .args(args)
+        .output()
+        .expect("run bite doctor")
+}
+
+/// `bite doctor`, not yet run, with `open` replaced.
+fn doctor_cmd(home: &Home) -> Command {
+    let open = home.path().join("open");
+    std::fs::write(
+        &open,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            home.path().join("open.log").display()
+        ),
+    )
+    .expect("the open stand-in");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755))
+        .expect("make it runnable");
+    let mut cmd = setup_bite(home);
+    cmd.env("BITE_OPEN", &open).arg("doctor");
+    cmd
+}
+
+/// The panes the open stand-in was asked for.
+fn opened(home: &Home) -> Vec<String> {
+    std::fs::read_to_string(home.path().join("open.log"))
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+const AUTOMATION_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
+
+/// int-s3zjz1#ac5: `bite doctor --fix` with a crawl blocked for Mail
+/// automation and the indexer registered opens the Automation pane once
+/// and asks launchd, through the injected launchctl, to run `bite daemon
+/// probe` as the indexer: a leftover probe is removed, then the probe is
+/// submitted under its own label with fixed arguments. The crawl is still
+/// blocked until the indexer sees the grant, so doctor exits 2.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_asks_launchd_to_run_the_probe_as_the_indexer() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    crawl_state(&home, blocked_for_permission());
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("the JSON report");
+    assert_eq!(report["crawl_block"]["reason"], "needs_permission");
+    assert_eq!(report["crawl_block"]["probe"], "mail_automation:-1743");
+    let label = format!("{LABEL}.probe");
+    assert_eq!(
+        home.calls()[before..],
+        [
+            format!("remove {label}"),
+            format!(
+                "submit -l {label} -- {} daemon probe",
+                env!("CARGO_BIN_EXE_bite")
+            ),
+        ]
+    );
+    assert_eq!(opened(&home), [AUTOMATION_PANE], "the pane opens once");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .contains("asked launchd to run the probe as the indexer: answer the dialog for Mail"),
+        "{stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("asked launchd"),
+        "stdout carries the JSON only"
+    );
+
+    // Again: the probe launchd holds from the first run is removed first.
+    let again = doctor(&home, &["--fix", "--json"]);
+    assert_eq!(again.status.code(), Some(2), "{}", said(&again));
+    assert_eq!(home.calls()[before + 2], format!("remove {label}"));
+    assert!(home.path().join("launchctl-held.probe").exists());
+}
+
+/// int-s3zjz1#ac5: with no indexer registered there is no program to
+/// grant: doctor opens the pane, asks launchd nothing and says to install
+/// the indexer first.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_with_no_indexer_says_to_install_it_first() {
+    let home = Home::new();
+    crawl_state(&home, blocked_for_permission());
+    let out = doctor(&home, &["--fix"]);
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    assert!(home.calls().is_empty(), "launchd was asked nothing");
+    assert_eq!(opened(&home), [AUTOMATION_PANE]);
+    assert!(
+        said(&out).contains("the indexer is not installed: run `bite daemon install`"),
+        "{}",
+        said(&out)
+    );
+}
+
+/// int-s3zjz1#ac5: a launchd that refuses the probe is reported in its
+/// words, the pane is open all the same, and doctor still exits 2.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_reports_a_refused_probe_and_exits_2() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    crawl_state(&home, blocked_for_permission());
+    let out = doctor_cmd(&home)
+        .env(common::FAIL, "submit")
+        .arg("--fix")
+        .output()
+        .expect("run bite doctor");
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    let printed = said(&out);
+    assert!(
+        printed.contains("could not ask launchd to run the probe as the indexer"),
+        "{printed}"
+    );
+    assert!(printed.contains("Input/output error"), "{printed}");
+    assert!(
+        printed.contains("crawl blocked: the indexer may not control Mail"),
+        "the report still names the block and its fix: {printed}"
+    );
+    assert_eq!(opened(&home), [AUTOMATION_PANE]);
+    assert!(home
+        .calls()
+        .iter()
+        .any(|call| call.starts_with(&format!("submit -l {LABEL}.probe -- "))));
+}
+
+/// int-s3zjz1#ac5: `bite doctor` exits 2 while the crawl is blocked and 0
+/// once it is done, and without `--fix` asks nothing: no launchctl, no
+/// pane, and the worker's Mail check never with the flag that asks.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_exits_2_while_a_crawl_is_blocked_and_0_after() {
+    let home = Home::new();
+    fake_crawl(
+        &home,
+        json!({ "mail_automation": "authorized", "accounts": 1 }),
+    );
+    crawl_state(&home, blocked_for_permission());
+    let out = doctor(&home, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    assert!(
+        said(&out).contains(
+            "crawl blocked: the indexer may not control Mail (probe mail_automation:-1743)"
+        ),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        said(&out).contains("run `bite doctor --fix`"),
+        "{}",
+        said(&out)
+    );
+    let report: Value =
+        serde_json::from_slice(&doctor(&home, &["--json"]).stdout).expect("the JSON report");
+    assert_eq!(report["crawl_block"]["reason"], "needs_permission");
+    assert_eq!(report["problems"], 1);
+
+    crawl_state(&home, json!({ "state": "done", "failures": 0 }));
+    let out = doctor(&home, &["--json"]);
+    let report = ok(&out, "bite doctor --json");
+    assert_eq!(report["crawl_block"], Value::Null);
+    assert_eq!(report["problems"], 0);
+
+    assert!(home.calls().is_empty(), "doctor asks nothing of launchd");
+    assert!(opened(&home).is_empty(), "and opens nothing");
+    let asked = crawl_calls(&home);
+    assert!(!asked.is_empty(), "the worker's Mail check ran");
+    assert!(
+        asked.iter().all(|args| args == "--probe-mail"),
+        "never with the flag that asks: {asked:?}"
+    );
+}
+
+/// int-s3zjz1#ac5: `bite daemon probe` runs the worker's probe with the
+/// flag that asks, prints the verdict in tokens, and stamps a grant where
+/// the indexer finds it: exit 0. A refusal is exit 2 and stamps nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn daemon_probe_records_a_grant_and_reports_a_refusal() {
+    let home = Home::new();
+    let stamp = data_dir(&home).join("access-granted");
+
+    // No worker installed: said, with the fix, and exit 2.
+    let out = home
+        .bite()
+        .args(["daemon", "probe", "--json"])
+        .output()
+        .expect("run bite daemon probe");
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    let verdict: Value = serde_json::from_slice(&out.stdout).expect("the verdict");
+    assert_eq!(
+        verdict,
+        json!({ "granted": false, "mail_automation": "not_installed" })
+    );
+    assert!(
+        said(&out).contains("bite install-helper --force"),
+        "{}",
+        said(&out)
+    );
+
+    // Refused: the reason and the probe, as tokens; nothing stamped.
+    fake_crawl(
+        &home,
+        json!({
+            "mail_automation": "denied_or_empty",
+            "accounts": -1,
+            "reason": "needs_permission",
+            "probe": "mail_automation:-1743",
+            "asked": true,
+        }),
+    );
+    let out = home
+        .bite()
+        .args(["daemon", "probe", "--json"])
+        .output()
+        .expect("run bite daemon probe");
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    let verdict: Value = serde_json::from_slice(&out.stdout).expect("the verdict");
+    assert_eq!(
+        verdict,
+        json!({
+            "granted": false,
+            "mail_automation": "denied_or_empty",
+            "reason": "needs_permission",
+            "probe": "mail_automation:-1743",
+        })
+    );
+    assert!(!stamp.exists(), "a refusal stamps nothing");
+
+    // Granted: stamped, exit 0.
+    fake_crawl(
+        &home,
+        json!({ "mail_automation": "authorized", "accounts": 2, "asked": true }),
+    );
+    let verdict = ok(
+        &home
+            .bite()
+            .args(["daemon", "probe", "--json"])
+            .output()
+            .expect("run bite daemon probe"),
+        "bite daemon probe",
+    );
+    assert_eq!(
+        verdict,
+        json!({ "granted": true, "mail_automation": "authorized" })
+    );
+    let stamped: Value =
+        serde_json::from_slice(&std::fs::read(&stamp).expect("the stamp")).expect("JSON");
+    assert!(
+        stamped["at_ms"].as_u64().is_some_and(|at| at > 0),
+        "{stamped}"
+    );
+
+    assert_eq!(
+        crawl_calls(&home),
+        ["--probe-mail --ask", "--probe-mail --ask"],
+        "the worker is asked with fixed arguments"
+    );
+    assert!(
+        home.calls().is_empty(),
+        "a probe a person runs asks nothing of launchd"
+    );
 }

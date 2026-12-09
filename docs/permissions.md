@@ -30,11 +30,20 @@ needs **Full Disk Access** for the terminal/agent app. Without FDA,
 - `bite doctor --probe` additionally live-tests the Apple Events grants for
   Mail/Notes/Messages — this *does* trigger the prompts if pending.
 - Once the crawl worker is installed, plain `bite doctor` also runs its
-  one-shot Mail probe (`bite-crawl --probe-mail`) — a real Apple Event that
-  can raise the Mail automation prompt once. It distinguishes `authorized` /
-  `no_accounts` / `denied_or_empty`: a zero-account Mail is a configuration
-  state, not a TCC denial, and `denied_or_empty` also covers Mail simply not
-  running — launch Mail before permission-chasing.
+  one-shot Mail check (`bite-crawl --probe-mail`). It checks the permission
+  first and sends an Apple Event only once it is granted, so it never shows
+  a dialog. It distinguishes `authorized` / `no_accounts` /
+  `denied_or_empty`: a zero-account Mail is a configuration state, not a
+  TCC denial, and `denied_or_empty` also covers Mail simply not running —
+  launch Mail before permission-chasing. The check runs as the terminal
+  doctor runs in: it tests that terminal's identity, not the indexer's.
+  The indexer's own access shows as a blocked crawl (below).
+- A crawl the indexer could not run for want of access is `blocked`, and
+  while no crawler is alive doctor counts it as a failure (exit 2) and
+  names the reason: `needs_permission` (Mail automation is not granted to
+  the indexer; the fix is `bite doctor --fix`) or `mail_not_running` (open
+  Mail; bite never opens it). The indexer re-probes on its own, so the
+  line clears within minutes of the grant or of Mail starting.
 - The indexer comes next in the report. Not installed is a warning that
   names `bite daemon install` and counts for nothing: without it the index
   is still refreshed when a client reads mail. Registered with no daemon
@@ -42,7 +51,15 @@ needs **Full Disk Access** for the terminal/agent app. Without FDA,
   says why. See [the indexer as a login
   item](configuration.md#the-indexer-as-a-login-item).
 - `bite doctor --fix` opens the matching System Settings pane for anything
-  denied.
+  denied, each pane once. For a crawl blocked for `needs_permission` it
+  also opens the Automation pane and, with the indexer registered, asks
+  launchd to run `bite daemon probe` as the indexer (`launchctl submit -l
+  dev.ktesio.bite.indexer.probe -- <bite> daemon probe`, after removing a
+  leftover probe job): the Mail dialog then asks for the program the
+  indexer runs, so the grant lands on the process that crawls. Answer it;
+  the indexer picks the grant up within minutes. With no indexer
+  registered it asks nothing and says to run `bite daemon install` first,
+  since a dialog asked from the terminal would grant the terminal.
 - `bite doctor --json` prints the same report as one compact JSON object
   (helper, per-app raw states, the indexer, storage, clients) for scripts
   and CI; the exit code (0 clean / 2 problems) is identical to the human
@@ -71,6 +88,11 @@ as emitted:
     { "app": "calendar", "state": "authorized", "ok": true, "note": null }
   ],
   "crawler_mail": { "state": "denied", "detail": "not authorized" },
+  "crawl_block": {
+    "reason": "needs_permission",
+    "probe": "mail_automation:-1743",
+    "age_ms": 120000
+  },
   "indexer": {
     "available": true,
     "installed": true,
@@ -113,7 +135,8 @@ as emitted:
 | `toolchain` | `swiftc` path; `null` = no Swift toolchain (informational — only source-compile installs need it) |
 | `helper` | bridge state: `ok`, installed `path`, `capabilities[]`, rendered `error` when the helper is missing/broken |
 | `apps[]` | per-app TCC probe: `app`, raw `state`, workable `ok`, optional human `note`; empty when the helper is down — check `helper.ok` before reading meaning into it |
-| `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed |
+| `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed. It runs as the terminal doctor runs in, never shows a dialog, and says nothing about the indexer's own access |
+| `crawl_block` | the crawl waits for a person: the crawl state is `blocked` and no crawler is alive (a failure, exit 2). `reason` (`needs_permission` \| `mail_not_running`, another token, or `unknown`), `probe` (the check that failed and its code, e.g. `mail_automation:-1743`, or `null`), `age_ms` (since the worker wrote it, or `null`); tokens only. `null` when nothing is blocked |
 | `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist` |
 | `storage` | data-dir usage in raw bytes (scripts do their own units): `index`/`bin`/`batches_*` sizes and counts, scratch-sweep results, `$TMPDIR` litter counts |
 | `dev_target` | `null` for installed copies; build-tree `root` + `target_bytes` when the exe runs out of a cargo `target/` |
@@ -122,6 +145,32 @@ as emitted:
 
 The skeleton above is pinned by a test: a report field added, renamed, or
 dropped without updating this page (or the other way around) fails CI.
+
+## `bite daemon probe`
+
+The one command that may show the Mail automation dialog. It runs
+`bite-crawl --probe-mail --ask` from the data dir, with those fixed
+arguments, waits at most five minutes for the answer, and prints one JSON
+object:
+
+```json
+{ "granted": false, "mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743" }
+```
+
+`granted` is true for `authorized` and `no_accounts`; `mail_automation`
+is the worker's word, or `not_installed` (no `bite-crawl`; run `bite
+install-helper --force`), `timed_out` (nobody answered), `failed` (the
+worker could not run) or `unknown` (it printed something else). `reason`
+and `probe` appear only when access is missing, and only as tokens. A
+grant is stamped in the data dir's `access-granted`, and the indexer's
+next tick lifts a blocked crawl at once. Exit 0 when granted, 2 when not.
+
+The dialog asks for whatever process runs it: from a terminal, the
+terminal; run by launchd through `bite doctor --fix`, the indexer's
+program. A probe launchd ran removes its own one-shot job when it ends,
+since `launchctl submit` would otherwise start it again every ten
+seconds. Neither the indexer nor the crawl worker ever asks: a dialog from
+a background process arrives with no context.
 
 ## Recovery flows
 
@@ -165,15 +214,14 @@ One caveat: `bite-crawl` is a separate binary with its own TCC identity.
 Mail may be granted to the helper yet denied for the crawler — and that
 denial is silent: the crawl sits in `waiting_mail` (60 s heartbeats, 24 h
 cap) and then reports `failed`; it never returns a `permission_denied` tool
-error. If indexing keeps failing while live Mail tools work, run
-`bite doctor` — the crawler Mail automation line distinguishes
-`denied_or_empty` from `no_accounts` — and approve the Mail automation
-prompt once from a real terminal.
+error. The crawler never shows the Mail dialog itself: a crawl that
+finds no access stops at once as `blocked`, with the reason, and the
+indexer re-probes it every few minutes. `bite doctor` names the block
+and exits 2 while it lasts, and `bite index status` shows it too.
 
 With the indexer registered as a login item, its daemon starts the
-crawls instead, so that prompt comes from the indexer, right after
-`bite setup`, and the grant is the indexer's. `bite doctor`'s crawler
-Mail probe runs where doctor runs: with the indexer registered it speaks
-for that chain, not for the indexer's. A crawl the indexer started and
-Mail refused shows in `bite index status` as a crawl that keeps waiting
-for Mail.
+crawls, so the grant that counts is the indexer's. `bite doctor --fix`
+asks for it: it opens the Automation pane and has launchd run `bite
+daemon probe` as the indexer, whose dialog you answer once. `bite
+doctor`'s own crawler Mail check runs where doctor runs: it speaks for
+the terminal, not for the indexer.

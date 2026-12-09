@@ -248,6 +248,11 @@ pub enum DaemonCmd {
     Uninstall,
     /// Whether the indexer is installed and running, as JSON
     Status,
+    /// Ask macOS once whether bite may control Mail: the one command that
+    /// may show that dialog. Prints the verdict as JSON; a grant lifts a
+    /// blocked crawl at the indexer's next tick. Exit 0 granted, 2 not.
+    /// `bite doctor --fix` has launchd run it as the indexer
+    Probe,
 }
 
 #[derive(Subcommand, Debug)]
