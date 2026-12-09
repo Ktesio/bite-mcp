@@ -23,10 +23,29 @@
 //! a test run into writes in a real data dir: `BITE_FAKE_CRAWL` (the
 //! behaviour), `BITE_FAKE_CRAWL_DIR` (the data dir to write in, never
 //! `$HOME`), and the binary's own name being `bite-crawl`. `BITE_FAKE_CRAWL`
-//! picks the behaviour:
-//! - `done`        stage one batch of three mail records, report `done`
-//! - `sleep:<s>`   report `running`, sleep s seconds, then as `done`
-//! - `fail`        report `failed` with the failure count raised, stage nothing
+//! picks the behaviour.
+//!
+//! Every mode writes the crawl state the way the real worker's `writeState`
+//! does (MailCrawler.swift, docs/protocol.md): it first writes `running`,
+//! with the pass's `mirrors` record begun (every mirror `pending`, keeping
+//! the `watermark_ms` the file gave it), and every write carries the Mail
+//! watermark (`mail_completed_at`), the backfill cursor (`backfill_edge_ms`,
+//! `backfill_complete`) and the record the file holds unless it moves them.
+//! - `done`             stage one batch of three mail records, report `done`
+//!   with failures 0, the watermark at the pass's start, the backfill at the
+//!   365-day horizon (`backfill_complete` true) and every mirror synced
+//! - `partial`          as `done`, with the backfill edge 100 days back,
+//!   short of the horizon, and `backfill_complete` false
+//! - `sleep:<s>`        report `running`, sleep s seconds, then as `done`
+//! - `live[:<s>]`       report `running` until the test drops
+//!   `fake-crawl-release` in the data dir (or s seconds, 600 by default,
+//!   have passed), then as `done`
+//! - `waiting_mail[:<s>]` report `waiting_mail` until released the same way,
+//!   then `failed` with the failure count raised, as the real wait ends
+//! - `blocked:<reason>` report `blocked` with `reason` and a `probe` token,
+//!   failures as they were, and exit 0
+//! - `fail`             report `failed` with the failure count raised, stage nothing
+//! - `crash`            exit non-zero after `running`, with no terminal state
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -260,9 +279,41 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
             .unwrap_or_else(|e| panic!("fake crawl: rename into {}: {e}", path.display()));
     }
 
-    /// The crawl state the control plane reads. Only a finished crawl moves
-    /// the watermark, as in the real worker.
-    fn write_state(data: &Path, job: &str, state: &str, processed: u64, failures: u64, ms: u64) {
+    const DAY_MS: u64 = 86_400_000;
+    /// The worker's `fullCrawlHorizonDays`.
+    const HORIZON_MS: u64 = 365 * DAY_MS;
+    const MIRRORS: [&str; 5] = ["calendar", "reminders", "contacts", "notes", "messages"];
+    /// The keys every write carries from the file unless it moves them.
+    const CARRIED: [&str; 4] = [
+        "mail_completed_at",
+        "backfill_edge_ms",
+        "backfill_complete",
+        "mirrors",
+    ];
+
+    /// The crawl state the file holds, as an object (empty when there is
+    /// none or it cannot be read).
+    fn existing(data: &Path) -> serde_json::Map<String, Value> {
+        std::fs::read_to_string(data.join("crawl-state.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    fn failures_before(data: &Path) -> u64 {
+        existing(data)
+            .get("failures")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    /// The crawl state the control plane reads, written as the worker's
+    /// `writeState` writes it: the job and its counters, the watermark, the
+    /// backfill cursor and the mirrors record carried from the file, and
+    /// then `set`, whose keys replace (or, null, remove) what was carried.
+    fn write_state(data: &Path, job: &str, state: &str, processed: u64, set: Value) {
+        let before = existing(data);
         let mut obj = serde_json::json!({
             "job_id": job,
             "state": state,
@@ -270,11 +321,22 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
             "found": processed,
             "window": "fake",
             "skipped": 0,
-            "failures": failures,
-            "updated_at": rfc3339(ms),
+            "failures": before.get("failures").and_then(Value::as_u64).unwrap_or(0),
+            "updated_at": rfc3339(now_ms()),
         });
-        if state == "done" {
-            obj["mail_completed_at"] = serde_json::json!(ms);
+        for key in CARRIED {
+            if let Some(value) = before.get(key) {
+                obj[key] = value.clone();
+            }
+        }
+        if let Some(set) = set.as_object() {
+            for (key, value) in set {
+                if value.is_null() {
+                    obj.as_object_mut().expect("an object").remove(key);
+                } else {
+                    obj[key] = value.clone();
+                }
+            }
         }
         write_private(
             &data.join("crawl-state.json"),
@@ -282,12 +344,61 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         );
     }
 
-    fn failures_before(data: &Path) -> u64 {
-        std::fs::read_to_string(data.join("crawl-state.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|v| v.get("failures").and_then(Value::as_u64))
-            .unwrap_or(0)
+    /// The mirrors record as the worker's `begin` leaves it: every mirror
+    /// `pending` at the pass's start, keeping the `watermark_ms` of the last
+    /// pass in which it synced.
+    fn begun_mirrors(data: &Path, job: &str, start_ms: u64) -> Value {
+        let before = existing(data);
+        let mut record = serde_json::json!({ "job_id": job });
+        for source in MIRRORS {
+            let watermark = before
+                .get("mirrors")
+                .and_then(|m| m.get(source))
+                .and_then(|entry| entry.get("watermark_ms"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            record[source] = serde_json::json!({
+                "synced": false, "reason": "pending", "at_ms": start_ms,
+                "rows": null, "watermark_ms": watermark,
+            });
+        }
+        record
+    }
+
+    /// The mirrors record of a pass in which every mirror synced: written
+    /// now, with nothing staged, its watermark the pass's start.
+    fn synced_mirrors(job: &str, start_ms: u64) -> Value {
+        let mut record = serde_json::json!({ "job_id": job });
+        for source in MIRRORS {
+            record[source] = serde_json::json!({
+                "synced": true, "reason": null, "at_ms": now_ms(),
+                "rows": 0, "watermark_ms": start_ms,
+            });
+        }
+        record
+    }
+
+    /// Wait until the test drops `fake-crawl-release` in the data dir
+    /// (taken, so the next crawl waits again), or `cap_s` seconds.
+    fn hold(data: &Path, cap_s: u64) {
+        let release = data.join("fake-crawl-release");
+        let deadline = std::time::Instant::now() + Duration::from_secs(cap_s);
+        while std::time::Instant::now() < deadline {
+            if std::fs::remove_file(&release).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The `:<seconds>` a mode may end with, or `default`.
+    fn cap_of(mode: &str, default: u64) -> u64 {
+        mode.split_once(':')
+            .map(|(_, secs)| {
+                secs.parse()
+                    .unwrap_or_else(|_| panic!("fake crawl: <mode>:<seconds>, got {mode:?}"))
+            })
+            .unwrap_or(default)
     }
 
     let staging = data.join("batches");
@@ -307,22 +418,61 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     drop(calls);
 
     let job = format!("fake-{pid}");
-    if mode == "fail" {
+    // The pass begins: `running`, every mirror pending.
+    let start_ms = now_ms();
+    let begun = begun_mirrors(&data, &job, start_ms);
+    write_state(
+        &data,
+        &job,
+        "running",
+        0,
+        serde_json::json!({ "mirrors": begun }),
+    );
+    let failed = |data: &Path| {
         write_state(
-            &data,
+            data,
             &job,
             "failed",
             0,
-            failures_before(&data) + 1,
-            now_ms(),
+            serde_json::json!({ "failures": failures_before(data) + 1 }),
+        )
+    };
+    if mode == "fail" {
+        failed(&data);
+        exit(0);
+    }
+    if mode == "crash" {
+        // Gone with no terminal state, as a worker that dies does.
+        exit(70);
+    }
+    if let Some(reason) = mode.strip_prefix("blocked:") {
+        // A person's to fix: no failure, the counter as it was.
+        write_state(
+            &data,
+            &job,
+            "blocked",
+            0,
+            serde_json::json!({
+                "reason": reason,
+                "probe": "mail_automation:-1743",
+                "window": "fake block",
+            }),
         );
         exit(0);
+    }
+    if mode == "waiting_mail" || mode.starts_with("waiting_mail:") {
+        write_state(&data, &job, "waiting_mail", 0, serde_json::json!({}));
+        hold(&data, cap_of(mode, 600));
+        failed(&data);
+        exit(0);
+    }
+    if mode == "live" || mode.starts_with("live:") {
+        hold(&data, cap_of(mode, 600));
     }
     if let Some(secs) = mode.strip_prefix("sleep:") {
         let secs: u64 = secs
             .parse()
             .unwrap_or_else(|_| panic!("fake crawl: sleep:<seconds>, got {mode:?}"));
-        write_state(&data, &job, "running", 0, failures_before(&data), now_ms());
         std::thread::sleep(Duration::from_secs(secs));
     }
 
@@ -347,6 +497,25 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         &staging.join(format!("fake-{pid}-0.jsonl")),
         batch.as_bytes(),
     );
-    write_state(&data, &job, "done", 3, 0, ms);
+    // Done: the watermark at the pass's start (its plan time), the backfill
+    // at the horizon or, for `partial`, short of it, every mirror synced.
+    let (edge_ms, complete) = if mode == "partial" {
+        (start_ms.saturating_sub(100 * DAY_MS), false)
+    } else {
+        (start_ms.saturating_sub(HORIZON_MS), true)
+    };
+    write_state(
+        &data,
+        &job,
+        "done",
+        3,
+        serde_json::json!({
+            "failures": 0,
+            "mail_completed_at": start_ms,
+            "backfill_edge_ms": edge_ms,
+            "backfill_complete": complete,
+            "mirrors": synced_mirrors(&job, start_ms),
+        }),
+    );
     exit(0);
 }
