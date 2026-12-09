@@ -300,12 +300,6 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
             },
         });
     }
-    // A denied crawler is a REAL problem (silent empty Mail results once
-    // indexing starts) and must match the rendered ✗: exit 2. It used to
-    // render as a failure without ever being counted. Pure and extracted so
-    // production can't silently stop counting while the suite stays green.
-    problems = problems_with_crawler(problems, &crawler_mail);
-
     // ── Indexer (login item) ──
     // Read from the plist, the heartbeat and `ps`; doctor asks nothing of
     // launchd. Not installed is a warning that names the command, the way
@@ -314,6 +308,15 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
     // with no daemon is a problem: something that should work does not.
     let indexer = crate::login_item::agent_status();
     problems = problems_with_indexer(problems, &indexer);
+    // With no indexer registered the terminal's probe is the only Mail
+    // check there is, and a denied crawler is a REAL problem (silent empty
+    // Mail results once indexing starts): exit 2, matching the rendered ✗.
+    // With one registered, the crawls run as the indexer, and its own
+    // access shows below as a blocked crawl (dec-mt50hq): a terminal that
+    // was never granted is a note, not a problem `--fix` could not clear.
+    // Pure and extracted so production can't silently stop counting while
+    // the suite stays green.
+    problems = problems_with_crawler(problems, &crawler_mail, indexer.installed);
 
     // ── A crawl that waits for a person ──
     // Read from the crawl state file, as tokens; nothing is asked of Mail.
@@ -399,12 +402,17 @@ fn crawler_state_is_problem(state: &str) -> bool {
 
 /// Problems counted from the crawler Mail probe: only an explicit `denied`
 /// adds one; healthy, account-less and failed-to-run probes — and no probe
-/// at all (bite-crawl not installed, `None`) — add nothing.
-fn problems_with_crawler(base: usize, crawler: &Option<CrawlerMailStatus>) -> usize {
+/// at all (bite-crawl not installed, `None`) — add nothing, and so does a
+/// denied one while the indexer is registered: it speaks for the terminal.
+fn problems_with_crawler(
+    base: usize,
+    crawler: &Option<CrawlerMailStatus>,
+    indexer_registered: bool,
+) -> usize {
     let denied = crawler
         .as_ref()
         .is_some_and(|c| crawler_state_is_problem(&c.state));
-    base + usize::from(denied)
+    base + usize::from(denied && !indexer_registered)
 }
 
 /// System Settings panes `--fix` should open for the collected app states.
@@ -507,6 +515,27 @@ impl Asks {
             None => String::new(),
             Some((last, [])) => (*last).to_string(),
             Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        }
+    }
+
+    /// What `--fix` tells a person to answer once launchd runs the probe.
+    /// The probe asks for Mail, then for each of Calendar, Reminders and
+    /// Contacts nobody has decided yet: with no mirror known to need a
+    /// permission, that is what it says; with some known, it names the
+    /// dialogs to expect.
+    fn to_answer(&self) -> String {
+        if self.mirrors.is_empty() {
+            "the dialog for Mail, and those for any of Calendar, Reminders and Contacts not \
+             yet decided; the indexer picks them up on its own"
+                .to_string()
+        } else {
+            let many = self.count() > 1;
+            format!(
+                "the {} for {}; the indexer picks {} up on its own",
+                if many { "dialogs" } else { "dialog" },
+                self.dialogs(),
+                if many { "them" } else { "it" },
+            )
         }
     }
 }
@@ -637,10 +666,8 @@ fn ask_as_indexer(fix: BlockFix, asks: &Asks) {
             });
             match asked {
                 Ok(_) => eprintln!(
-                    "        {DIM}→ asked launchd to run the probe as the indexer: answer the {} for {}; the indexer picks {} up on its own{RESET}",
-                    if asks.count() > 1 { "dialogs" } else { "dialog" },
-                    asks.dialogs(),
-                    if asks.count() > 1 { "them" } else { "it" },
+                    "        {DIM}→ asked launchd to run the probe as the indexer: answer {}{RESET}",
+                    asks.to_answer(),
                 ),
                 Err(e) => eprintln!(
                     "        {RED}→ could not ask launchd to run the probe as the indexer: {}{RESET}",
@@ -840,7 +867,13 @@ fn render_human(report: &DoctorReport) -> String {
                 line!("{}", status_line(true, "crawler Mail automation"));
             }
             "denied" => {
-                line!("{}", status_line(false, "crawler Mail automation"));
+                // a registered indexer's crawls do not run as this terminal,
+                // so its denial is a note, not the ✗ that exit 2 stands on
+                if report.indexer.installed {
+                    line!("  {YELLOW}○{RESET} crawler Mail automation (this terminal)");
+                } else {
+                    line!("{}", status_line(false, "crawler Mail automation"));
+                }
                 line!(
                     "        {YELLOW}{}{RESET}",
                     crawl.detail.as_deref().unwrap_or_default()
@@ -1690,12 +1723,14 @@ mod tests {
                 detail: None,
             })
         };
-        assert_eq!(problems_with_crawler(3, &status("denied")), 4);
-        assert_eq!(problems_with_crawler(3, &status("authorized")), 3);
-        assert_eq!(problems_with_crawler(3, &status("no_accounts")), 3);
-        assert_eq!(problems_with_crawler(3, &status("failed")), 3);
+        assert_eq!(problems_with_crawler(3, &status("denied"), false), 4);
+        assert_eq!(problems_with_crawler(3, &status("authorized"), false), 3);
+        assert_eq!(problems_with_crawler(3, &status("no_accounts"), false), 3);
+        assert_eq!(problems_with_crawler(3, &status("failed"), false), 3);
         // no probe at all (bite-crawl not installed) → no count either
-        assert_eq!(problems_with_crawler(3, &None), 3);
+        assert_eq!(problems_with_crawler(3, &None, false), 3);
+        // a registered indexer's crawls do not run as this terminal
+        assert_eq!(problems_with_crawler(3, &status("denied"), true), 3);
     }
 
     /// int-wnwg1w#ac4: `bite doctor` lists the indexer with its state and
@@ -2022,6 +2057,25 @@ mod tests {
         assert_eq!(
             asks_from(Some(&block("needs_permission")), vec![]).dialogs(),
             "Mail"
+        );
+        // What to answer: Mail alone also asks for any mirror not yet
+        // decided; mirrors known to need it are named.
+        assert_eq!(
+            asks_from(Some(&block("needs_permission")), vec![]).to_answer(),
+            "the dialog for Mail, and those for any of Calendar, Reminders and Contacts not \
+             yet decided; the indexer picks them up on its own"
+        );
+        assert_eq!(
+            calendar.to_answer(),
+            "the dialog for Calendar; the indexer picks it up on its own"
+        );
+        assert_eq!(
+            asks_from(
+                Some(&block("needs_permission")),
+                vec!["calendar", "contacts"]
+            )
+            .to_answer(),
+            "the dialogs for Mail, Calendar and Contacts; the indexer picks them up on its own"
         );
     }
 

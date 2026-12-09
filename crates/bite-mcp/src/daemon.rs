@@ -180,13 +180,7 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     if input.crawl_state == "unknown" {
         return CrawlDue::Never;
     }
-    // A stamp further ahead than the longest backoff was written by a
-    // clock that was wrong: holding until the clock reaches it could be
-    // forever, so it counts as nothing recorded. A nearer one holds (a
-    // cancel survives a clock that stepped back).
-    let updated_at_ms = input
-        .updated_at_ms
-        .filter(|at| *at <= input.now_ms.saturating_add(input.failure_backoff_ms));
+    let updated_at_ms = sane_updated_at(input);
     let blocked = input.crawl_state == "blocked";
     if blocked && block_lifted(input, updated_at_ms) {
         return CrawlDue::Now;
@@ -258,16 +252,26 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     due(held)
 }
 
+/// The crawl state's `updated_at`, unless a clock that was wrong wrote it.
+/// A stamp further ahead than the longest backoff was: holding until the
+/// clock reaches it could be forever, so it counts as nothing recorded. A
+/// nearer one holds (a cancel survives a clock that stepped back).
+fn sane_updated_at(input: &TickInput) -> Option<u64> {
+    input
+        .updated_at_ms
+        .filter(|at| *at <= input.now_ms.saturating_add(input.failure_backoff_ms))
+}
+
 /// Has an access granted lifted the block? A probe stamp at or after the
-/// block's last word (or with no word to compare), from a clock no more
-/// than one interval ahead, and not yet tried: a start of this process's
-/// own after the stamp has spent it, so a crawl that dies before writing
-/// is spaced like any other block instead of started on every tick.
+/// block's last word (or with no word to compare), no later than now, and
+/// not yet tried: a start of this process's own after the stamp has spent
+/// it, so a crawl that dies before writing is spaced like any other block
+/// instead of started on every tick. A stamp from the future (the clock
+/// stepped back since it was written) lifts nothing: a start can never be
+/// later than it until the clock gets there, so it would lift the block on
+/// every tick, a crawl start each time.
 fn block_lifted(input: &TickInput, updated_at_ms: Option<u64>) -> bool {
-    let Some(granted) = input
-        .access_granted_ms
-        .filter(|at| *at <= input.now_ms.saturating_add(CRAWL_DUE_MS))
-    else {
+    let Some(granted) = input.access_granted_ms.filter(|at| *at <= input.now_ms) else {
         return false;
     };
     updated_at_ms.is_none_or(|at| granted >= at)
@@ -413,17 +417,21 @@ pub enum DaemonState {
 /// status and the daemon share it, so they cannot disagree. Blocked comes
 /// first, since a person is needed there whatever else is true: a crawl
 /// state that cannot be read (no tick starts a crawl while it is), one
-/// the permissions part marked `blocked`, one a dead crawl left
-/// `waiting_mail` (the next crawl would wait again), or a last tick that
-/// could not do what it decided. A crawler that is alive and waiting is
-/// a wait, not a block: `crawl.state` says `waiting_mail`.
+/// the permissions part marked `blocked` (until an access granted after it
+/// lifts it: then the next tick crawls, as `indexer.next` says, and the
+/// daemon is idle until it does), one a dead crawl left `waiting_mail` (the
+/// next crawl would wait again), or a last tick that could not do what it
+/// decided. A crawler that is alive and waiting is a wait, not a block:
+/// `crawl.state` says `waiting_mail`.
 pub fn daemon_state(input: &TickInput, tick_failed: bool) -> DaemonState {
     if input.crawler_alive {
         return DaemonState::Running;
     }
+    let blocked = input.crawl_state == "blocked" && !block_lifted(input, sane_updated_at(input));
     if tick_failed
         || crawl_due_at(input) == CrawlDue::Never
-        || matches!(input.crawl_state, "blocked" | "waiting_mail")
+        || blocked
+        || input.crawl_state == "waiting_mail"
     {
         return DaemonState::Blocked;
     }
@@ -1102,8 +1110,9 @@ pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
     let (reason, probe) = block_tokens(state);
     Seen {
         // A worker that wrote `blocked` has ended, as it does after any
-        // other terminal write: its start is no silent failure (a block is
-        // not a failure at all, dec-39q2g1).
+        // other terminal write, so its start is no silent failure; nor is
+        // it a failure at all (dec-39q2g1): `account_last_start` gives it an
+        // arm of its own.
         terminal: matches!(state_name, "done" | "failed" | "cancelled" | "blocked"),
         reason,
         probe,
@@ -1166,6 +1175,12 @@ enum LastStart {
     EndedWell,
     /// It ended, and wrote that it ended badly: its own counter has it.
     EndedBadly,
+    /// It ended by writing `blocked`: it found no access and stopped. That
+    /// is no failure (the worker leaves `failures` as it was) and no silent
+    /// one (it wrote its ending): a re-probe neither adds to the silent
+    /// streak nor ends it, so it never pushes the next real failure toward
+    /// the backoff.
+    Blocked,
     /// It left no terminal state behind, and was already counted.
     SilentCounted,
     /// It left no terminal state behind: to be counted.
@@ -1189,10 +1204,10 @@ fn account_last_start(
     };
     let second = start - start % 1000;
     if seen.terminal && seen.updated_at_ms.is_some_and(|at| at >= second) {
-        return if seen.state == "done" {
-            LastStart::EndedWell
-        } else {
-            LastStart::EndedBadly
+        return match seen.state.as_str() {
+            "done" => LastStart::EndedWell,
+            "blocked" => LastStart::Blocked,
+            _ => LastStart::EndedBadly,
         };
     }
     if crawler_alive {
@@ -1243,19 +1258,30 @@ fn silent_failures(seen: &Seen, crawler_alive: bool) -> u64 {
     }
     let start = last_spawn_ms();
     let counted = *SILENT_COUNTED_FOR.lock().unwrap() == start && start.is_some();
-    match account_last_start(seen, crawler_alive, start, counted) {
-        LastStart::None | LastStart::Running | LastStart::EndedBadly | LastStart::SilentCounted => {
-            SILENT_FAILURES.load(Ordering::SeqCst)
-        }
-        LastStart::EndedWell => {
-            *SILENT_COUNTED_FOR.lock().unwrap() = None;
-            SILENT_FAILURES.store(0, Ordering::SeqCst);
-            0
-        }
-        LastStart::Silent => {
-            *SILENT_COUNTED_FOR.lock().unwrap() = start;
-            SILENT_FAILURES.fetch_add(1, Ordering::SeqCst) + 1
-        }
+    let last = account_last_start(seen, crawler_alive, start, counted);
+    match last {
+        LastStart::EndedWell => *SILENT_COUNTED_FOR.lock().unwrap() = None,
+        LastStart::Silent => *SILENT_COUNTED_FOR.lock().unwrap() = start,
+        _ => {}
+    }
+    let count = silent_after(last, SILENT_FAILURES.load(Ordering::SeqCst));
+    SILENT_FAILURES.store(count, Ordering::SeqCst);
+    count
+}
+
+/// The silent streak after a tick's verdict on the last start. Pure. Only
+/// a start that left nothing behind adds one, only a crawl that ended well
+/// ends it; a block, a failure the crawl state counts, a crawl still going
+/// and a start already counted leave it as it was.
+fn silent_after(last: LastStart, silent: u64) -> u64 {
+    match last {
+        LastStart::EndedWell => 0,
+        LastStart::Silent => silent.saturating_add(1),
+        LastStart::None
+        | LastStart::Running
+        | LastStart::EndedBadly
+        | LastStart::Blocked
+        | LastStart::SilentCounted => silent,
     }
 }
 
@@ -2751,6 +2777,11 @@ mod tests {
         assert_eq!(crawl_due_at(&granted), Now);
         assert!(decide(&granted).spawn);
         assert_eq!(next_json(&granted, now)["held_by"], Value::Null);
+        // ... and the daemon reads idle, not blocked, while the next tick
+        // is about to crawl
+        assert_eq!(daemon_state(&granted, false), DaemonState::Idle);
+        // a tick that failed still reads blocked
+        assert_eq!(daemon_state(&granted, true), DaemonState::Blocked);
         // ... at the very moment of the block's last word too
         granted.access_granted_ms = Some(now - 60 * SECOND);
         assert_eq!(crawl_due_at(&granted), Now);
@@ -2771,8 +2802,21 @@ mod tests {
             crawl_due_at(&granted),
             at(now + 4 * 60 * SECOND, Gate::Spacing)
         );
-        // one a little ahead (a clock step) still lifts it
-        granted.access_granted_ms = Some(now + CRAWL_DUE_MS);
+        // ... and so does one only a little ahead (the clock stepped back
+        // since it was written): it would lift the block on every tick, as
+        // no start could come after it, so it lifts nothing
+        for ahead in [1, 60 * SECOND, CRAWL_DUE_MS] {
+            granted.access_granted_ms = Some(now + ahead);
+            assert_eq!(
+                crawl_due_at(&granted),
+                at(now + 4 * 60 * SECOND, Gate::Spacing),
+                "{ahead} ms ahead"
+            );
+            assert!(!decide(&granted).spawn, "{ahead} ms ahead");
+            assert_eq!(daemon_state(&granted, false), DaemonState::Blocked);
+        }
+        // exactly now still lifts it
+        granted.access_granted_ms = Some(now);
         assert_eq!(crawl_due_at(&granted), Now);
         // a start after the grant has spent it: that crawl died before
         // writing, and the next one waits like any other block
@@ -3515,7 +3559,7 @@ mod tests {
         let seen = |state: &str, updated_at_ms: Option<u64>| Seen {
             state: state.to_string(),
             bulk: false,
-            terminal: matches!(state, "done" | "failed" | "cancelled"),
+            terminal: matches!(state, "done" | "failed" | "cancelled" | "blocked"),
             last_completed_ms: None,
             updated_at_ms,
             failures: 0,
@@ -3565,6 +3609,53 @@ mod tests {
         assert_eq!(
             account_last_start(&seen("running", None), false, None, false),
             LastStart::None
+        );
+    }
+
+    /// int-s3zjz1: a re-probe that ends `blocked` is neither a silent
+    /// failure nor one that ended badly, and it leaves the silent streak as
+    /// it was, however many times it repeats, so it never pushes the next
+    /// real failure toward the backoff.
+    #[test]
+    fn a_blocked_start_is_no_failure_of_any_kind() {
+        let start = 1_796_687_702_761_u64;
+        let second = 1_796_687_702_000_u64;
+        let blocked = seen_from_state(Some(&json!({
+            "state": "blocked", "reason": "needs_permission",
+            "probe": "mail_automation:-1743", "failures": 2,
+            "updated_at": chrono::DateTime::from_timestamp_millis(second as i64)
+                .expect("a time")
+                .to_rfc3339(),
+        })));
+        assert_eq!(blocked.updated_at_ms, Some(second));
+        assert_eq!(
+            account_last_start(&blocked, false, Some(start), false),
+            LastStart::Blocked
+        );
+        // the streak a re-probe finds is the streak it leaves, and a
+        // hundred re-probes in a row add nothing
+        let mut silent = 2;
+        for _ in 0..100 {
+            silent = silent_after(
+                account_last_start(&blocked, false, Some(start), false),
+                silent,
+            );
+        }
+        assert_eq!(silent, 2);
+        assert_eq!(silent_after(LastStart::Blocked, 0), 0);
+        // for comparison: a start that left nothing adds one, a crawl that
+        // ended well ends the streak
+        assert_eq!(silent_after(LastStart::Silent, 2), 3);
+        assert_eq!(silent_after(LastStart::EndedWell, 2), 0);
+        assert_eq!(silent_after(LastStart::EndedBadly, 2), 2);
+        // a block from before this start is this start's silence
+        let older = Seen {
+            updated_at_ms: Some(second - 1000),
+            ..seen_from_state(Some(&json!({ "state": "blocked" })))
+        };
+        assert_eq!(
+            account_last_start(&older, false, Some(start), false),
+            LastStart::Silent
         );
     }
 }

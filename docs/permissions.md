@@ -142,7 +142,7 @@ as emitted:
 | `toolchain` | `swiftc` path; `null` = no Swift toolchain (informational — only source-compile installs need it) |
 | `helper` | bridge state: `ok`, installed `path`, `capabilities[]`, rendered `error` when the helper is missing/broken |
 | `apps[]` | per-app TCC probe: `app`, raw `state`, workable `ok`, optional human `note`; empty when the helper is down — check `helper.ok` before reading meaning into it |
-| `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed. It runs as the terminal doctor runs in, never shows a dialog, and says nothing about the indexer's own access |
+| `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed. It runs as the terminal doctor runs in, never shows a dialog, and says nothing about the indexer's own access: with the indexer registered a denial here is a note and no problem (exit 0), because the crawls run as the indexer and its access shows as `crawl_block` |
 | `crawl_block` | the crawl waits for a person: the crawl state is `blocked` and no crawler is alive (a failure, exit 2). `reason` (`needs_permission` \| `mail_not_running`, another token, or `unknown`), `probe` (the check that failed and its code, e.g. `mail_automation:-1743`, or `null`), `age_ms` (since the worker wrote it, or `null`); tokens only. `null` when nothing is blocked |
 | `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist` |
 | `storage` | data-dir usage in raw bytes (scripts do their own units): `index`/`bin`/`batches_*` sizes and counts, scratch-sweep results, `$TMPDIR` litter counts |
@@ -158,8 +158,8 @@ dropped without updating this page (or the other way around) fails CI.
 The one command that may show the Mail automation dialog, and the
 Calendar, Reminders and Contacts dialogs for the crawl's mirrors. It runs
 `bite-crawl --probe-mail --ask` from the data dir, with those fixed
-arguments, waits at most five minutes for the answer, and prints one JSON
-object:
+arguments, waits at most 25 minutes for the answers (up to four dialogs
+in a row, each of which may wait five), and prints one JSON object:
 
 ```json
 { "granted": false, "mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": { "calendar": true, "reminders": true, "contacts": false } }
@@ -230,12 +230,13 @@ crawl worker via NSAppleScript — so prompts and grants behave exactly as
 documented above.
 
 One caveat: `bite-crawl` is a separate binary with its own TCC identity.
-Mail may be granted to the helper yet denied for the crawler — and that
-denial is silent: the crawl sits in `waiting_mail` (60 s heartbeats, 24 h
-cap) and then reports `failed`; it never returns a `permission_denied` tool
+Mail may be granted to the helper yet denied for the crawler, and no
+Mail tool call says so: it never returns a `permission_denied` tool
 error. The crawler never shows the Mail dialog itself: a crawl that
-finds no access stops at once as `blocked`, with the reason, and the
-indexer re-probes it every few minutes. `bite doctor` names the block
+finds no access, or finds Mail closed, stops at once as `blocked`, with
+the reason, and the indexer re-probes it every few minutes. (`waiting_mail`
+is for a Mail that is open and allowed but slow to answer: the crawl
+waits for it, then reports `failed`.) `bite doctor` names the block
 and exits 2 while it lasts, and `bite index status` shows it too.
 
 With the indexer registered as a login item, its daemon starts the

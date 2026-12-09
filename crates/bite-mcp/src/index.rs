@@ -16,8 +16,11 @@ use serde_json::{json, Value};
 use crate::helper::BridgeHandle;
 
 static INDEX: Mutex<Option<Arc<bite_index::EntityIndex>>> = Mutex::new(None);
-/// Epoch-ms of the last crawl spawn attempt (auto-refresh or explicit).
-static LAST_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The lazy path's clocks in this process (see `lazy_spawn_due`).
+static LAZY: LazyClocks = LazyClocks {
+    last_call_ms: AtomicU64::new(0),
+    last_probe_ms: AtomicU64::new(0),
+};
 /// Epoch-ms of the last opportunistic auto-ingest attempt.
 static LAST_AUTO_INGEST_MS: AtomicU64 = AtomicU64::new(0);
 /// Set while `ingest_pending` runs its own (reporting) ingest, so the
@@ -1205,10 +1208,12 @@ fn status_hint(
     // once the person has acted.
     if !parts.alive && seen.state == "blocked" {
         return Some(match seen.reason.as_deref() {
-            Some("needs_permission") => "the crawler is not allowed to automate Mail: run \
-                 `bite doctor --fix`, which opens the Automation pane and has launchd ask \
-                 as the indexer; crawls resume by themselves once it is granted"
-                .to_string(),
+            Some("needs_permission") => format!(
+                "the crawler is not allowed to automate Mail: run `bite doctor --fix`, which \
+                 opens the Automation pane and has launchd ask as the indexer; crawls resume \
+                 by themselves within about {} minutes of the grant",
+                crate::daemon::NEEDS_PERMISSION_HOLD_MS / 60_000
+            ),
             Some("mail_not_running") => format!(
                 "Mail is not running, and bite never opens it: open Mail, and the indexer \
                  retries every {} minutes",
@@ -1914,7 +1919,9 @@ pub fn try_search_local(params: &Value) -> Option<Result<Value, BiteError>> {
 /// Self-healing: if the index is stale/never built and no crawler runs,
 /// respawn it — at most once per 15 minutes (cooldown), from any process,
 /// unless the indexer is on duty (see `login_item::on_duty`): then the
-/// daemon's ticks are the only thing that starts crawls.
+/// daemon's ticks are the only thing that starts crawls. A `blocked` crawl
+/// is probed again on the daemon's own cadence instead (see
+/// `lazy_spawn_due`).
 fn auto_refresh_if_stale() {
     // First, before the cooldown is spent: while the indexer is on duty
     // (registered as a login item, and its daemon alive or only just
@@ -1924,52 +1931,95 @@ fn auto_refresh_if_stale() {
     if crate::login_item::agent_on_duty() {
         return;
     }
-    const COOLDOWN_MS: u64 = 15 * 60 * 1000;
-    let now_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let last = LAST_SPAWN_MS.load(std::sync::atomic::Ordering::SeqCst);
-    if now_ms.saturating_sub(last) < COOLDOWN_MS {
-        return;
-    }
-    LAST_SPAWN_MS.store(now_ms, std::sync::atomic::Ordering::SeqCst);
-
+    // Read on every call, a few hundred bytes: whether the crawl is
+    // blocked decides which cooldown applies.
     let state = crawl_state();
+    let hours = bite_core::config::Config::cached()
+        .auto_refresh_hours
+        .unwrap_or(24);
+    if lazy_spawn_due(
+        &state,
+        now_ms(),
+        &LAZY,
+        || crate::daemon::read_access_granted(&crate::daemon::access_granted_path()),
+        crate::daemon::backoff_cap_ms(),
+        hours,
+        crawl_running_cached,
+    ) {
+        let _ = spawn_crawl(&json!({}));
+    }
+}
+
+/// The lazy path's memory, per process.
+struct LazyClocks {
+    /// The last call that passed the 15-minute cooldown, for any crawl
+    /// state but `blocked`.
+    last_call_ms: AtomicU64,
+    /// When this process last started a crawl for a `blocked` crawl state:
+    /// the re-probe's own start, which the block's hold is counted from and
+    /// which spends an access-granted stamp.
+    last_probe_ms: AtomicU64,
+}
+
+/// The per-process cooldown of the lazy path, for any crawl state but
+/// `blocked`.
+const LAZY_COOLDOWN_MS: u64 = 15 * 60 * 1000;
+
+/// Whether the lazy path starts a crawl now, given the crawl state it read,
+/// and the clock it is stamped on when it does. The access-granted stamp
+/// and whether a crawler runs are read only when the decision needs them.
+///
+/// A crawl left `blocked` waits for a person: it is probed again on the
+/// daemon's own cadence for its reason (`daemon::blocked_hold_ms`, from the
+/// block's last word and from this process's last re-probe), or at once
+/// after a probe found access granted, and never on staleness, the failure
+/// counter or the 15-minute cooldown, which a block neither spends nor
+/// waits for. Any other state passes the cooldown first, spending it on the
+/// call, not on a start: a server's read path asks on every call.
+fn lazy_spawn_due(
+    state: &Value,
+    now_ms: u64,
+    clocks: &LazyClocks,
+    access_granted_ms: impl FnOnce() -> Option<u64>,
+    failure_backoff_ms: u64,
+    auto_refresh_hours: u64,
+    crawl_running: impl FnOnce() -> bool,
+) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
     let state_str = state
         .get("state")
         .and_then(|v| v.as_str())
         .unwrap_or("never_run");
-    // A crawl left `blocked` waits for a person: it is probed again on the
-    // daemon's own cadence for its reason, or at once after a probe found
-    // access granted, and never on staleness or the failure counter.
     if state_str == "blocked" {
-        let granted = crate::daemon::read_access_granted(&crate::daemon::access_granted_path());
-        let last_spawn = (last != 0).then_some(last);
-        if blocked_probe_due(
-            &state,
-            last_spawn,
-            granted,
+        let last_probe = match clocks.last_probe_ms.load(SeqCst) {
+            0 => None,
+            at => Some(at),
+        };
+        if !blocked_probe_due(
+            state,
+            last_probe,
+            access_granted_ms(),
             now_ms,
-            crate::daemon::backoff_cap_ms(),
+            failure_backoff_ms,
         ) {
-            let _ = spawn_crawl(&json!({}));
+            return false;
         }
-        return;
+        clocks.last_probe_ms.store(now_ms, SeqCst);
+        return true;
     }
+    let last = clocks.last_call_ms.load(SeqCst);
+    if now_ms.saturating_sub(last) < LAZY_COOLDOWN_MS {
+        return false;
+    }
+    clocks.last_call_ms.store(now_ms, SeqCst);
     let failures = state.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
     // cached liveness: this is only the early stand-down check — the
     // authoritative already_running check inside spawn_crawl is always
     // fresh, so a stale "alive" can delay a respawn by the TTL at most and
     // can never double-spawn.
-    let is_running = state_str == "running" && crawl_running_cached();
-    if is_running {
-        return;
+    if state_str == "running" && crawl_running() {
+        return false;
     }
-    let hours: u64 = {
-        let cfg = bite_core::config::Config::cached();
-        cfg.auto_refresh_hours.unwrap_or(24)
-    };
     let stale = state
         .get("updated_at")
         .and_then(|v| v.as_str())
@@ -1981,17 +2031,16 @@ fn auto_refresh_if_stale() {
         .unwrap_or(u64::MAX);
     // never_run → immediately useful; failed → retry (but a crash loop
     // backs off to 24 h staleness after 5 consecutive failures — the
-    // LAST_SPAWN cooldown is per-process and can't bound fresh CLIs);
+    // cooldown is per-process and can't bound fresh CLIs);
     // cancelled is user intent — never eagerly respawned.
-    if respawn_eligible(state_str, stale, hours, failures) {
-        let _ = spawn_crawl(&json!({}));
-    }
+    respawn_eligible(state_str, stale, auto_refresh_hours, failures)
 }
 
 /// Whether the lazy path probes a `blocked` crawl state again now: the
 /// daemon's own rule (`daemon::crawl_due_at`), read from the same file the
 /// way a tick reads it, so a server with no indexer on duty never probes
-/// inside a block's hold. `last_spawn_ms` is this process's last attempt.
+/// inside a block's hold. `last_spawn_ms` is this process's last re-probe
+/// of a blocked crawl (`LazyClocks::last_probe_ms`), never a mere call.
 fn blocked_probe_due(
     state: &Value,
     last_spawn_ms: Option<u64>,
@@ -5543,6 +5592,10 @@ mod tests {
             assert!(hint.contains("`bite doctor --fix`"), "{hint}");
             assert!(hint.contains("Automation"), "{hint}");
             assert!(hint.contains("launchd"), "{hint}");
+            assert!(
+                hint.ends_with("crawls resume by themselves within about 5 minutes of the grant"),
+                "{hint}"
+            );
 
             // Mail closed: its own word, a 2-minute hold, and open Mail
             s.file = Some(blocked_state(
@@ -5696,6 +5749,124 @@ mod tests {
                 None,
                 NOW,
                 cap
+            ));
+        }
+
+        /// int-s3zjz1#ac3, through the lazy path's whole decision with its
+        /// clocks: a server called every minute while the crawl is blocked
+        /// for a permission re-probes it every 5 minutes (the block's hold,
+        /// not the 15-minute cooldown), only a real re-probe is stamped, a
+        /// grant lifts the block at the next call, and a block neither
+        /// spends nor waits for the cooldown of the other states.
+        #[test]
+        fn the_lazy_path_holds_a_blocked_crawl_by_its_own_hold_and_lifts_it_on_a_grant() {
+            let cap = 24 * 60 * MINUTE;
+            let clocks = LazyClocks {
+                last_call_ms: AtomicU64::new(0),
+                last_probe_ms: AtomicU64::new(0),
+            };
+            // The block's last word, 20 minutes before NOW; every re-probe
+            // ends blocked again, which a server reads as the same word
+            // moved on (the worker rewrites the state).
+            let mut file = blocked_state("needs_permission", "mail_automation:-1743", 20 * MINUTE);
+            let mut grant: Option<u64> = None;
+            let call = |at: u64, file: &Value, grant: Option<u64>| {
+                lazy_spawn_due(
+                    file,
+                    at,
+                    &clocks,
+                    || grant,
+                    cap,
+                    24,
+                    || panic!("a blocked crawl never asks whether a crawler runs"),
+                )
+            };
+            let mut probes = Vec::new();
+            for minute in 0..16 {
+                let at = NOW + minute * MINUTE;
+                if call(at, &file, grant) {
+                    probes.push(minute);
+                    // the re-probe ends blocked again a second later
+                    file["updated_at"] = json!(rfc3339(at + 1000));
+                }
+            }
+            assert_eq!(
+                probes,
+                vec![0, 6, 12],
+                "every 5 minutes after the last word"
+            );
+            assert_eq!(
+                clocks.last_probe_ms.load(Ordering::SeqCst),
+                NOW + 12 * MINUTE
+            );
+            assert_eq!(
+                clocks.last_call_ms.load(Ordering::SeqCst),
+                0,
+                "a block spends no cooldown"
+            );
+            // a person grants access a minute after the last re-probe: the
+            // next call probes at once, though the hold has 3 minutes to go
+            let after = NOW + 13 * MINUTE;
+            grant = Some(after);
+            assert!(
+                call(after + 1000, &file, grant),
+                "the grant lifts the block"
+            );
+            // ... once: that start spent it, and a crawl that died before
+            // writing waits out the hold like any other
+            assert!(!call(after + 2000, &file, grant), "the grant is spent");
+            assert!(!call(after + 4 * MINUTE, &file, grant));
+            assert!(call(after + 1000 + 5 * MINUTE, &file, grant));
+            // a stamp from the future (the clock stepped back) lifts nothing
+            let mut fresh = blocked_state("needs_permission", "mail_automation:-1743", MINUTE);
+            fresh["updated_at"] = json!(rfc3339(NOW + 40 * MINUTE));
+            let clocks = LazyClocks {
+                last_call_ms: AtomicU64::new(0),
+                last_probe_ms: AtomicU64::new(NOW + 40 * MINUTE),
+            };
+            assert!(!lazy_spawn_due(
+                &fresh,
+                NOW + 41 * MINUTE,
+                &clocks,
+                || Some(NOW + 50 * MINUTE),
+                cap,
+                24,
+                || false,
+            ));
+
+            // any other state keeps the 15-minute cooldown per call, a
+            // block before it notwithstanding
+            let clocks = LazyClocks {
+                last_call_ms: AtomicU64::new(0),
+                last_probe_ms: AtomicU64::new(0),
+            };
+            let never = json!({ "state": "never_run" });
+            assert!(lazy_spawn_due(
+                &never,
+                NOW,
+                &clocks,
+                || None,
+                cap,
+                24,
+                || false
+            ));
+            assert!(!lazy_spawn_due(
+                &never,
+                NOW + 14 * MINUTE,
+                &clocks,
+                || None,
+                cap,
+                24,
+                || false
+            ));
+            assert!(lazy_spawn_due(
+                &never,
+                NOW + 15 * MINUTE,
+                &clocks,
+                || None,
+                cap,
+                24,
+                || false
             ));
         }
 

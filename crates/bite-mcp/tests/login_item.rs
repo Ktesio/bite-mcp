@@ -789,7 +789,7 @@ fn doctor_names_the_command_and_setup_leaves_the_indexer_installed() {
     // The note about Mail access is printed for a registration that
     // started the indexer, and not for one that found it registered.
     assert!(
-        printed.contains("the indexer asks for no permission by itself"),
+        printed.contains("if the first crawl stops as `blocked`, `bite doctor` names why"),
         "{printed}"
     );
     let again = run(&["setup", "--yes"]);
@@ -797,7 +797,7 @@ fn doctor_names_the_command_and_setup_leaves_the_indexer_installed() {
     let again = said(&again);
     assert!(again.contains("already registered"), "{again}");
     assert!(
-        !again.contains("asks for no permission by itself"),
+        !again.contains("if the first crawl stops as `blocked`"),
         "{again}"
     );
     assert_eq!(home.calls()[2..], [format!("print gui/{}/{LABEL}", uid())]);
