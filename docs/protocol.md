@@ -318,14 +318,15 @@ synced (null until it has). `watermark_ms` is written when the mirror
 ends synced and carried unchanged across the `pending` of a later pass and
 across any pass in which the mirror did not sync, so a failed pass skips
 nothing; a worker that begins a pass takes it from the record the state
-file holds. The Notes mirror reads only notes modified after it, less a
-five-minute overlap (ingest upserts by id, so the overlap costs nothing);
-its first pass, with no watermark, reads every note. Calendar, Reminders
+file holds. The Notes mirror reads only notes modified after it, and the
+Messages mirror only messages dated after it, each less a five-minute
+overlap (ingest upserts by id, so the overlap costs nothing); a first
+pass, with no watermark, reads every note and every message. Calendar, Reminders
 and Contacts carry the key and still read in full. The Rust status reads
 the other four keys and ignores this one.
 
-The mirrors are `calendar`, `reminders`, `contacts` and `notes`, run in
-that order. The Notes mirror reads every note of every folder of every
+The mirrors are `calendar`, `reminders`, `contacts`, `notes` and
+`messages`, run in that order. The Notes mirror reads every note of every folder of every
 account through ScriptingBridge, one record each: app `notes`, the note's
 id, the account, the folder as `container`, the title, the body as plain
 text (tags stripped, entities decoded, whitespace collapsed, cut at
@@ -340,17 +341,42 @@ refused or never asked is `needs_permission`, no answer from the check
 and the permission was never asked; its JSON line's `mirrors` then holds
 `notes` beside the other three.
 
+The Messages mirror reads `$HOME/Library/Messages/chat.db` (HOME as the
+worker's process has it) through the system libsqlite3 in the worker
+itself, never a `sqlite3` child process, opened read-only: it creates,
+writes and checkpoints nothing, and every value it passes to SQLite is a
+bound parameter. It reads in pages of 2,000 rows in date order, and stages
+one record per message: app `messages`, the message's guid as `id`, the
+chat's identifier as `container`, the chat's display name (else its
+identifier) as `title`, the sender's handle as `participants` (`me` for a
+message sent from this Mac's accounts), the text as `content` (cut at
+20,000 characters; when `text` is empty, the plain text recovered from the
+`attributedBody` blob, best effort), the message's date as both `start_ms`
+and `updated_ms` (Apple's nanoseconds since 2001-01-01 converted to Unix
+milliseconds, or seconds on a database older macOS wrote), and `props`
+`{"is_from_me": …, "service": …}`. A message with no text to recover (an
+attachment alone) is skipped and counted on the worker's stderr, not
+failed. Its reasons are its own: a chat.db that exists but cannot be
+opened or read for want of permission (EPERM or EACCES, or SQLite's
+CANTOPEN, PERM or AUTH on a file that is there) is `full_disk_access`; no
+chat.db, or any other SQLite error, is `read_failed`; `timeout` and
+`write_failed` are as for every mirror. It never writes `needs_permission`:
+Full Disk Access has no dialog, so nothing can ask for it, and `bite doctor
+--fix` only opens its Settings pane, where a person adds the indexer.
+`bite-crawl --probe-mail --ask` asks nothing for it; its `mirrors` holds
+`messages`, whether chat.db can be read at that moment.
+
 A crawl pass begins with every mirror `pending`, and a mirror overwrites
 its own entry when its run has ended: synced, or not synced with the
 reason. `needs_permission` is EventKit or Contacts refusing access, or
 Notes' automation refused or never asked; `app_not_running` is a closed
-Notes;
+Notes; `full_disk_access` is a chat.db the worker may not open;
 `timeout` is the mirror not answering within its 300 s deadline, which may
 be a permission dialog nobody answered or a slow read; `read_failed` is a
 read that did not get through, which used to pass as an empty list; and
 `write_failed` is a batch that could not be written, which also fails the
-job. Every other reason, `needs_permission` and `app_not_running`
-included, leaves the job to finish `done` with the reason in the record. The state is written after every mirror, so the file says at once how
+job. Every other reason, `needs_permission`, `app_not_running` and
+`full_disk_access` included, leaves the job to finish `done` with the reason in the record. The state is written after every mirror, so the file says at once how
 it went. A pass that has not reached the mirrors (failed, cancelled, still
 waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
 job runs no mirrors and carries the record it found untouched. The record
@@ -482,21 +508,21 @@ watermark is still fresh; the pass ended before the mirrors, so theirs read
 this build does not know is passed through when it is a plain token
 (lowercase letters and underscores, at most 32) and reads `unknown`
 otherwise, since it reaches every client. `app_not_running` is written by
-the Notes mirror for a closed Notes; `full_disk_access` is in the
-vocabulary for the Messages mirror, which no build writes yet. A mirror that synced
+the Notes mirror for a closed Notes; `full_disk_access` by the Messages
+mirror for a chat.db it may not open. A mirror that synced
 more than the refresh interval ago, with no crawl alive, reads `stale`,
 as Mail does.
 
 ### Batch files
 
 `<data-dir>/batches/<jobID>-<seq>.jsonl` (job IDs look like
-`crawl-<unix time>`; the Calendar/Reminders/Contacts/Notes mirrors continue
+`crawl-<unix time>`; the Calendar/Reminders/Contacts/Notes/Messages mirrors continue
 the same job's numbering). NDJSON, one `Record` per line matching
 `bite_index::store::Record` (`app`/`id` required; `account` optional —
 normalized to `""` at ingest, see below; `content` omitted entirely
 when the store-body posture is off / `--no-body`), written 0600 via unique
 tmp + atomic rename. Mail batches hold at most 50 records; the
-Calendar/Reminders/Contacts/Notes mirrors stage up to 500. Stale `*.tmp` files are
+Calendar/Reminders/Contacts/Notes/Messages mirrors stage up to 500. Stale `*.tmp` files are
 swept at job start (10 min age). Mail records carry `participants` as
 `"sender, to1, to2, …"` — the sender first, then to-recipient addresses
 fetched by a separate best-effort per-chunk read (a recipient-read failure
