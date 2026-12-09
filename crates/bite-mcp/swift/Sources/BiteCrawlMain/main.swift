@@ -3,13 +3,14 @@
 // Spawned by the Rust control plane (`bite index rebuild`, bulk tools).
 // Modes:
 //   --crawl-worker              30-day Mail window + 10-day backfill + mirrors
+//                               (Calendar, Reminders, Contacts, Notes)
 //                               (delta window since the last completed crawl
 //                               when fresh; --full forces the full schedule)
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
 //   --probe-mail [--ask]        doctor diagnostic (one-shot Mail OSA probe;
 //                               only --ask may show the automation dialog,
-//                               and then the Calendar, Reminders and
-//                               Contacts dialogs too)
+//                               and then the Calendar, Reminders,
+//                               Contacts and Notes automation dialogs too)
 //
 // ALL Mail access happens in THIS process through the OSA transport
 // (NSAppleScript on a serialized executor — raw Apple Event sending returns
@@ -215,6 +216,10 @@ case "crawl":
             mirrorsOK = Mirrors.calendar(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress)
             mirrorsOK = Mirrors.reminders(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
             mirrorsOK = Mirrors.contacts(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
+            // a closed Notes or a refused permission is the mirror's reason
+            // in the record, not a failed crawl: only a batch that could not
+            // be written is false
+            mirrorsOK = Mirrors.notes(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
         }
         if mirrorsOK {
             // only a genuinely done crawl reports done — never clobber a

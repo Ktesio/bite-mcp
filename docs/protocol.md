@@ -308,20 +308,49 @@ respawn-eligible).
 named, which the worker never writes. It equals the file's own `job_id`
 until a bulk job replaces that, so it is how a reader tells a record the
 bulk job carried forward from one that belongs to the file's pass. Each
-entry has the same four keys: `synced`; `reason`, null only
+entry has the same five keys: `synced`; `reason`, null only
 when synced; `at_ms`, when the entry was written (for `pending` the start
 of the pass, for `timeout` the deadline, since the mirror is not waited
-for past it); and `rows`, the records staged, set only when synced, so
-`null` is not a count and `0` is a mirror with nothing to stage.
+for past it); `rows`, the records staged by this pass, set only when
+synced, so `null` is not a count and `0` is a mirror with nothing to
+stage; and `watermark_ms`, the start of the last pass in which the mirror
+synced (null until it has). `watermark_ms` is written when the mirror
+ends synced and carried unchanged across the `pending` of a later pass and
+across any pass in which the mirror did not sync, so a failed pass skips
+nothing; a worker that begins a pass takes it from the record the state
+file holds. The Notes mirror reads only notes modified after it, less a
+five-minute overlap (ingest upserts by id, so the overlap costs nothing);
+its first pass, with no watermark, reads every note. Calendar, Reminders
+and Contacts carry the key and still read in full. The Rust status reads
+the other four keys and ignores this one.
+
+The mirrors are `calendar`, `reminders`, `contacts` and `notes`, run in
+that order. The Notes mirror reads every note of every folder of every
+account through ScriptingBridge, one record each: app `notes`, the note's
+id, the account, the folder as `container`, the title, the body as plain
+text (tags stripped, entities decoded, whitespace collapsed, cut at
+200,000 characters) as `content`, the creation date as `start_ms` and
+the modification date as `updated_ms`. It never opens Notes: a closed
+Notes is `app_not_running`, seen through the running applications before
+any Apple Event; its automation permission is checked without a dialog
+(`AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false), and
+refused or never asked is `needs_permission`, no answer from the check
+`timeout`, and a read that stopped halfway `read_failed`. Only
+`bite-crawl --probe-mail --ask` asks for it, and only while Notes is open
+and the permission was never asked; its JSON line's `mirrors` then holds
+`notes` beside the other three.
 
 A crawl pass begins with every mirror `pending`, and a mirror overwrites
 its own entry when its run has ended: synced, or not synced with the
-reason. `needs_permission` is EventKit or Contacts refusing access;
+reason. `needs_permission` is EventKit or Contacts refusing access, or
+Notes' automation refused or never asked; `app_not_running` is a closed
+Notes;
 `timeout` is the mirror not answering within its 300 s deadline, which may
 be a permission dialog nobody answered or a slow read; `read_failed` is a
 read that did not get through, which used to pass as an empty list; and
 `write_failed` is a batch that could not be written, which also fails the
-job. The state is written after every mirror, so the file says at once how
+job. Every other reason, `needs_permission` and `app_not_running`
+included, leaves the job to finish `done` with the reason in the record. The state is written after every mirror, so the file says at once how
 it went. A pass that has not reached the mirrors (failed, cancelled, still
 waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
 job runs no mirrors and carries the record it found untouched. The record
@@ -452,22 +481,22 @@ watermark is still fresh; the pass ended before the mirrors, so theirs read
 `not_reached`. A reason
 this build does not know is passed through when it is a plain token
 (lowercase letters and underscores, at most 32) and reads `unknown`
-otherwise, since it reaches every client. `app_not_running` and
-`full_disk_access` are in the vocabulary and are written by the
-permissions part, not by the mirrors of this build. A mirror that synced
+otherwise, since it reaches every client. `app_not_running` is written by
+the Notes mirror for a closed Notes; `full_disk_access` is in the
+vocabulary for the Messages mirror, which no build writes yet. A mirror that synced
 more than the refresh interval ago, with no crawl alive, reads `stale`,
 as Mail does.
 
 ### Batch files
 
 `<data-dir>/batches/<jobID>-<seq>.jsonl` (job IDs look like
-`crawl-<unix time>`; the Calendar/Reminders/Contacts mirrors continue the
-same job's numbering). NDJSON, one `Record` per line matching
+`crawl-<unix time>`; the Calendar/Reminders/Contacts/Notes mirrors continue
+the same job's numbering). NDJSON, one `Record` per line matching
 `bite_index::store::Record` (`app`/`id` required; `account` optional —
 normalized to `""` at ingest, see below; `content` omitted entirely
 when the store-body posture is off / `--no-body`), written 0600 via unique
 tmp + atomic rename. Mail batches hold at most 50 records; the
-Calendar/Reminders/Contacts mirrors stage up to 500. Stale `*.tmp` files are
+Calendar/Reminders/Contacts/Notes mirrors stage up to 500. Stale `*.tmp` files are
 swept at job start (10 min age). Mail records carry `participants` as
 `"sender, to1, to2, …"` — the sender first, then to-recipient addresses
 fetched by a separate best-effort per-chunk read (a recipient-read failure

@@ -1,7 +1,8 @@
 // Mirror crawlers for the native-framework apps (Calendar, Reminders,
-// Contacts). These frameworks are already fast — the mirror exists so the
-// unified `search` index is total across apps. Same JSONL batch pipeline
-// as the Mail crawler.
+// Contacts) and Notes (through ScriptingBridge, see NotesMirror.swift).
+// These sources are already fast — the mirror exists so the unified
+// `search` index is total across apps. Same JSONL batch pipeline as the
+// Mail crawler.
 
 import Foundation
 import EventKit
@@ -52,6 +53,9 @@ public enum MirrorOutcome {
     case timedOut
     /// A batch could not be written.
     case writeFailed
+    /// The app the mirror reads through is closed: bite never opens it, so
+    /// nothing was asked of it.
+    case appNotRunning
     /// The read itself failed, so what was staged is not the whole of it.
     case readFailed
     /// Read and staged: `rows` records, every batch written.
@@ -60,11 +64,15 @@ public enum MirrorOutcome {
 
 /// The mirrors a crawl pass runs: the keys of the `mirrors` record.
 public enum MirrorSource: String, CaseIterable {
-    case calendar, reminders, contacts
+    case calendar, reminders, contacts, notes
 }
 
 /// What each mirror did in the latest crawl pass, kept in crawl-state.json
-/// under `mirrors`: `{job_id, <source>: {synced, reason, at_ms, rows}}`.
+/// under `mirrors`: `{job_id, <source>: {synced, reason, at_ms, rows,
+/// watermark_ms}}`. `watermark_ms` is the start of the last pass in which
+/// the mirror synced (dec-agt5y6): set when it ends synced, carried
+/// unchanged across the `pending` of a later pass and across a pass in
+/// which it did not sync, so a failed pass skips nothing.
 /// A crawl pass begins with every mirror `pending` and a mirror overwrites
 /// its own entry when its run has ended, so a pass that has not reached the
 /// mirrors is seen for what it is. Every state write carries the record,
@@ -80,23 +88,50 @@ public final class MirrorLog {
     /// The record as this process last wrote it: nil until a pass begins
     /// here, or a state write loads the one the state file holds.
     private var record: [String: Any]?
+    /// When the pass this process began started: the watermark a mirror
+    /// that ends synced in it gets.
+    private var passStartMs: Int64?
 
-    /// A crawl pass begins: every mirror is pending until it has run.
+    /// A crawl pass begins: every mirror is pending until it has run, and
+    /// keeps the watermark the previous record gave it (this process's, or
+    /// the state file's when this process has none yet).
     public func begin(jobID: String, atMs: Int64) {
         lock.lock(); defer { lock.unlock() }
-        record = MirrorLog.passBeginning(jobID: jobID, atMs: atMs)
+        let previous = record ?? MirrorLog.existing(at: MailCrawler.statePath())
+        var watermarks: [MirrorSource: Int64] = [:]
+        for source in MirrorLog.sources {
+            if let mark = MirrorLog.watermark(in: previous, for: source) { watermarks[source] = mark }
+        }
+        record = MirrorLog.passBeginning(jobID: jobID, atMs: atMs, watermarks: watermarks)
+        passStartMs = atMs
     }
 
-    /// How one mirror's run went.
+    /// How one mirror's run went. Synced, its watermark becomes the start
+    /// of the pass; otherwise it keeps the one its entry had.
     public func set(_ source: MirrorSource, atMs: Int64, outcome: MirrorOutcome) {
         lock.lock(); defer { lock.unlock() }
         // A mirror that reports before any pass began here (which the
         // worker never lets happen) gets a record of a pass that is not
         // named, not a graft onto the one the state file holds: that one
         // describes another pass.
-        var current = record ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs)
-        current[source.rawValue] = MirrorLog.entry(atMs: atMs, outcome: outcome)
+        var current = record ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs, watermarks: [:])
+        if passStartMs == nil { passStartMs = atMs }
+        let watermark: Int64?
+        if case .synced = outcome {
+            watermark = passStartMs
+        } else {
+            watermark = MirrorLog.watermark(in: current, for: source)
+        }
+        current[source.rawValue] = MirrorLog.entry(atMs: atMs, outcome: outcome, watermarkMs: watermark)
         record = current
+    }
+
+    /// The watermark `source` carries now: the start of the last pass in
+    /// which it synced, or nil when it never has. Read from this process's
+    /// record, else from the state file's.
+    public func watermark(for source: MirrorSource) -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        return MirrorLog.watermark(in: record ?? MirrorLog.existing(at: MailCrawler.statePath()), for: source)
     }
 
     /// The record every state write carries: the pass's own, or the one the
@@ -111,6 +146,7 @@ public final class MirrorLog {
     func reset() {
         lock.lock(); defer { lock.unlock() }
         record = nil
+        passStartMs = nil
     }
 
     /// The record the state file at `url` holds.
@@ -121,21 +157,38 @@ public final class MirrorLog {
         return obj["mirrors"] as? [String: Any]
     }
 
+    /// The `watermark_ms` of `source`'s entry in `record`, nil when there
+    /// is none (or it is not a whole number).
+    static func watermark(in record: [String: Any]?, for source: MirrorSource) -> Int64? {
+        guard let entry = record?[source.rawValue] as? [String: Any] else { return nil }
+        switch entry["watermark_ms"] {
+        case let n as Int64: return n
+        case let n as Int: return Int64(n)
+        case let n as NSNumber:
+            let d = n.doubleValue
+            return d.rounded() == d && abs(d) < 9.0e15 ? n.int64Value : nil
+        default: return nil
+        }
+    }
+
     /// The record of a pass that begins: every mirror pending, stamped
-    /// `atMs`.
-    private static func passBeginning(jobID: Any, atMs: Int64) -> [String: Any] {
+    /// `atMs`, with the watermark it had.
+    private static func passBeginning(jobID: Any, atMs: Int64, watermarks: [MirrorSource: Int64]) -> [String: Any] {
         var record: [String: Any] = ["job_id": jobID]
         for source in sources {
-            record[source.rawValue] = entry(atMs: atMs, outcome: .pending)
+            record[source.rawValue] = entry(atMs: atMs, outcome: .pending, watermarkMs: watermarks[source])
         }
         return record
     }
 
-    /// One mirror's entry, the same four keys whatever happened: `reason` is
-    /// null only when synced, and `rows` is set only when synced.
-    public static func entry(atMs: Int64, outcome: MirrorOutcome) -> [String: Any] {
+    /// One mirror's entry, the same five keys whatever happened: `reason` is
+    /// null only when synced, `rows` is set only when synced, and
+    /// `watermark_ms` is the start of the last pass in which it synced
+    /// (null when it never has).
+    public static func entry(atMs: Int64, outcome: MirrorOutcome, watermarkMs: Int64? = nil) -> [String: Any] {
         var entry: [String: Any] = [
             "synced": false, "reason": NSNull(), "at_ms": NSNull(), "rows": NSNull(),
+            "watermark_ms": watermarkMs.map { $0 as Any } ?? NSNull(),
         ]
         switch outcome {
         case .pending:
@@ -148,6 +201,8 @@ public final class MirrorLog {
             entry["reason"] = "write_failed"
         case .readFailed:
             entry["reason"] = "read_failed"
+        case .appNotRunning:
+            entry["reason"] = "app_not_running"
         case .synced(let rows):
             entry["synced"] = true
             entry["rows"] = rows
@@ -187,15 +242,17 @@ public enum Mirrors {
     /// How long a mirror may take before it is given up on for this pass.
     static let deadlineSeconds: TimeInterval = 300
 
-    /// The one place the crawl worker asks macOS for Calendar, Reminders
-    /// and Contacts, reached only from `bite-crawl --probe-mail --ask`,
+    /// The one place the crawl worker asks macOS for Calendar, Reminders,
+    /// Contacts and the automation of Notes, reached only from `bite-crawl --probe-mail --ask`,
     /// which only `bite daemon probe` passes: run by launchd for `bite
     /// doctor --fix`, so the grant lands on the indexer's program
     /// (dec-b3hffa). A source nobody has been asked about yet is asked,
     /// each under a five-minute deadline since the dialog waits on a
     /// person; a source already decided is only reported, since macOS
-    /// shows no dialog for it. Returns whether each mirror may now read
-    /// its source, keyed by `MirrorSource`.
+    /// shows no dialog for it. Notes is asked only while it is running
+    /// (bite never opens it) and its automation was never asked (-1744).
+    /// Returns whether each mirror may now read its source, keyed by
+    /// `MirrorSource`.
     public static func askForAccess() -> [String: Bool] {
         if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
             _ = withDeadline(300) { () -> Bool in
@@ -232,11 +289,16 @@ public enum Mirrors {
                 return true
             }
         }
+        if MailAE.notesAutomationAccess().code == -1744 {
+            // its own deadline is the same five minutes
+            _ = MailAE.notesAutomationAccessAskingUser()
+        }
         // What macOS holds now, read the way the mirrors read it.
         return [
             MirrorSource.calendar.rawValue: MirrorAccess.eventGranted(),
             MirrorSource.reminders.rawValue: MirrorAccess.reminderGranted(),
             MirrorSource.contacts.rawValue: MirrorAccess.contactsGranted(),
+            MirrorSource.notes.rawValue: MailAE.notesAutomationAccess().code == 0,
         ]
     }
 
