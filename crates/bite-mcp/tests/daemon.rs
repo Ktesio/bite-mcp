@@ -1838,6 +1838,121 @@ fn a_store_that_cannot_be_opened_is_kept_aside_and_rebuilt_empty() {
     );
 }
 
+/// One tick whose exit may be a failure (a store left broken cannot take
+/// what is staged): its heartbeat.
+fn tick_any(home: &Home) -> Value {
+    let out = home
+        .daemon("done", &["--once", "--json"])
+        .output()
+        .expect("run one tick");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not JSON ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+/// int-gmrvvh#ac4: the writer lock lives in the store's folder and moves
+/// with it, so a broken store whose lock another process holds (a `bite
+/// mcp` server writing, the CLI) is not moved: that writer would go on
+/// writing into the store moved aside. The tick says `store_busy`, touches
+/// nothing, and the first tick after the lock is let go rebuilds it.
+#[test]
+fn a_broken_store_whose_writer_lock_is_held_is_left_for_a_later_tick() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[note_record("N-1", "Recipes", "Rice", "saffron rice", at)],
+    );
+    assert_eq!(home.status()["total"], 1);
+    home.break_store();
+    // This test process is the other writer: it holds the store's lock.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.data().join("index.lance/.writer.lock"))
+        .expect("the writer lock");
+    fs2::FileExt::try_lock_exclusive(&lock).expect("held by this process");
+
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["store_busy"], true, "{beat}");
+    assert!(beat["detail"].get("rebuilt").is_none(), "{beat}");
+    assert!(
+        names_with(&home.data(), "index.lance.corrupt-").is_empty(),
+        "nothing moved aside while the lock is held"
+    );
+    assert!(!home.data().join("index-rebuilt.json").exists());
+    assert!(home.data().join("index.lance/.writer.lock").exists());
+
+    drop(lock);
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+    assert!(beat["detail"].get("store_busy").is_none(), "{beat}");
+    assert_eq!(names_with(&home.data(), "index.lance.corrupt-").len(), 1);
+}
+
+/// int-gmrvvh#ac4: at most one rebuild in six hours. A store broken again
+/// soon after a rebuild is left as it is (`rebuild_skipped: "recent"`), so
+/// one that keeps failing is not moved aside on every tick; one whose
+/// rebuild is six hours old is rebuilt again, and a record stamped ahead
+/// of the clock counts as now.
+#[test]
+fn a_store_broken_again_soon_after_a_rebuild_is_left_for_six_hours() {
+    const HOUR_MS: u64 = 3_600_000;
+    let home = Home::new();
+    let at = now_ms() - HOUR_MS;
+    home.seed_mirrors(&[]);
+    let note = |id: &str| note_record(id, "Recipes", id, "saffron", at);
+    home.stage("crawl-1733700000", 0, &[note("N-1")]);
+    assert_eq!(home.status()["total"], 1);
+    home.break_store();
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+
+    // The new store takes rows, and breaks too.
+    home.stage("crawl-1733800000", 0, &[note("N-2")]);
+    assert_eq!(home.status()["total"], 1);
+    home.break_store();
+    let record_path = home.data().join("index-rebuilt.json");
+    let set_at = |at_ms: u64| {
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(&record_path).expect("the record"))
+                .expect("JSON");
+        record["at_ms"] = json!(at_ms);
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).expect("write");
+    };
+    for (what, at_ms) in [
+        ("five hours ago", now_ms() - 5 * HOUR_MS),
+        ("ahead of the clock", now_ms() + 48 * HOUR_MS),
+    ] {
+        set_at(at_ms);
+        let beat = tick_any(&home);
+        assert_eq!(
+            beat["detail"]["rebuild_skipped"], "recent",
+            "{what}: {beat}"
+        );
+        assert!(beat["detail"].get("rebuilt").is_none(), "{what}: {beat}");
+        assert_eq!(
+            names_with(&home.data(), "index.lance.corrupt-").len(),
+            1,
+            "{what}: no second store moved aside"
+        );
+        assert!(home.data().join("index.lance").exists(), "{what}");
+    }
+
+    set_at(now_ms() - 6 * HOUR_MS - 60_000);
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+    assert!(beat["detail"].get("rebuild_skipped").is_none(), "{beat}");
+    assert_eq!(names_with(&home.data(), "index.lance.corrupt-").len(), 2);
+}
+
 /// int-gmrvvh#ac4: a store that cannot be opened for a reason around it (a
 /// folder this process may not read) is not corrupt: the tick leaves it
 /// where it is, says why it could not ingest, and keeps nothing aside.

@@ -1232,15 +1232,67 @@ fn block_tokens(state: &Value) -> (Option<String>, Option<String>) {
 /// cannot be read or parsed, or with no string `state`, is `unknown`,
 /// which is not the same thing: only the first may start a crawl.
 pub(crate) fn read_crawl_state_from(data: &std::path::Path) -> Seen {
-    let text = match read_state_file(&data.join("crawl-state.json")) {
+    read_crawl_state_file(data).0
+}
+
+/// What reading the crawl state found, beyond `Seen`: whether a file that
+/// reads `unknown` is bad in itself, which moving it aside fixes, or could
+/// not be read this time, which it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrawlStateRead {
+    /// No file: `never_run`.
+    Missing,
+    /// A state with a string `state`.
+    Readable,
+    /// The content is bad: not JSON, no string `state`, not a plain file
+    /// (a link, a directory) or over 1 MiB. Moved aside after an interval.
+    BadContent,
+    /// A plain file the system would not read this time (a permission, an
+    /// I/O error, too many open files, a timeout): `unknown` for the tick,
+    /// and never moved, since the file itself may be whole.
+    ReadFailed,
+}
+
+/// `read_crawl_state_from` with what the read found.
+pub(crate) fn read_crawl_state_file(data: &std::path::Path) -> (Seen, CrawlStateRead) {
+    let path = data.join("crawl-state.json");
+    let read = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (seen_from_state(None), CrawlStateRead::Missing)
+        }
+        Err(_) => return (Seen::unknown(), CrawlStateRead::ReadFailed),
+        Ok(meta) if !meta.is_file() || meta.len() > STATE_FILE_MAX_BYTES => {
+            return (Seen::unknown(), CrawlStateRead::BadContent)
+        }
+        Ok(_) => std::fs::read(&path),
+    };
+    crawl_state_of_read(read)
+}
+
+/// What the bytes of a plain crawl-state file, or the error reading them,
+/// say. Pure.
+pub(crate) fn crawl_state_of_read(read: std::io::Result<Vec<u8>>) -> (Seen, CrawlStateRead) {
+    let text = match read {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return seen_from_state(None),
-        Err(_) => return Seen::unknown(),
+        // Gone between the look and the read: a worker's rename, or a person.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (seen_from_state(None), CrawlStateRead::Missing)
+        }
+        Err(_) => return (Seen::unknown(), CrawlStateRead::ReadFailed),
     };
+    if text.len() as u64 > STATE_FILE_MAX_BYTES {
+        return (Seen::unknown(), CrawlStateRead::BadContent);
+    }
     let Ok(state) = serde_json::from_slice::<Value>(&text) else {
-        return Seen::unknown();
+        return (Seen::unknown(), CrawlStateRead::BadContent);
     };
-    seen_from_state(Some(&state))
+    let seen = seen_from_state(Some(&state));
+    let read = if seen.state == "unknown" {
+        CrawlStateRead::BadContent
+    } else {
+        CrawlStateRead::Readable
+    };
+    (seen, read)
 }
 
 // ── a crawl state that cannot be read (dec-bj7vt1, int-gmrvvh#ac5) ──
@@ -1328,14 +1380,17 @@ fn prune_unreadable(data: &std::path::Path) {
     }
 }
 
-/// The crawl state in `data` as `seen` read it, looked after: a readable
-/// one (or none) ends any count of it being unreadable; an unreadable one
-/// is counted from the first time it was seen so, and moved aside to
-/// `crawl-state.json.unreadable-<ms>` once `unreadable_action` says so (a
-/// link, a directory or an oversize file the same way, renamed as itself).
-/// True when it was moved this tick: the next tick reads `never_run`.
-fn look_after_unreadable(data: &std::path::Path, seen: &Seen, now_ms: u64) -> bool {
-    if seen.state != "unknown" {
+/// The crawl state in `data` as `read` found it, looked after: a readable
+/// one (or none) ends any count of it being unreadable, and so does one the
+/// system would not read this time (a permission, an I/O error): its
+/// content may be whole, so it is never moved for that. One whose content
+/// is bad is counted from the first time it was seen so, and moved aside
+/// to `crawl-state.json.unreadable-<ms>` once `unreadable_action` says so
+/// (a link, a directory or an oversize file the same way, renamed as
+/// itself). True when it was moved this tick: the next tick reads
+/// `never_run`.
+fn look_after_unreadable(data: &std::path::Path, read: CrawlStateRead, now_ms: u64) -> bool {
+    if read != CrawlStateRead::BadContent {
         UNREADABLE_SINCE_MS.store(0, Ordering::SeqCst);
         return false;
     }
@@ -1865,6 +1920,15 @@ fn tick() -> Tick {
         Ok(crate::index::StoreCheck::Rebuilt { .. }) => {
             detail.insert("rebuilt".into(), json!(true));
         }
+        // A writer in another process holds the broken store's lock: the
+        // store moves on a later tick, once it has let go.
+        Ok(crate::index::StoreCheck::Busy) => {
+            detail.insert("store_busy".into(), json!(true));
+        }
+        // Rebuilt less than six hours ago and broken again: left as it is.
+        Ok(crate::index::StoreCheck::RebuiltRecently) => {
+            detail.insert("rebuild_skipped".into(), json!("recent"));
+        }
         Ok(crate::index::StoreCheck::Ready | crate::index::StoreCheck::Unavailable) => {}
         Err(e) => error = Some(e),
     }
@@ -1874,11 +1938,12 @@ fn tick() -> Tick {
     if let Err(e) = crate::index::clear_crawl_state_after_rebuild() {
         error = error.or(Some(e));
     }
-    let seen = read_crawl_state_from(&data);
-    // A crawl state that has stayed unreadable for an interval is moved
+    let (seen, read) = read_crawl_state_file(&data);
+    // A crawl state whose content has stayed bad for an interval is moved
     // aside (dec-bj7vt1): this tick still reads it as `unknown` and starts
-    // nothing, and the next one reads `never_run`, a full crawl.
-    if look_after_unreadable(&data, &seen, now) {
+    // nothing, and the next one reads `never_run`, a full crawl. One the
+    // system would not read this time is `unknown` too, and stays.
+    if look_after_unreadable(&data, read, now) {
         detail.insert("crawl_state_moved_aside".into(), json!(true));
     }
     let crawler_alive = crate::index::crawl_running();
@@ -4782,6 +4847,155 @@ mod tests {
         assert_eq!(seen.failures, 3);
         assert_eq!(seen.updated_at_ms, Some(stamp));
         assert_eq!(seen.last_completed_ms, Some(stamp - 10_000));
+    }
+
+    /// dec-bj7vt1: a crawl state is moved aside only for what is in it, never
+    /// for an error reading it. A table of what a read can find: the bad
+    /// contents read `unknown` and `BadContent`, every I/O error on a plain
+    /// file `unknown` and `ReadFailed`, a file gone mid-read `never_run`.
+    #[test]
+    fn a_crawl_state_read_tells_bad_content_from_a_failed_read() {
+        use std::io::{Error as Io, ErrorKind};
+        let oversize = vec![b' '; STATE_FILE_MAX_BYTES as usize + 1];
+        let cases: Vec<(&str, std::io::Result<Vec<u8>>, &str, CrawlStateRead)> = vec![
+            (
+                "a state",
+                Ok(br#"{"state":"done"}"#.to_vec()),
+                "done",
+                CrawlStateRead::Readable,
+            ),
+            (
+                "not JSON",
+                Ok(b"{ not json".to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "no state",
+                Ok(br#"{"job_id":"x"}"#.to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "a state that is no string",
+                Ok(br#"{"state":7}"#.to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "an empty state",
+                Ok(br#"{"state":""}"#.to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "grown past the limit since the look",
+                Ok(oversize),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "gone mid-read",
+                Err(Io::from(ErrorKind::NotFound)),
+                "never_run",
+                CrawlStateRead::Missing,
+            ),
+        ];
+        // EACCES, EIO, EMFILE, ETIMEDOUT, EPERM, EINTR and a kind of no errno
+        let failed_reads = [
+            Io::from_raw_os_error(libc::EACCES),
+            Io::from_raw_os_error(libc::EIO),
+            Io::from_raw_os_error(libc::EMFILE),
+            Io::from_raw_os_error(libc::ETIMEDOUT),
+            Io::from_raw_os_error(libc::EPERM),
+            Io::from_raw_os_error(libc::EINTR),
+            Io::from(ErrorKind::Other),
+        ];
+        let cases = cases.into_iter().chain(failed_reads.into_iter().map(|e| {
+            (
+                "an I/O error",
+                Err(e),
+                "unknown",
+                CrawlStateRead::ReadFailed,
+            )
+        }));
+        for (what, read, state, want) in cases {
+            let shown = format!("{read:?}");
+            let (seen, got) = crawl_state_of_read(read);
+            assert_eq!(seen.state, state, "{what}: {shown}");
+            assert_eq!(got, want, "{what}: {shown}");
+        }
+
+        // What is not a plain file is bad content, through the file read.
+        let dir = tempfile::Builder::new()
+            .prefix("bite-test-crawl-read-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("crawl-state.json");
+        let read = || read_crawl_state_file(dir.path()).1;
+        assert_eq!(read(), CrawlStateRead::Missing);
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(read(), CrawlStateRead::BadContent, "a directory");
+        std::fs::remove_dir(&path).unwrap();
+        let real = dir.path().join("elsewhere.json");
+        std::fs::write(&real, br#"{"state":"done"}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(read(), CrawlStateRead::BadContent, "a link");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, vec![b' '; STATE_FILE_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(read(), CrawlStateRead::BadContent, "oversize");
+        std::fs::write(&path, br#"{"state":"done"}"#).unwrap();
+        assert_eq!(read(), CrawlStateRead::Readable);
+    }
+
+    /// dec-bj7vt1: a crawl state the system would not read is never moved
+    /// aside, however long it has been so, and the read error ends the count
+    /// of it being unreadable; one whose content is bad is moved once an
+    /// interval has passed. (The only test that sets the count.)
+    #[test]
+    fn only_bad_content_moves_the_crawl_state_aside() {
+        let dir = tempfile::Builder::new()
+            .prefix("bite-test-crawl-aside-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("crawl-state.json");
+        std::fs::write(&path, br#"{"state":"done"}"#).unwrap();
+        let now = 1_791_566_600_000_u64;
+        let long_ago = now - 10 * CRAWL_DUE_MS;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(long_ago),
+                ),
+            )
+            .unwrap();
+        UNREADABLE_SINCE_MS.store(long_ago, Ordering::SeqCst);
+        assert!(!look_after_unreadable(
+            dir.path(),
+            CrawlStateRead::ReadFailed,
+            now
+        ));
+        assert!(path.exists(), "a file that could not be read stays");
+        assert_eq!(unreadable_since_ms(), None, "and the count starts over");
+
+        // Bad content: first seen now, held for an interval, then moved.
+        assert!(!look_after_unreadable(
+            dir.path(),
+            CrawlStateRead::BadContent,
+            now
+        ));
+        assert_eq!(unreadable_since_ms(), Some(now));
+        assert!(path.exists());
+        assert!(look_after_unreadable(
+            dir.path(),
+            CrawlStateRead::BadContent,
+            now + CRAWL_DUE_MS
+        ));
+        assert!(!path.exists(), "moved aside");
+        assert_eq!(unreadable_since_ms(), None);
     }
 
     /// What a tick concludes about the last crawl a daemon started, at the

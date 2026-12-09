@@ -738,26 +738,41 @@ fn crashes(tl: &mut Timeline) {
     assert_eq!(status["coverage"]["complete"], true, "{status}");
 }
 
-/// After 8 h asleep the very next tick crawls, with no interval of waiting.
-/// A clock stepped back 2 h then holds the next crawl until the stamps are
-/// behind it again: across the ticks that follow, at most one crawl starts,
-/// and never two at once.
+/// After 8 h asleep the very next tick crawls, with no interval of waiting:
+/// exactly one crawl starts on it. A clock stepped back 2 h then holds the
+/// next crawl until the stamps are behind it again: across the ticks that
+/// follow exactly one crawl starts, on the tick that finds the stamps half
+/// an hour behind, and never two at once.
+///
+/// What this cannot cover: every tick here is a `--once` run at a clock the
+/// test sets, so the sleep between ticks of a running daemon (`sleep_until`,
+/// which schedules by wall-clock time and wakes within one interval after
+/// the machine sleeps) is not exercised end to end; it is unit-tested in
+/// daemon.rs only.
 fn wake(tl: &mut Timeline) {
     tl.advance(8 * HOUR_MS);
+    let calls = tl.calls();
     let beat = tl.tick("done", "the first tick after the wake");
     assert_eq!(beat["action"], "spawned", "at once: {beat}");
+    assert_eq!(
+        tl.calls() - calls,
+        1,
+        "exactly one crawl started on the wake tick"
+    );
 
     tl.step_back(2 * HOUR_MS);
     let calls = tl.calls();
     let beat = tl.tick("done", "the tick right after the step back");
     assert_eq!(beat["action"], "none", "{beat}");
+    assert_eq!(tl.calls(), calls, "the step back holds the next crawl");
     for _ in 0..5 {
         tl.advance(30 * MIN_MS);
         tl.tick("done", "a tick after the step back");
     }
-    assert!(
-        tl.calls() - calls <= 1,
-        "at most one crawl across the step back: {} started",
+    assert_eq!(
+        tl.calls() - calls,
+        1,
+        "one crawl once the stamps are behind the clock again: {} started",
         tl.calls() - calls
     );
 }

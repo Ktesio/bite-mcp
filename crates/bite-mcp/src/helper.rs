@@ -2,15 +2,21 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bite_bridge::{Bridge, BridgeError};
 
 /// Resolution order:
 /// 1. `BITE_HELPER_BIN` env (tests / power users)
 /// 2. stable install path (TCC grants stick to this location)
-/// 3. baked-from-build path (`cargo run`), copied to the stable path
+/// 3. `BITE_HELPER_BUILT` env, a built helper copied to the stable path
 /// 4. compile-on-demand from the packaged Swift sources
+///
+/// 3 and 4 install under the install lock, as `install_helper` does, and
+/// look at the stable path again once they hold it: another bite may have
+/// installed it while this one waited.
 pub fn ensure_helper() -> Result<PathBuf, BridgeError> {
     if let Ok(p) = std::env::var("BITE_HELPER_BIN") {
         let path = PathBuf::from(&p);
@@ -26,6 +32,10 @@ pub fn ensure_helper() -> Result<PathBuf, BridgeError> {
     if stable.exists() {
         return Ok(stable);
     }
+    let _lock = take_install_lock(&bite_core::config::data_dir(), INSTALL_LOCK_WAIT)?;
+    if stable.exists() {
+        return Ok(stable);
+    }
 
     if let Ok(baked) = std::env::var("BITE_HELPER_BUILT") {
         let path = PathBuf::from(&baked);
@@ -37,28 +47,92 @@ pub fn ensure_helper() -> Result<PathBuf, BridgeError> {
     compile_on_demand(&stable)
 }
 
-/// `bite install-helper [--force]`
+/// How long an install waits for another one to finish: a Swift build
+/// takes minutes, so a second `bite install-helper` (a daemon's beside a
+/// person's) waits for the first rather than building beside it.
+pub(crate) const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// The install lock's file in the data dir: one install at a time, across
+/// every bite process.
+pub const INSTALL_LOCK: &str = "install.lock";
+
+/// Held for the whole of an install.
+pub(crate) struct InstallLock {
+    _file: std::fs::File,
+}
+
+/// Take the install lock in `data`, waiting up to `wait` for an install
+/// that holds it to end. The lock file is private (0600) and never opened
+/// through a link. A wait that runs out is an error that says so.
+pub(crate) fn take_install_lock(
+    data: &std::path::Path,
+    wait: Duration,
+) -> Result<InstallLock, BridgeError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    bite_core::fsops::ensure_private_dir(data).map_err(|e| BridgeError::spawn(e.to_string()))?;
+    let path = data.join(INSTALL_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| BridgeError::spawn(format!("cannot open the install lock: {e}")))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+            return Ok(InstallLock { _file: file });
+        }
+        if Instant::now() >= deadline {
+            return Err(BridgeError::spawn(format!(
+                "another `bite install-helper` is still installing after {} s of waiting for it; \
+                 run `bite install-helper --force` again once it has ended",
+                wait.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `bite install-helper [--force]`, under the install lock for the whole
+/// of it: a second install waits for the first (`INSTALL_LOCK_WAIT`), then
+/// does its own.
 pub fn install_helper(force: bool) -> Result<PathBuf, BridgeError> {
+    install_helper_in(
+        &bite_core::config::data_dir(),
+        &bite_core::config::helper_install_path(),
+        std::env::var("BITE_HELPER_BUILT").ok().map(PathBuf::from),
+        force,
+        INSTALL_LOCK_WAIT,
+    )
+}
+
+/// `install_helper` in `data`, installing at `stable`, from `baked` when it
+/// names a built helper.
+fn install_helper_in(
+    data: &std::path::Path,
+    stable: &std::path::Path,
+    baked: Option<PathBuf>,
+    force: bool,
+    wait: Duration,
+) -> Result<PathBuf, BridgeError> {
+    let _lock = take_install_lock(data, wait)?;
     // First, garbage-collect scratch dirs abandoned by builds that didn't
     // exit cleanly (crash/kill mid-compile). Runs on EVERY invocation —
     // including the non-forced early return — so stale scratch can't
     // outlive the helper it was meant to build.
-    sweep_stale_scratch();
-    let stable = bite_core::config::helper_install_path();
+    sweep_stale_scratch_in(data, std::time::SystemTime::now());
+    let stable = stable.to_path_buf();
+    let baked = baked.filter(|baked| baked.exists());
     if stable.exists() && !force {
-        if let Ok(baked) = std::env::var("BITE_HELPER_BUILT") {
-            let baked = PathBuf::from(baked);
-            if baked.exists() && newer(&baked, &stable) {
-                return install_from(&baked, &stable);
-            }
+        if let Some(baked) = baked.filter(|baked| newer(baked, &stable)) {
+            return install_from(&baked, &stable);
         }
         return Ok(stable);
     }
-    if let Ok(baked) = std::env::var("BITE_HELPER_BUILT") {
-        let baked = PathBuf::from(baked);
-        if baked.exists() {
-            return install_from(&baked, &stable);
-        }
+    if let Some(baked) = baked {
+        return install_from(&baked, &stable);
     }
     compile_on_demand(&stable)
 }
@@ -82,9 +156,7 @@ fn install_from(src: &PathBuf, stable: &PathBuf) -> Result<PathBuf, BridgeError>
     }
     // preserve the binary (and its TCC identity) when content is unchanged
     if !path_exists_with_same_content(src, stable) {
-        std::fs::copy(src, stable).map_err(|e| BridgeError::spawn(format!("copy helper: {e}")))?;
-        set_exec(stable);
-        adhoc_sign(stable);
+        place(src, stable).map_err(|e| BridgeError::spawn(format!("install helper: {e}")))?;
         // sign is the LAST metadata/bytes mutation — remember the final
         // pair so the next compare can short-circuit on the marker
         write_install_marker(src, stable);
@@ -103,17 +175,59 @@ fn install_from(src: &PathBuf, stable: &PathBuf) -> Result<PathBuf, BridgeError>
 /// Install the crawl worker at `dst` when it differs from `src`, and stamp
 /// it with this bite's version (`bite-crawl.stamp`), whether it was copied
 /// or already the same: the stamp is what a daemon's tick reads to know the
-/// worker is the one this bite builds (`crawl_worker_state`).
+/// worker is the one this bite builds (`crawl_worker_state`). The stamp is
+/// written last, once the worker in place is whole and signed.
 fn install_worker(src: &PathBuf, dst: &PathBuf) -> Result<(), BridgeError> {
     if !path_exists_with_same_content(src, dst) {
-        std::fs::copy(src, dst)
-            .map_err(|e| BridgeError::spawn(format!("copy crawl binary: {e}")))?;
-        set_exec(dst);
-        adhoc_sign(dst);
+        place(src, dst).map_err(|e| BridgeError::spawn(format!("install crawl binary: {e}")))?;
         write_install_marker(src, dst);
     }
     write_worker_stamp(&worker_stamp_path(dst))
         .map_err(|e| BridgeError::spawn(format!("stamp the crawl binary: {e}")))
+}
+
+/// Tells one `place` temp file from another in this process.
+static PLACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Put a copy of `src` at `dst` whole: copied to a temp file of its own in
+/// the same folder, made executable and ad-hoc signed there, then renamed
+/// over `dst` in one step. Whoever runs `dst` (a server spawning the
+/// helper, `index rebuild` spawning the worker) runs the old binary or the
+/// new one, never half of one or one not signed yet, and a process running
+/// the old one keeps its own file: overwriting the bytes of a running
+/// binary in place gets it killed by macOS. A temp file left by a failure
+/// is removed.
+fn place(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dst.with_file_name(format!(
+        ".{name}.installing-{}-{}",
+        std::process::id(),
+        PLACE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let placed = (|| {
+        let mut from = std::fs::File::open(src)?;
+        // Created new, never through a link or over a file left there.
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        std::io::copy(&mut from, &mut to)?;
+        to.sync_all()?;
+        drop(to);
+        set_exec(&tmp);
+        adhoc_sign(&tmp, &name);
+        std::fs::rename(&tmp, dst)
+    })();
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    placed
 }
 
 /// The file name of the worker's stamp, beside it in `bin/`.
@@ -320,10 +434,6 @@ pub(crate) fn sweep_stale_scratch_in(root: &std::path::Path, now: std::time::Sys
     }
 }
 
-fn sweep_stale_scratch() {
-    sweep_stale_scratch_in(&bite_core::config::data_dir(), std::time::SystemTime::now());
-}
-
 /// Metadata fingerprint of one side of the install compare.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug, Clone)]
 struct SideMeta {
@@ -419,7 +529,7 @@ fn path_exists_with_same_content(src: &PathBuf, dst: &PathBuf) -> bool {
     same
 }
 
-fn set_exec(path: &PathBuf) {
+fn set_exec(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path) {
         let mut perms = meta.permissions();
@@ -428,13 +538,15 @@ fn set_exec(path: &PathBuf) {
     }
 }
 
-fn adhoc_sign(path: &PathBuf) {
+/// Ad-hoc sign `path` as `identifier`: the name it is installed under, not
+/// the temp file's, which codesign would take by default.
+fn adhoc_sign(path: &std::path::Path, identifier: &str) {
     // ad-hoc signature keeps Gatekeeper happy for locally built helpers;
     // resolved securely so a planted `codesign` can't intercept the signing
     // of the TCC-granted helper binary
     if let Some(codesign) = crate::toolchain::resolve_codesign() {
         let _ = Command::new(&codesign)
-            .args(["--force", "--sign", "-"])
+            .args(["--force", "--sign", "-", "--identifier", identifier])
             .arg(path)
             .status();
     }
@@ -712,6 +824,145 @@ mod tests {
             "a changed worker is installed though the helper is unchanged"
         );
         assert!(bin.join(WORKER_STAMP).exists(), "and stamped again");
+    }
+
+    /// dec-2bv5fr: whoever runs the worker while it is being installed runs
+    /// a whole one: the old or the new, never half of one. A reader reads the
+    /// destination over and over while installs swap two versions of a
+    /// few MiB under it; every read is one of them, byte for byte.
+    #[test]
+    fn a_binary_being_installed_is_never_seen_half_written() {
+        let dir = tempfile::Builder::new()
+            .prefix("bite-install-place-")
+            .tempdir()
+            .unwrap();
+        let (a, b, dst) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("bite-crawl"),
+        );
+        let size = 4 << 20;
+        let one = vec![b'1'; size];
+        let two = vec![b'2'; size + 4096];
+        std::fs::write(&a, &one).unwrap();
+        std::fs::write(&b, &two).unwrap();
+        install_worker(&a, &dst).unwrap();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (dst, done, one, two) = (dst.clone(), Arc::clone(&done), one.clone(), two.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let seen = std::fs::read(&dst).expect("the destination is always there");
+                    assert!(
+                        seen == one || seen == two,
+                        "a read saw {} bytes that are neither version",
+                        seen.len()
+                    );
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for round in 0..12 {
+            let src = if round % 2 == 0 { &b } else { &a };
+            install_worker(src, &dst).unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(reader.join().expect("the reader") > 0);
+        assert_eq!(std::fs::read(&dst).unwrap(), one, "the last install won");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".installing-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file left: {leftovers:?}");
+    }
+
+    /// A built helper and worker in `built`, for an install to copy.
+    fn built_pair(root: &std::path::Path, worker: &[u8]) -> PathBuf {
+        let built = root.join("built");
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join("bite-helper"), b"helper").unwrap();
+        std::fs::write(built.join("bite-crawl"), worker).unwrap();
+        built.join("bite-helper")
+    }
+
+    /// dec-2bv5fr: two `install-helper --force` at once (a daemon's and a
+    /// person's) take turns on the install lock, and both end with the
+    /// worker ready.
+    #[test]
+    fn two_installs_at_once_both_end_with_a_ready_worker() {
+        let root = tempfile::Builder::new()
+            .prefix("bite-install-twice-")
+            .tempdir()
+            .unwrap();
+        let data = root.path().join("data");
+        let baked = built_pair(root.path(), &vec![b'w'; 1 << 20]);
+        let stable = data.join("bin").join("bite-helper");
+        let installs: Vec<_> = (0..2)
+            .map(|_| {
+                let (data, stable, baked) = (data.clone(), stable.clone(), baked.clone());
+                std::thread::spawn(move || {
+                    install_helper_in(&data, &stable, Some(baked), true, Duration::from_secs(60))
+                })
+            })
+            .collect();
+        for install in installs {
+            let installed = install.join().expect("an install").expect("it succeeded");
+            assert_eq!(installed, stable);
+        }
+        assert_eq!(crawl_worker_state(&data), WorkerState::Ready);
+        assert_eq!(
+            std::fs::read(data.join("bin").join("bite-crawl")).unwrap(),
+            vec![b'w'; 1 << 20]
+        );
+    }
+
+    /// An install that finds the lock held waits, and says so when the
+    /// wait runs out, touching nothing.
+    #[test]
+    fn an_install_waits_for_the_lock_and_says_so_when_it_runs_out() {
+        let root = tempfile::Builder::new()
+            .prefix("bite-install-lock-")
+            .tempdir()
+            .unwrap();
+        let data = root.path().join("data");
+        let baked = built_pair(root.path(), b"worker");
+        let stable = data.join("bin").join("bite-helper");
+        let held = take_install_lock(&data, Duration::ZERO).expect("the lock");
+        let err = install_helper_in(
+            &data,
+            &stable,
+            Some(baked.clone()),
+            true,
+            Duration::from_millis(300),
+        )
+        .expect_err("the lock is held");
+        assert!(
+            err.to_string()
+                .contains("another `bite install-helper` is still installing"),
+            "{err}"
+        );
+        assert!(!stable.exists(), "nothing installed while it waited");
+        drop(held);
+        install_helper_in(
+            &data,
+            &stable,
+            Some(baked),
+            true,
+            Duration::from_millis(300),
+        )
+        .expect("free once the first lets go");
+        assert_eq!(crawl_worker_state(&data), WorkerState::Ready);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data.join(INSTALL_LOCK))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the lock file is private");
     }
 
     #[test]

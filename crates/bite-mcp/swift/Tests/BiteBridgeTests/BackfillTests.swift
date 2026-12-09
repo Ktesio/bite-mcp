@@ -18,12 +18,14 @@ final class BackfillTests: XCTestCase {
         MailCrawler.statePathOverride = scratch.appendingPathComponent("crawl-state.json")
         CrawlState.shared.setMailboxFiltered(false)
         CrawlState.shared.setJobWatermark(nil)
+        CrawlState.shared.setWatermarkFromCatchUpOnly(false)
     }
 
     override func tearDownWithError() throws {
         MailCrawler.statePathOverride = nil
         CrawlState.shared.setMailboxFiltered(false)
         CrawlState.shared.setJobWatermark(nil)
+        CrawlState.shared.setWatermarkFromCatchUpOnly(false)
         try FileManager.default.removeItem(at: scratch)
     }
 
@@ -245,50 +247,39 @@ final class BackfillTests: XCTestCase {
 
     // ── a run of crawls through the window bookkeeping ──
 
-    private enum Outcome { case complete, skipped, failed }
+    /// How one window ended: every mailbox walked, one of them skipped, no
+    /// mailbox to walk at all, or a transport error.
+    private enum Outcome { case complete, skipped, empty, failed }
 
-    /// One crawl over the state file, the bookkeeping `runJob` does without
-    /// Mail: the plan and the start cursor from the file (a reset written
-    /// before the first window), each window that completes reported to
-    /// `BackfillProgress` and written, a failure written as it is, and the
-    /// terminal `done` stamping the plan's time when the job stamped none.
+    /// One crawl over the state file through the steps `runJob` itself calls
+    /// (`startBackfill`, `windowEnded`, `jobFailed`, `jobEnded`), then the
+    /// post-mirror `done` of main.swift (a write with no stamp). What `runJob`
+    /// does that this leaves out is listing the targets, walking each mailbox
+    /// and counting a window's walked and skipped mailboxes: `outcome` gives
+    /// those counts.
     @discardableResult
     private func crawl(at nowMs: Int64, forceFull: Bool = false,
                        _ outcome: (Int, MailCrawler.PlannedWindow) -> Outcome) -> [MailCrawler.PlannedWindow] {
-        CrawlState.shared.setJobWatermark(nil)
-        let watermark = MailCrawler.existingMailCompletedAtMs()
-        let file = MailCrawler.existingBackfillCursor()
-        let p = MailCrawler.crawlPlan(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
-                                      windowDays: 30, backfillEdgeMs: file.edgeMs,
-                                      backfillComplete: file.complete)
-        var progress = MailCrawler.BackfillProgress(
-            nowMs: nowMs,
-            start: MailCrawler.backfillStart(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
-                                             existing: file))
-        if progress.cursor != file {
-            MailCrawler.writeState(jobID: "crawl-\(nowMs)", state: "running", processed: 0, found: 0,
-                                   window: nil, backfill: progress.cursor)
-        }
-        for (i, w) in p.enumerated() {
+        let job = "crawl-\(nowMs)"
+        let started = MailCrawler.startBackfill(jobID: job, nowMs: nowMs, forceFull: forceFull, windowDays: 30)
+        var progress = started.progress
+        for (i, w) in started.plan.enumerated() {
+            let counts: (walked: Int, skipped: Int)
             switch outcome(i, w) {
             case .failed:
-                MailCrawler.writeState(jobID: "crawl-\(nowMs)", state: "failed", processed: 0, found: 0,
-                                       window: "transport", failures: 1)
-                return p
-            case .skipped:
-                continue
-            case .complete:
-                if progress.windowCompleted(w) {
-                    MailCrawler.writeState(jobID: "crawl-\(nowMs)", state: "running", processed: 0, found: 0,
-                                           window: nil, watermarkMs: progress.watermarkMs,
-                                           backfill: progress.cursor)
-                }
+                MailCrawler.jobFailed(jobID: job, processed: 0, found: 0, error: "transport", newSkips: 0)
+                return started.plan
+            case .complete: counts = (3, 0)
+            case .skipped: counts = (2, 1)
+            case .empty: counts = (0, 0)
             }
+            MailCrawler.windowEnded(w, walked: counts.walked, skipped: counts.skipped, backfill: &progress,
+                                    jobID: job, processed: 0, found: 0, label: "w\(i)")
         }
-        MailCrawler.writeState(jobID: "crawl-\(nowMs)", state: "done", processed: 0, found: 0, window: nil,
-                               failures: 0, watermarkMs: progress.watermarkMs ?? nowMs,
-                               backfill: progress.cursor)
-        return p
+        XCTAssertEqual(MailCrawler.jobEnded(jobID: job, cancelled: false, processed: 0, found: 0, newSkips: 0,
+                                            backfill: progress), "done")
+        MailCrawler.writeState(jobID: job, state: "done", processed: 0, found: 0, window: nil)
+        return started.plan
     }
 
     /// int-gmrvvh#ac6: a crawl that fails in window 21 (index 20; windows
@@ -343,17 +334,181 @@ final class BackfillTests: XCTestCase {
         XCTAssertTrue(MailCrawler.existingBackfillCursor().complete)
     }
 
-    /// int-gmrvvh#ac6: a skipped mailbox in the lead window: the edge never
-    /// leaves `now`, the done crawl stamps the plan's time, and the next
-    /// crawl walks the lead's span again as backfill.
-    func testASkippedLeadWindowIsWalkedAgainAsBackfill() throws {
+    /// int-gmrvvh#ac6: a skipped mailbox in the lead window of a first crawl:
+    /// the crawl ends `done` but stamps no watermark (there was none, and
+    /// the post-mirror `done` takes no clock either), the edge never leaves
+    /// `now`, and the next crawl is a whole first crawl again.
+    func testASkippedLeadWindowWithNoWatermarkStampsNone() throws {
         crawl(at: now) { i, _ in i == 0 ? .skipped : .complete }
-        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), now)
-        XCTAssertEqual(MailCrawler.existingBackfillCursor().edgeMs, now)
+        XCTAssertEqual(try state()["state"] as? String, "done")
+        XCTAssertNil(MailCrawler.existingMailCompletedAtMs())
+        XCTAssertEqual(MailCrawler.existingBackfillCursor(nowMs: now),
+                       MailCrawler.BackfillCursor(edgeMs: now, complete: false))
         let next = crawl(at: now + day) { _, _ in .complete }
-        XCTAssertEqual(next[0].kind, "delta")
-        XCTAssertEqual(next[1].window.toMs, next[0].window.fromMs)
-        assertContiguousToHorizon(next, nowMs: now + day)
+        XCTAssertEqual(next.count, 35)
+        XCTAssertEqual(next[0].kind, "lead")
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), now + day)
+        XCTAssertTrue(MailCrawler.existingBackfillCursor().complete)
+    }
+
+    /// S2 (review): a skipped mailbox in the delta keeps the watermark the
+    /// file held, through the terminal and the post-mirror `done`, so the
+    /// next crawl's delta starts from it and reaches the skipped mailbox's
+    /// mail since; the backfill windows under the edge still move it (they
+    /// are contiguous with what the old watermark covers).
+    func testASkippedMailboxInTheDeltaKeepsTheWatermark() throws {
+        let earned = now - 3 * day
+        let edge = now - 200 * day
+        try seed(["mail_completed_at": earned, "backfill_edge_ms": edge, "backfill_complete": false])
+        let first = crawl(at: now) { i, _ in i == 0 ? .skipped : .complete }
+        XCTAssertEqual(first[0].kind, "delta")
+        XCTAssertEqual(try state()["state"] as? String, "done")
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), earned)
+        XCTAssertTrue(MailCrawler.existingBackfillCursor().complete)
+
+        let later = now + 3_600_000
+        let next = crawl(at: later) { _, _ in .complete }
+        XCTAssertEqual(next.map(\.kind), ["delta"])
+        XCTAssertEqual(next[0].window.fromMs, earned - 2 * day)
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), later)
+    }
+
+    /// S2 (review): a skipped mailbox in a stale watermark's lead window
+    /// keeps that watermark, and the lead's span stays uncrossed: the next
+    /// crawl's lead reaches back to it again.
+    func testASkippedMailboxInAStaleLeadKeepsTheWatermark() throws {
+        let earned = now - 40 * day
+        try seed(["mail_completed_at": earned, "backfill_edge_ms": horizon, "backfill_complete": true])
+        crawl(at: now) { _, _ in .skipped }
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), earned)
+        let next = crawl(at: now + day) { _, _ in .complete }
+        XCTAssertEqual(next.map(\.kind), ["lead"])
+        XCTAssertEqual(next[0].window.fromMs, earned - 2 * day)
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), now + day)
+    }
+
+    /// S1 (review): a crawl that walked no mailbox (none listed, or a
+    /// `--mailbox` filter that matched none) ends `done` but marks nothing
+    /// covered: the watermark and the edge stay, and the backfill is not
+    /// complete. Before, every window of such a crawl counted as complete.
+    func testACrawlThatWalkedNoMailboxMarksNothingCovered() throws {
+        crawl(at: now) { _, _ in .empty }
+        XCTAssertEqual(try state()["state"] as? String, "done")
+        XCTAssertNil(MailCrawler.existingMailCompletedAtMs())
+        XCTAssertFalse(MailCrawler.existingBackfillCursor().complete)
+        XCTAssertNotEqual(try state()["backfill_complete"] as? Bool, true)
+
+        let earned = now - 3 * day
+        let edge = now - 200 * day
+        try seed(["mail_completed_at": earned, "backfill_edge_ms": edge, "backfill_complete": false])
+        crawl(at: now) { _, _ in .empty }
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), earned)
+        XCTAssertEqual(MailCrawler.existingBackfillCursor(),
+                       MailCrawler.BackfillCursor(edgeMs: edge, complete: false))
+    }
+
+    func testBackfillProgressNeedsAWalkedMailboxAndNoSkip() {
+        let delta = MailCrawler.PlannedWindow(window: CrawlWindow(fromMs: now - 3 * day, toMs: now), kind: "delta")
+        var progress = MailCrawler.BackfillProgress(nowMs: now, start: .init(edgeMs: now, complete: false))
+        XCTAssertFalse(progress.windowEnded(delta, walked: 0, skipped: 0))
+        XCTAssertFalse(progress.windowEnded(delta, walked: 4, skipped: 1))
+        XCTAssertNil(progress.watermarkMs)
+        XCTAssertEqual(progress.cursor.edgeMs, now)
+        XCTAssertTrue(progress.windowEnded(delta, walked: 1, skipped: 0))
+        XCTAssertEqual(progress.watermarkMs, now)
+        XCTAssertEqual(progress.cursor.edgeMs, now - 3 * day)
+    }
+
+    // ── an unreadable edge (S7, review) ──
+
+    private func cursor(fromJSON json: String) throws -> MailCrawler.BackfillCursor {
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        return MailCrawler.backfillCursor(in: obj, nowMs: now)
+    }
+
+    /// The cursor reader as a table: an absent key is the legacy state (no
+    /// edge), a valid one is read with `backfill_complete` only as a JSON
+    /// `true`, and a key present but not a non-negative integer restarts the
+    /// cursor at `now`, not complete whatever the flag says (Rust's `as_u64`
+    /// reads such a key as pending).
+    func testTheCursorReaderTable() throws {
+        let restart = MailCrawler.BackfillCursor(edgeMs: now, complete: false)
+        let rows: [(String, MailCrawler.BackfillCursor)] = [
+            ("{}", .init(edgeMs: nil, complete: false)),
+            ("{\"backfill_complete\": true}", .init(edgeMs: nil, complete: false)),
+            ("{\"backfill_edge_ms\": 5}", .init(edgeMs: 5, complete: false)),
+            ("{\"backfill_edge_ms\": 0, \"backfill_complete\": true}", .init(edgeMs: 0, complete: true)),
+            ("{\"backfill_edge_ms\": 5, \"backfill_complete\": 1}", .init(edgeMs: 5, complete: false)),
+            ("{\"backfill_edge_ms\": 5, \"backfill_complete\": \"true\"}", .init(edgeMs: 5, complete: false)),
+            ("{\"backfill_edge_ms\": 1702164400000}", .init(edgeMs: 1_702_164_400_000, complete: false)),
+            ("{\"backfill_edge_ms\": null, \"backfill_complete\": true}", restart),
+            ("{\"backfill_edge_ms\": \"1702164400000\"}", restart),
+            ("{\"backfill_edge_ms\": -1}", restart),
+            ("{\"backfill_edge_ms\": 1702164400000.5}", restart),
+            ("{\"backfill_edge_ms\": 1.5e12}", restart),
+            ("{\"backfill_edge_ms\": true}", restart),
+            ("{\"backfill_edge_ms\": [1]}", restart),
+            ("{\"backfill_edge_ms\": {\"ms\": 1}}", restart),
+            ("{\"backfill_edge_ms\": 99999999999999999999}", restart),
+        ]
+        for (json, want) in rows {
+            XCTAssertEqual(try cursor(fromJSON: json), want, json)
+        }
+    }
+
+    /// An unreadable edge with a watermark is not the legacy complete state:
+    /// the plan walks the backfill from under the delta to the horizon, and
+    /// a crawl that walks it all completes the backfill.
+    func testAnUnreadableEdgeWithAWatermarkRestartsTheBackfill() throws {
+        try seed(["mail_completed_at": now - day, "backfill_edge_ms": NSNull(), "backfill_complete": true])
+        let p = crawl(at: now) { _, _ in .complete }
+        XCTAssertEqual(p[0].kind, "delta")
+        XCTAssertEqual(p[1].window.toMs, p[0].window.fromMs)
+        assertContiguousToHorizon(p)
+        XCTAssertTrue(MailCrawler.existingBackfillCursor().complete)
+        XCTAssertEqual(try state()["backfill_edge_ms"] as? Int64, horizon)
+    }
+
+    // ── concurrent writers (S8, review) ──
+
+    /// A heartbeat that keeps the cursor and the watermark reads them under
+    /// the same lock it replaces the file with, so one racing the writes
+    /// that move them never puts an older edge or watermark back.
+    func testConcurrentWritesNeverPutBackAnOlderEdgeOrWatermark() throws {
+        try seed(["mail_completed_at": now - 10 * day, "backfill_edge_ms": now])
+        let moves = 150
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            for k in 1...moves {
+                MailCrawler.writeState(jobID: "crawl-1", state: "running", processed: k, found: 0, window: nil,
+                                       watermarkMs: self.now - 10 * self.day + Int64(k),
+                                       backfill: .init(edgeMs: self.now - Int64(k) * self.day, complete: false))
+            }
+        }
+        DispatchQueue.global().async(group: group) {
+            for k in 1...(moves * 2) {
+                MailCrawler.writeState(jobID: "crawl-1", state: "running", processed: k, found: 0, window: "hb")
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 60), .success)
+        XCTAssertEqual(MailCrawler.existingBackfillCursor().edgeMs, now - Int64(moves) * day)
+        XCTAssertEqual(MailCrawler.existingMailCompletedAtMs(), now - 10 * day + Int64(moves))
+    }
+
+    // ── the 20,000-message cap (S9, review) ──
+
+    /// The bound the edge's guarantee rests on: every walk plan covers the
+    /// same 20,000 newest positions of a mailbox whatever the window, so a
+    /// walk that ends at the cap cannot read further in a later crawl.
+    func testTheWalkCapIsTheMailboxsNewestTwentyThousand() {
+        let newestFirst = MailAE.walkPlan(total: 50_000, walkLimit: 20_000, chunkSize: 12, newestFirst: true,
+                                          avoidWidth: 7).plan
+        XCTAssertEqual(newestFirst.first?.lowerBound, 1)
+        XCTAssertEqual(newestFirst.map(\.upperBound).max(), 20_000)
+        let oldestFirst = MailAE.walkPlan(total: 50_000, walkLimit: 20_000, chunkSize: 12, newestFirst: false,
+                                          avoidWidth: 7).plan
+        XCTAssertEqual(oldestFirst.map(\.lowerBound).min(), 30_001)
+        XCTAssertEqual(oldestFirst.first?.upperBound, 50_000)
     }
 
     /// int-gmrvvh#ac6: crawls that each fail after a few windows still reach

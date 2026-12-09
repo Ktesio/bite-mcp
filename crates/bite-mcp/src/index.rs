@@ -179,9 +179,6 @@ const REBUILT_FILE: &str = "index-rebuilt.json";
 /// How long `bite index status` shows `rebuilt` after a rebuild.
 pub(crate) const REBUILT_SHOWN_MS: u64 = 30 * 86_400_000;
 
-/// How long the hint names a rebuild.
-pub(crate) const REBUILT_HINT_MS: u64 = 7 * 86_400_000;
-
 /// The crawl state's keys a rebuild clears, so the next crawl is a full
 /// one: Mail's watermark, its backfill cursor and verdict, and the mirrors
 /// record. Every other key (the failures, the job, the state) is kept.
@@ -229,19 +226,40 @@ pub(crate) enum StoreCheck {
     /// lock, a full disk): left as it is, and the steps that need it say
     /// why.
     Unavailable,
+    /// Its own files are at fault, and a writer in another process (a
+    /// `bite mcp` server, the CLI) holds its writer lock: left for a later
+    /// tick, since the lock file moves with the folder and that writer
+    /// would go on writing into the store moved aside.
+    Busy,
+    /// Its own files are at fault, and the last rebuild is less than
+    /// `REBUILD_EVERY_MS` old: left as it is, so a store that keeps failing
+    /// is not moved aside again on every tick.
+    RebuiltRecently,
 }
+
+/// At most one rebuild in this long: a store that fails again soon after
+/// one is left where it is, and the heartbeat says so.
+pub(crate) const REBUILD_EVERY_MS: u64 = 6 * 3_600_000;
+
+/// How long a tick waits before it looks again at a store that read as
+/// corrupt, before it acts on that.
+const STORE_SECOND_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// For the daemon's tick only: open the store the way every index call
 /// does, and when that fails because the store's own files cannot be read,
 /// move it aside (kept, never deleted) and open an empty one in its place.
 /// A `bite mcp` server never does this: it reports `index_unavailable`.
-/// An error is a rebuild that could not be finished.
+/// An error is a rebuild that could not be finished, reported with nothing
+/// left half done.
 pub(crate) fn daemon_store_check(now_ms: u64) -> Result<StoreCheck, String> {
     let data = bite_core::config::data_dir();
+    let store = dir();
+    // A rebuild a killed daemon left half way is finished or undone first.
+    settle_pending_rebuild(&data);
     // No store yet: the first index call creates one, and nothing can be
     // wrong with what is not there. One already open is handed back as it
     // is, at no cost.
-    if std::fs::symlink_metadata(dir()).is_err() {
+    if std::fs::symlink_metadata(&store).is_err() {
         return Ok(StoreCheck::Ready);
     }
     let error = match shared_index_raw() {
@@ -251,18 +269,70 @@ pub(crate) fn daemon_store_check(now_ms: u64) -> Result<StoreCheck, String> {
     if bite_index::classify_open_error(&error) != bite_index::StoreOpenFailure::Corrupt {
         return Ok(StoreCheck::Unavailable);
     }
+    // A second look a moment later: a store another process is creating
+    // right now (its table listed, its first manifest not yet written)
+    // reads as a table with no versions, and is whole by then.
+    std::thread::sleep(STORE_SECOND_LOOK);
+    let error = match shared_index_raw() {
+        Ok(_) => return Ok(StoreCheck::Ready),
+        Err(e) if bite_index::classify_open_error(&e) == bite_index::StoreOpenFailure::Corrupt => e,
+        Err(_) => return Ok(StoreCheck::Unavailable),
+    };
+    if rebuilt_recently(read_rebuilt(&data).as_ref(), now_ms) {
+        eprintln!(
+            "bite daemon: the index store cannot be opened ({error}); it was rebuilt less than \
+             {} hours ago, so it is left as it is",
+            REBUILD_EVERY_MS / 3_600_000
+        );
+        return Ok(StoreCheck::RebuiltRecently);
+    }
     eprintln!("bite daemon: the index store cannot be opened ({error}); moving it aside");
-    rebuild_store(&data, now_ms).map(|kept_as| StoreCheck::Rebuilt { kept_as })
+    rebuild_store(
+        &data,
+        &store,
+        now_ms,
+        |from, to| std::fs::rename(from, to),
+        || shared_index_raw().map(|_| ()).map_err(|e| e.to_string()),
+    )
 }
 
-/// Move `index.lance` aside as `index.lance.corrupt-<ms>` in the same
-/// folder, open an empty store in its place and record the rebuild in
-/// `index-rebuilt.json`. The crawl state is cleared by
+/// Was the store rebuilt less than `REBUILD_EVERY_MS` ago, by `record`? A
+/// stamp ahead of the clock counts as now: a wrong clock must not let the
+/// store be moved aside on every tick. Pure.
+pub(crate) fn rebuilt_recently(record: Option<&Value>, now_ms: u64) -> bool {
+    record
+        .and_then(|record| record["at_ms"].as_u64())
+        .is_some_and(|at_ms| now_ms.saturating_sub(at_ms.min(now_ms)) < REBUILD_EVERY_MS)
+}
+
+/// Move the store at `store` aside as `index.lance.corrupt-<ms>` in `data`,
+/// open an empty store in its place (`open`) and record the rebuild in
+/// `index-rebuilt.json`, in an order that never leaves half of it done:
+///
+/// 1. the store's writer lock is taken, without waiting; a writer that
+///    holds it is `Busy`, and nothing is touched;
+/// 2. the record is written, marked `pending`, with the name the store
+///    will be kept as and the record it replaces (`previous`);
+/// 3. the store is renamed (`rename`), still under its lock; when that
+///    fails the record is put back as it was;
+/// 4. the empty store is opened; when that fails the store is renamed back
+///    and the record put back, or, when an empty folder is already in the
+///    way, the rebuild stands as done and the error says so;
+/// 5. the record loses its `pending` mark.
+///
+/// A daemon killed between two steps leaves a `pending` record, which the
+/// next tick finishes or undoes by whether the kept name is on disk
+/// (`settle_pending_rebuild`). The crawl state is cleared by
 /// `clear_crawl_state_after_rebuild`, once no crawl is alive to write back
-/// what it read before. `purge-scopes.json` is not touched: it lives beside
-/// the store, so the scopes keep their rows out of the new one. The name
-/// moved to, never a path.
-fn rebuild_store(data: &std::path::Path, now_ms: u64) -> Result<String, String> {
+/// what it read before. `purge-scopes.json` is not touched: it lives
+/// beside the store, so the scopes keep their rows out of the new one.
+fn rebuild_store(
+    data: &std::path::Path,
+    store: &std::path::Path,
+    now_ms: u64,
+    rename: impl Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    open: impl FnOnce() -> Result<(), String>,
+) -> Result<StoreCheck, String> {
     let mut at_ms = now_ms;
     let kept_as = loop {
         let name = format!("{CORRUPT_STORE_PREFIX}{at_ms}");
@@ -271,21 +341,121 @@ fn rebuild_store(data: &std::path::Path, now_ms: u64) -> Result<String, String> 
         }
         at_ms += 1;
     };
-    std::fs::rename(dir(), data.join(&kept_as))
-        .map_err(|e| format!("cannot move the index store aside: {e}"))?;
-    let record = json!({ "at_ms": now_ms, "kept_as": kept_as, "crawl_state_cleared": false });
+    let kept = data.join(&kept_as);
+    let lock = match bite_index::lock_store_writer(store) {
+        Ok(lock) => lock,
+        Err(bite_index::LockError::Busy) => return Ok(StoreCheck::Busy),
+        Err(bite_index::LockError::Io(e)) => {
+            return Err(format!(
+                "cannot lock the index store to move it aside, so it is left where it is: {e}"
+            ))
+        }
+    };
+    let record_path = data.join(REBUILT_FILE);
+    let previous = read_rebuilt(data);
+    let done = json!({ "at_ms": now_ms, "kept_as": kept_as, "crawl_state_cleared": false });
+    let mut pending = done.clone();
+    pending["pending"] = json!(true);
+    pending["previous"] = previous.clone().unwrap_or(Value::Null);
     bite_core::fsops::write_private(
-        &data.join(REBUILT_FILE),
-        &serde_json::to_vec(&record).unwrap_or_default(),
+        &record_path,
+        &serde_json::to_vec(&pending).unwrap_or_default(),
     )
-    .map_err(|e| format!("cannot record the rebuild of the index store: {e}"))?;
-    shared_index_raw().map_err(|e| format!("cannot open an empty index store: {e}"))?;
-    Ok(kept_as)
+    .map_err(|e| {
+        format!("cannot record the rebuild of the index store, so it is left where it is: {e}")
+    })?;
+    if let Err(e) = rename(store, &kept) {
+        put_back_record(&record_path, previous.as_ref());
+        return Err(format!(
+            "cannot move the index store aside, so it is left where it is: {e}"
+        ));
+    }
+    drop(lock);
+    if let Err(e) = open() {
+        // Only an empty folder the open made goes; anything in it stays.
+        let _ = std::fs::remove_dir(store);
+        if rename(&kept, store).is_ok() {
+            put_back_record(&record_path, previous.as_ref());
+            return Err(format!(
+                "cannot open an empty index store, so the old one was put back: {e}"
+            ));
+        }
+        write_rebuilt(&record_path, &done);
+        return Err(format!(
+            "cannot open an empty index store; the old one is kept as `{kept_as}`: {e}"
+        ));
+    }
+    write_rebuilt(&record_path, &done);
+    Ok(StoreCheck::Rebuilt { kept_as })
+}
+
+/// Write the rebuild record, best effort: a record still marked `pending`
+/// is finished by the next tick (`settle_pending_rebuild`).
+fn write_rebuilt(path: &std::path::Path, record: &Value) {
+    if let Err(e) =
+        bite_core::fsops::write_private(path, &serde_json::to_vec(record).unwrap_or_default())
+    {
+        eprintln!("bite daemon: cannot record the rebuild of the index store: {e}");
+    }
+}
+
+/// Put the rebuild record back as it was before a rebuild that did not
+/// happen: the record it replaced, or none.
+fn put_back_record(path: &std::path::Path, previous: Option<&Value>) {
+    let undone = match previous {
+        Some(previous) => {
+            bite_core::fsops::write_private(path, &serde_json::to_vec(previous).unwrap_or_default())
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(e) = undone {
+        eprintln!("bite daemon: cannot undo the record of a rebuild that did not happen: {e}");
+    }
+}
+
+/// A rebuild record still marked `pending` was left by a daemon killed in
+/// the middle of `rebuild_store`: when the store was moved (its kept name
+/// is on disk) the rebuild stands and the mark goes; when it was not, the
+/// record goes back to the one it replaced.
+fn settle_pending_rebuild(data: &std::path::Path) {
+    let Some(mut record) = read_rebuilt(data) else {
+        return;
+    };
+    if record.get("pending").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let path = data.join(REBUILT_FILE);
+    let moved = record["kept_as"]
+        .as_str()
+        .filter(|name| is_corrupt_store_name(name))
+        .is_some_and(|name| std::fs::symlink_metadata(data.join(name)).is_ok());
+    if moved {
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("pending");
+            fields.remove("previous");
+        }
+        write_rebuilt(&path, &record);
+    } else {
+        let previous = record
+            .get("previous")
+            .filter(|previous| previous.is_object())
+            .cloned();
+        put_back_record(&path, previous.as_ref());
+    }
 }
 
 /// The rebuild record in `data`, read as a plain file of a sane size.
 fn read_rebuilt(data: &std::path::Path) -> Option<Value> {
     serde_json::from_slice(&crate::daemon::read_state_file(&data.join(REBUILT_FILE)).ok()?).ok()
+}
+
+/// The rebuild record in `data` when it is one that happened: not one a
+/// rebuild under way (or killed half way) marked `pending`.
+fn read_rebuilt_done(data: &std::path::Path) -> Option<Value> {
+    read_rebuilt(data).filter(|record| record.get("pending").and_then(Value::as_bool) != Some(true))
 }
 
 /// After a rebuild, clear the crawl state's watermark, backfill cursor and
@@ -299,7 +469,7 @@ fn read_rebuilt(data: &std::path::Path) -> Option<Value> {
 /// something this tick.
 pub(crate) fn clear_crawl_state_after_rebuild() -> Result<bool, String> {
     let data = bite_core::config::data_dir();
-    let Some(mut record) = read_rebuilt(&data) else {
+    let Some(mut record) = read_rebuilt_done(&data) else {
         return Ok(false);
     };
     if record["crawl_state_cleared"].as_bool() != Some(false) {
@@ -351,7 +521,7 @@ pub(crate) struct Rebuilt {
 /// The last rebuild in the data dir, when there was one.
 fn rebuilt_now() -> Option<Rebuilt> {
     let data = bite_core::config::data_dir();
-    let record = read_rebuilt(&data)?;
+    let record = read_rebuilt_done(&data)?;
     Some(Rebuilt {
         at_ms: record["at_ms"].as_u64()?,
         kept_as: record["kept_as"]
@@ -1480,22 +1650,6 @@ fn status_hint(
                 .to_string(),
         );
     }
-    // The store could not be opened and was rebuilt from scratch
-    // (dec-sp347e): said for a week, so a person who wonders why the index
-    // is filling up again learns why, and that the old one is kept.
-    if let Some(rebuilt) = parts.rebuilt.as_ref().filter(|rebuilt| {
-        rebuilt.at_ms <= parts.now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
-            && parts.now_ms.saturating_sub(rebuilt.at_ms) <= REBUILT_HINT_MS
-    }) {
-        let kept_as = rebuilt
-            .kept_as
-            .clone()
-            .unwrap_or_else(|| format!("{CORRUPT_STORE_PREFIX}<ms>"));
-        return Some(format!(
-            "the index was rebuilt from scratch after it could not be opened, and the old one is \
-             kept as `{kept_as}` in the data dir, safe to delete when it is not needed"
-        ));
-    }
     // What a source is missing. Mail's own waits and refusals have their
     // own words below, so it is not named here.
     let missing = |reasons: &[&str]| -> Vec<&'static str> {
@@ -1634,14 +1788,33 @@ fn status_hint(
                 .to_string(),
         );
     }
+    // The store could not be opened and was rebuilt from scratch
+    // (dec-sp347e): said after everything a person can act on, and only
+    // until the index is complete again, so a person who wonders why it is
+    // filling up again learns why, and that the old one is kept.
+    if let Some(rebuilt) = parts.rebuilt.as_ref().filter(|rebuilt| {
+        rebuilt.at_ms <= parts.now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
+            && parts.now_ms.saturating_sub(rebuilt.at_ms) <= REBUILT_SHOWN_MS
+            && out["coverage"]["complete"] != true
+    }) {
+        let kept_as = rebuilt
+            .kept_as
+            .clone()
+            .unwrap_or_else(|| format!("{CORRUPT_STORE_PREFIX}<ms>"));
+        return Some(format!(
+            "the index was rebuilt from scratch after it could not be opened, and the old one is \
+             kept as `{kept_as}` in the data dir, safe to delete when it is not needed"
+        ));
+    }
     // The Mail backfill has windows left (dec-0s3jhm): the indexer walks
-    // them one crawl after another by itself, so there is nothing to do.
+    // them one crawl after another by itself. A mailbox that fails on every
+    // pass holds the edge where it is, which no rebuild helps with.
     if out["coverage"]["mail"]["reason"] == "backfill_pending" {
         return Some(
-            "the index is still catching up on older Mail, up to 365 days back, and the indexer \
-             continues it one crawl after another by itself, so there is nothing to do; only if \
-             `coverage.mail.backfill_edge_ms` has not moved for a day does `bite index rebuild \
-             --full` start it over"
+            "the index is catching up on older Mail by itself, up to 365 days back; if \
+             `coverage.mail.backfill_edge_ms` has not moved for a day, a mailbox may be skipped \
+             every time: `last_errors` in `bite index status` says which, and `bite doctor` is \
+             the next step"
                 .to_string(),
         );
     }
@@ -5665,8 +5838,8 @@ mod tests {
                 ])),
             ));
 
-            // 3b. the store was rebuilt within the week: said before what a
-            // source is missing, by the name it was kept as and no path
+            // 3b. the store was rebuilt: every hint a person can act on
+            // comes first, so a refused permission is not hidden behind it
             let kept_as = format!("index.lance.corrupt-{}", NOW - DAY);
             s.rebuilt = Some(Rebuilt {
                 at_ms: NOW - DAY,
@@ -5681,6 +5854,23 @@ mod tests {
                     ("contacts", entry(true, None)),
                 ])),
             ));
+            assert!(
+                s.hint()
+                    .starts_with("Reminders did not sync in the last pass"),
+                "{}",
+                s.hint()
+            );
+            // ... and with nothing to act on, while the index is not complete
+            // again, it is said by the name the store was kept as, no path
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            assert_eq!(s.status()["coverage"]["complete"], false);
             assert_eq!(
                 s.hint(),
                 format!(
@@ -5700,20 +5890,44 @@ mod tests {
                 "{}",
                 s.hint()
             );
-            // past the week the hint moves on; `rebuilt` stays for 30 days
+            // past a week it is still said while the index is not complete
             s.rebuilt.as_mut().unwrap().at_ms = NOW - 8 * DAY;
             assert!(
-                s.hint().starts_with("Reminders did not sync"),
+                s.hint().starts_with("the index was rebuilt"),
                 "{}",
                 s.hint()
             );
             assert_eq!(s.status()["rebuilt"]["age_ms"], 8 * DAY);
+            // once the index is complete again there is nothing to say, and
+            // `rebuilt` stays for 30 days
+            s.file = Some(passed(MINUTE, Some(five_synced())));
+            let v = s.status();
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+            assert_eq!(v["rebuilt"]["age_ms"], 8 * DAY);
             // and is gone after them, or when a wrong clock wrote it
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
             s.rebuilt.as_mut().unwrap().at_ms = NOW - 31 * DAY;
             assert!(s.status().get("rebuilt").is_none());
+            assert!(
+                !s.hint().starts_with("the index was rebuilt"),
+                "{}",
+                s.hint()
+            );
             s.rebuilt.as_mut().unwrap().at_ms = NOW + DAY;
             assert!(s.status().get("rebuilt").is_none());
-            assert!(s.hint().starts_with("Reminders did not sync"));
+            assert!(
+                !s.hint().starts_with("the index was rebuilt"),
+                "{}",
+                s.hint()
+            );
             s.rebuilt = None;
 
             // 4. a mirror was refused access: doctor opens the pane to grant it
@@ -6615,9 +6829,11 @@ mod tests {
             }
             let hint = v["hint"].as_str().unwrap_or_default();
             assert!(
-                hint.contains("catching up on older Mail")
-                    && hint.contains("nothing to do")
-                    && hint.contains("`bite index rebuild --full`"),
+                hint.contains("catching up on older Mail by itself")
+                    && hint.contains("a mailbox may be skipped every time")
+                    && hint.contains("`last_errors` in `bite index status`")
+                    && hint.contains("`bite doctor`")
+                    && !hint.contains("rebuild"),
                 "{v}"
             );
             // The crawl that walks the next windows: held by the spacing
@@ -6948,7 +7164,8 @@ mod tests {
                 container: Some("Archive".to_string()),
                 recorded_ms: Some(1_733_600_000_000),
             });
-            // Rebuilt ten days ago: shown, and past the week the hint names it.
+            // Rebuilt ten days ago: shown, and the hint names what a person can
+            // act on before it.
             s.rebuilt = Some(Rebuilt {
                 at_ms: NOW - 10 * DAY,
                 kept_as: Some(format!("index.lance.corrupt-{}", NOW - 10 * DAY)),
@@ -7028,5 +7245,258 @@ mod tests {
         // empty subdirectories with jsonl-ish names don't fool the scan
         std::fs::create_dir_all(base.join("weird.jsonl")).unwrap();
         assert_eq!(staged_batch_count_in(base), 3, "directories must not count");
+    }
+
+    /// A data dir with a store in it (`index.lance`, holding `marker`),
+    /// for the rebuild's steps.
+    fn data_with_store() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let root = tempfile::Builder::new()
+            .prefix("bite-test-rebuild-")
+            .tempdir()
+            .unwrap();
+        let data = root.path().to_path_buf();
+        let store = data.join("index.lance");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("marker"), b"the old store").unwrap();
+        (root, data, store)
+    }
+
+    fn record_in(data: &std::path::Path) -> Option<Value> {
+        std::fs::read(data.join(REBUILT_FILE))
+            .ok()
+            .map(|bytes| serde_json::from_slice(&bytes).expect("JSON"))
+    }
+
+    fn old_store_in_place(store: &std::path::Path) -> bool {
+        std::fs::read(store.join("marker")).ok().as_deref() == Some(&b"the old store"[..])
+    }
+
+    /// int-gmrvvh#ac4: a rebuild that fails at any of its steps leaves no
+    /// half of it done: either the store is where it was and the record as
+    /// it was, or the store is moved and the record says so. A record that
+    /// is missing while the store is moved would leave the crawl state's
+    /// watermark in place over an empty store, read as complete.
+    #[test]
+    fn a_rebuild_that_fails_at_any_step_leaves_nothing_half_done() {
+        const AT: u64 = 1_791_566_600_000;
+        let rename = |from: &std::path::Path, to: &std::path::Path| std::fs::rename(from, to);
+        let make_empty = |store: std::path::PathBuf| {
+            move || std::fs::create_dir(&store).map_err(|e| e.to_string())
+        };
+
+        // 1. the record cannot be written: nothing is moved
+        let (_root, data, store) = data_with_store();
+        std::fs::create_dir(data.join(REBUILT_FILE)).unwrap();
+        let err = rebuild_store(&data, &store, AT, rename, make_empty(store.clone()))
+            .expect_err("no record, no rebuild");
+        assert!(err.contains("cannot record the rebuild"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert!(corrupt_stores_in(&data).is_empty());
+
+        // 2. the store cannot be moved: the record is put back as it was
+        let (_root, data, store) = data_with_store();
+        let previous = json!({
+            "at_ms": AT - 30 * 86_400_000_u64,
+            "kept_as": format!("index.lance.corrupt-{}", AT - 30 * 86_400_000_u64),
+            "crawl_state_cleared": true,
+        });
+        std::fs::write(
+            data.join(REBUILT_FILE),
+            serde_json::to_vec(&previous).unwrap(),
+        )
+        .unwrap();
+        let refuse = |_: &std::path::Path, _: &std::path::Path| {
+            Err(std::io::Error::other("the folder refused"))
+        };
+        let err = rebuild_store(&data, &store, AT, refuse, make_empty(store.clone()))
+            .expect_err("not moved");
+        assert!(err.contains("cannot move the index store aside"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert_eq!(
+            record_in(&data),
+            Some(previous.clone()),
+            "the record as it was"
+        );
+        // ... and with no record before, none after
+        std::fs::remove_file(data.join(REBUILT_FILE)).unwrap();
+        rebuild_store(&data, &store, AT, refuse, make_empty(store.clone())).unwrap_err();
+        assert_eq!(record_in(&data), None);
+
+        // 3. the empty store cannot be opened, and made no folder: the old
+        // store is put back, and the record with it
+        let (_root, data, store) = data_with_store();
+        let err = rebuild_store(&data, &store, AT, rename, || Err("no runtime".to_string()))
+            .expect_err("no empty store");
+        assert!(err.contains("the old one was put back"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert!(corrupt_stores_in(&data).is_empty());
+        assert_eq!(record_in(&data), None);
+        // ... nor an empty folder it made, which goes first
+        let made = store.clone();
+        let err = rebuild_store(&data, &store, AT, rename, move || {
+            std::fs::create_dir(&made).unwrap();
+            Err("no table".to_string())
+        })
+        .expect_err("no empty store");
+        assert!(err.contains("the old one was put back"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert_eq!(record_in(&data), None);
+
+        // 4. the open failed after writing into the new folder: the old
+        // store cannot go back, so the rebuild stands, recorded as done
+        let (_root, data, store) = data_with_store();
+        let made = store.clone();
+        let err = rebuild_store(&data, &store, AT, rename, move || {
+            std::fs::create_dir(&made).unwrap();
+            std::fs::write(made.join("half"), b"").unwrap();
+            Err("cut short".to_string())
+        })
+        .expect_err("no empty store");
+        let kept_as = format!("{CORRUPT_STORE_PREFIX}{AT}");
+        assert!(err.contains(&format!("kept as `{kept_as}`")), "{err}");
+        assert!(old_store_in_place(&data.join(&kept_as)));
+        assert_eq!(
+            record_in(&data),
+            Some(json!({ "at_ms": AT, "kept_as": kept_as, "crawl_state_cleared": false }))
+        );
+
+        // 5. every step done: moved, opened, recorded with no `pending`
+        let (_root, data, store) = data_with_store();
+        std::fs::create_dir(data.join(&kept_as)).unwrap(); // a name taken
+        let done =
+            rebuild_store(&data, &store, AT, rename, make_empty(store.clone())).expect("rebuilt");
+        let kept_as = format!("{CORRUPT_STORE_PREFIX}{}", AT + 1);
+        assert_eq!(
+            done,
+            StoreCheck::Rebuilt {
+                kept_as: kept_as.clone()
+            }
+        );
+        assert!(old_store_in_place(&data.join(&kept_as)));
+        assert!(store.is_dir() && !store.join("marker").exists());
+        assert_eq!(
+            record_in(&data),
+            Some(json!({ "at_ms": AT, "kept_as": kept_as, "crawl_state_cleared": false }))
+        );
+    }
+
+    /// int-gmrvvh#ac4: the store's writer lock moves with its folder, so a
+    /// store whose lock a writer holds (here another thread, which takes it
+    /// as a `bite mcp` server would) is not moved: `Busy`, and nothing
+    /// touched. The rebuild holds the lock itself until the rename is done.
+    #[test]
+    fn a_rebuild_leaves_a_store_whose_writer_lock_is_held() {
+        let (_root, data, store) = data_with_store();
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let guard = bite_index::lock_store_writer(&store).expect("the lock");
+                taken_tx.send(()).unwrap();
+                release_rx.recv().ok();
+                drop(guard);
+            })
+        };
+        taken_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the holder took the lock");
+        let opened = std::cell::Cell::new(false);
+        let check = rebuild_store(
+            &data,
+            &store,
+            1,
+            |from, to| std::fs::rename(from, to),
+            || {
+                opened.set(true);
+                Ok(())
+            },
+        )
+        .expect("no error");
+        assert_eq!(check, StoreCheck::Busy);
+        assert!(!opened.get());
+        assert!(old_store_in_place(&store));
+        assert!(corrupt_stores_in(&data).is_empty());
+        assert_eq!(record_in(&data), None);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Let go: the rebuild takes the lock, and the rename happens under it.
+        let check = rebuild_store(
+            &data,
+            &store,
+            1,
+            |from, to| {
+                assert!(
+                    matches!(
+                        bite_index::lock_store_writer(from),
+                        Err(bite_index::LockError::Busy)
+                    ),
+                    "the lock is held through the rename"
+                );
+                std::fs::rename(from, to)
+            },
+            || std::fs::create_dir(&store).map_err(|e| e.to_string()),
+        )
+        .expect("rebuilt");
+        assert!(matches!(check, StoreCheck::Rebuilt { .. }), "{check:?}");
+    }
+
+    /// int-gmrvvh#ac4: a rebuild a daemon was killed in the middle of is
+    /// finished when the store was moved, and undone (the record it
+    /// replaced put back) when it was not.
+    #[test]
+    fn a_pending_rebuild_is_finished_or_undone_by_what_is_on_disk() {
+        let (_root, data, _store) = data_with_store();
+        let previous =
+            json!({ "at_ms": 5, "kept_as": "index.lance.corrupt-5", "crawl_state_cleared": true });
+        let pending = |kept_as: &str, previous: &Value| {
+            json!({
+                "at_ms": 9, "kept_as": kept_as, "crawl_state_cleared": false,
+                "pending": true, "previous": previous,
+            })
+        };
+        let write = |record: &Value| {
+            std::fs::write(data.join(REBUILT_FILE), serde_json::to_vec(record).unwrap()).unwrap()
+        };
+        // Pending records are no rebuild to the status or the crawl state.
+        write(&pending("index.lance.corrupt-9", &previous));
+        assert_eq!(read_rebuilt_done(&data), None);
+        // Not moved: the record it replaced comes back.
+        settle_pending_rebuild(&data);
+        assert_eq!(record_in(&data), Some(previous.clone()));
+        // Not moved, with none before it: no record.
+        write(&pending("index.lance.corrupt-9", &Value::Null));
+        settle_pending_rebuild(&data);
+        assert_eq!(record_in(&data), None);
+        // Moved: the rebuild stands.
+        std::fs::create_dir(data.join("index.lance.corrupt-9")).unwrap();
+        write(&pending("index.lance.corrupt-9", &previous));
+        settle_pending_rebuild(&data);
+        let done =
+            json!({ "at_ms": 9, "kept_as": "index.lance.corrupt-9", "crawl_state_cleared": false });
+        assert_eq!(record_in(&data), Some(done.clone()));
+        assert_eq!(read_rebuilt_done(&data), Some(done.clone()));
+        // A record that is done is left as it is.
+        settle_pending_rebuild(&data);
+        assert_eq!(record_in(&data), Some(done));
+    }
+
+    /// int-gmrvvh#ac4: at most one rebuild in six hours, by the record's
+    /// stamp; one ahead of the clock counts as now.
+    #[test]
+    fn a_rebuild_is_recent_for_six_hours_and_a_stamp_ahead_counts_as_now() {
+        const NOW: u64 = 1_791_566_600_000;
+        let at = |at_ms: u64| json!({ "at_ms": at_ms });
+        assert!(!rebuilt_recently(None, NOW));
+        assert!(!rebuilt_recently(Some(&json!({})), NOW), "no stamp");
+        assert!(rebuilt_recently(Some(&at(NOW)), NOW));
+        assert!(rebuilt_recently(Some(&at(NOW - REBUILD_EVERY_MS + 1)), NOW));
+        assert!(!rebuilt_recently(Some(&at(NOW - REBUILD_EVERY_MS)), NOW));
+        assert!(!rebuilt_recently(Some(&at(0)), NOW));
+        assert!(
+            rebuilt_recently(Some(&at(NOW + 86_400_000)), NOW),
+            "ahead of the clock"
+        );
     }
 }

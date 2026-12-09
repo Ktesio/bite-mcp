@@ -211,14 +211,16 @@ pub enum IndexError {
 /// would not help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreOpenFailure {
-    /// The store says something about its own contents: a manifest, a
-    /// schema or a version it cannot read, a file that is cut short or is
-    /// not what it should be, a dataset that cannot be loaded.
+    /// The store says something about its own contents that only a new
+    /// store fixes: a manifest that is not one (the storage library's
+    /// panic), cut short, or gone from a table that is listed, or a schema
+    /// this build's own table cannot have.
     Corrupt,
-    /// Something around the store: a permission, a lock another process
-    /// holds, a full disk or a quota, a folder missing or not writable, a
-    /// system out of files or memory. The same store opens once that is
-    /// fixed.
+    /// Anything else, unknown errors included: a permission, a lock another
+    /// process holds, a full disk or a quota, a folder missing or not
+    /// writable, a network volume gone, a system out of files or memory, a
+    /// store a newer bite wrote. The same store may open once that is
+    /// fixed, so it is left where it is.
     Environment,
 }
 
@@ -244,14 +246,21 @@ fn io_kind_is_environment(kind: std::io::ErrorKind) -> bool {
 }
 
 /// The errnos that say the same where no `io::Error` survived the layers
-/// above it, read from the `(os error N)` its text keeps: EPERM, EINTR,
-/// EIO, EAGAIN (11 on Linux, 35 on macOS), ENOMEM, EACCES, EBUSY, ENFILE,
-/// EMFILE, ENOSPC, EROFS and EDQUOT (69 on macOS, 122 on Linux).
-const ENVIRONMENT_ERRNOS: [u32; 14] = [1, 4, 5, 11, 12, 13, 16, 23, 24, 28, 30, 35, 69, 122];
+/// above it, read from the `(os error N)` its text keeps, as macOS and
+/// Linux number them: EPERM 1, EINTR 4, EIO 5, ENXIO 6, EAGAIN (35 / 11),
+/// ENOMEM 12, EACCES 13, EBUSY 16, ENODEV 19, ENFILE 23, EMFILE 24,
+/// ENOSPC 28, EROFS 30, ENOTCONN (57 / 107), ETIMEDOUT (60 / 110),
+/// EHOSTDOWN (64 / 112), ENETDOWN (50 / 100), EDQUOT (69 / 122), ESTALE
+/// (70 / 116) and ENOLCK (77 / 37). The table is a floor, not the rule:
+/// an error it does not name is the environment as well.
+const ENVIRONMENT_ERRNOS: [u32; 27] = [
+    1, 4, 5, 6, 11, 12, 13, 16, 19, 23, 24, 28, 30, 35, 37, 50, 57, 60, 64, 69, 70, 77, 100, 107,
+    110, 112, 116,
+];
 
 /// The words the same errnos print as, for an error that kept the words
 /// and dropped the number.
-const ENVIRONMENT_WORDS: [&str; 9] = [
+const ENVIRONMENT_WORDS: [&str; 19] = [
     "permission denied",
     "operation not permitted",
     "no space left on device",
@@ -261,7 +270,32 @@ const ENVIRONMENT_WORDS: [&str; 9] = [
     "resource busy",
     "too many open files",
     "cannot allocate memory",
+    "stale file handle",
+    "stale nfs file handle",
+    "timed out",
+    "i/o error",
+    "input/output error",
+    "device not configured",
+    "no such device",
+    "not connected",
+    "host is down",
+    "no locks available",
 ];
+
+/// Words a store written by a newer bite (a newer storage library) is
+/// refused with. Such a store is valid: a daemon about to step aside for
+/// the newer bite must never move it.
+const VERSION_SKEW_WORDS: [&str; 5] = [
+    "cannot be read by this version",
+    "upgrade",
+    "newer version",
+    "not supported",
+    "unsupported",
+];
+
+/// What the storage library says, in its own words, about a file of the
+/// store that is cut short: a manifest read past its end.
+const TRUNCATED_WORDS: [&str; 2] = ["does not have sufficient data", "invalid range"];
 
 /// Does `text` (lowercase) name an environment errno, by number or words?
 fn text_names_environment(text: &str) -> bool {
@@ -274,12 +308,16 @@ fn text_names_environment(text: &str) -> bool {
     by_number || ENVIRONMENT_WORDS.iter().any(|words| text.contains(words))
 }
 
-/// Classify a failed `EntityIndex::open`. Conservative: anything in the
-/// error's chain that is about the environment (an `io::Error` of such a
-/// kind or errno, or text naming one) wins over whatever else it says; our
-/// own folder and runtime set-up (`IndexError::Io`), the storage library's
-/// own folder creation, a runtime error and a timeout are the environment
-/// too. Everything else the store says about its own contents is corrupt.
+/// Classify a failed `EntityIndex::open`. Corrupt only for what the store
+/// says about its own contents, and only in the forms it is known to say
+/// it: the storage library's panic on a manifest that is not one
+/// (`IndexError::Corrupt`), a manifest cut short, a table that is listed
+/// with no versions, a schema this build's own table cannot have.
+/// Everything else is the environment and leaves the store alone, unknown
+/// errors included: moving a store aside costs the whole index, and an
+/// error nobody has seen yet is no reason to. Anything in the error's chain
+/// that names the environment (an `io::Error` of such a kind or errno, or
+/// text naming one) or a store a newer bite wrote wins over a marker.
 pub fn classify_open_error(e: &IndexError) -> StoreOpenFailure {
     let mut text = String::new();
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(e);
@@ -296,18 +334,40 @@ pub fn classify_open_error(e: &IndexError) -> StoreOpenFailure {
         text.push('\n');
         next = err.source();
     }
-    if text_names_environment(&text) {
+    if text_names_environment(&text) || VERSION_SKEW_WORDS.iter().any(|w| text.contains(w)) {
         return StoreOpenFailure::Environment;
     }
-    match e {
-        IndexError::Io(_)
-        | IndexError::Lance(
-            lancedb::Error::CreateDir { .. }
-            | lancedb::Error::Runtime { .. }
-            | lancedb::Error::Timeout { .. },
-        ) => StoreOpenFailure::Environment,
-        _ => StoreOpenFailure::Corrupt,
+    let says_corrupt = match e {
+        IndexError::Corrupt(_) => true,
+        IndexError::Lance(lancedb::Error::TableNotFound { .. } | lancedb::Error::Schema { .. }) => {
+            true
+        }
+        IndexError::Lance(_) => TRUNCATED_WORDS.iter().any(|w| text.contains(w)),
+        _ => false,
+    };
+    if says_corrupt {
+        StoreOpenFailure::Corrupt
+    } else {
+        StoreOpenFailure::Environment
     }
+}
+
+/// The writer lock of the store at `dir` (`<dir>/.writer.lock`), taken
+/// without waiting: what `EntityIndex::lock_writer` takes, for a caller
+/// that holds no open store. The resident indexer takes it on a store that
+/// cannot be opened before it moves the store aside, since the lock file
+/// moves with the folder: a writer in another process that holds it is
+/// left to finish (`LockError::Busy`).
+pub fn lock_store_writer(dir: &Path) -> Result<WriteGuard, LockError> {
+    let path = dir.join(".writer.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|_| LockError::Busy)?;
+    bite_core::fsops::tighten_file(&path)?;
+    Ok(WriteGuard { _file: file })
 }
 
 /// A panic's message, for the error it turns into.
@@ -492,15 +552,7 @@ impl EntityIndex {
     /// Acquire the short-lived writer lock (non-blocking). Callers treat
     /// LockError::Busy as "skip this round, retry later".
     pub fn lock_writer(&self) -> Result<WriteGuard, LockError> {
-        let path = self.dir.join(".writer.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| LockError::Busy)?;
-        bite_core::fsops::tighten_file(&path)?;
-        Ok(WriteGuard { _file: file })
+        lock_store_writer(&self.dir)
     }
 
     /// Make sure the table is there. Two bite processes can reach a fresh
@@ -1236,7 +1288,8 @@ mod tests {
     /// int-gmrvvh#ac4: the indexer moves a store aside only when it is the
     /// store's own contents that cannot be read. A table of errors as the
     /// layers below hand them over: whatever names the environment, at any
-    /// depth of the chain or only in its text, leaves the store alone.
+    /// depth of the chain or only in its text, leaves the store alone, and
+    /// so do a store a newer bite wrote and every error no marker names.
     #[test]
     fn an_open_failure_is_corrupt_only_when_the_store_says_so_about_itself() {
         use std::io::{Error as Io, ErrorKind};
@@ -1338,6 +1391,33 @@ mod tests {
                 other("Operation not permitted", None),
                 Environment,
             ),
+            // the errnos and words a network volume, a full system or a
+            // flaky disk gives, by number and by words
+            (
+                "a stale file handle, as text",
+                other("read manifest: Stale NFS file handle (os error 70)", None),
+                Environment,
+            ),
+            (
+                "a timeout, as words",
+                other("Operation timed out", None),
+                Environment,
+            ),
+            (
+                "an I/O error, as words",
+                IndexError::Other("read: Input/output error".into()),
+                Environment,
+            ),
+            (
+                "a volume gone, by errno",
+                other("open", Some(boxed(Io::from_raw_os_error(6)))),
+                Environment,
+            ),
+            (
+                "no locks available, by errno",
+                other("lock", Some(boxed(Io::from_raw_os_error(77)))),
+                Environment,
+            ),
             // what the store says about itself
             (
                 "a manifest that is not one",
@@ -1353,10 +1433,18 @@ mod tests {
                 Corrupt,
             ),
             (
-                "a schema it cannot read",
+                "a schema this build's table cannot have",
                 IndexError::Lance(lancedb::Error::Schema {
-                    message: "unsupported field".into(),
+                    message: "field `title` mismatches the table".into(),
                 }),
+                Corrupt,
+            ),
+            (
+                "a manifest cut short",
+                other(
+                    "does not have sufficient data, len: 3, bytes: b\"\\xf8\\0\\0\"",
+                    None,
+                ),
                 Corrupt,
             ),
             (
@@ -1364,28 +1452,65 @@ mod tests {
                 other("Invalid range 0..2906 for object of size 2 bytes", None),
                 Corrupt,
             ),
-            (
-                "a folder where a file should be",
-                other("walk", Some(boxed(Io::from(ErrorKind::NotADirectory)))),
-                Corrupt,
-            ),
-            (
-                "an arrow mismatch",
-                IndexError::Other("arrow schema mismatch: expected Utf8".into()),
-                Corrupt,
-            ),
+            // a store a newer bite wrote is valid: never moved
             (
                 "a version this build cannot read",
                 other(
-                    "unsupported manifest version: os error 2 is not the point",
+                    "This dataset cannot be read by this version of Lance. Please upgrade Lance to read this dataset. Flags: 262144",
                     None,
                 ),
-                Corrupt,
+                Environment,
+            ),
+            (
+                "an unsupported manifest version",
+                other("unsupported manifest version 9", None),
+                Environment,
+            ),
+            (
+                "a version this build cannot read, beside a truncation marker",
+                other("invalid range: unsupported file version 3.0", None),
+                Environment,
+            ),
+            // and whatever nobody has seen yet leaves the store alone
+            (
+                "a folder where a file should be",
+                other("walk", Some(boxed(Io::from(ErrorKind::NotADirectory)))),
+                Environment,
+            ),
+            (
+                "an arrow mismatch, not the table's",
+                IndexError::Other("arrow schema mismatch: expected Utf8".into()),
+                Environment,
+            ),
+            (
+                "an error nobody has seen",
+                other("the object store said no", None),
+                Environment,
+            ),
+            (
+                "a JSON error",
+                IndexError::Json(serde_json::from_str::<u8>("x").unwrap_err()),
+                Environment,
             ),
         ];
         for (what, error, expected) in cases {
             assert_eq!(classify_open_error(&error), expected, "{what}: {error}");
         }
+    }
+
+    /// int-gmrvvh#ac4: the lock a store's folder is taken by, without an
+    /// open store, is the one every writer takes: one held by a writer is
+    /// busy, and free again once the writer lets go.
+    #[test]
+    fn the_store_writer_lock_without_a_store_is_the_writers_lock() {
+        let dir = temp_dir("writer-lock");
+        let idx = EntityIndex::open(&dir).expect("a store");
+        let held = idx.lock_writer().expect("the writer's lock");
+        assert!(matches!(lock_store_writer(&dir), Err(LockError::Busy)));
+        drop(held);
+        let taken = lock_store_writer(&dir).expect("free once the writer lets go");
+        assert!(matches!(idx.lock_writer(), Err(LockError::Busy)));
+        drop(taken);
     }
 
     /// Every file under `dir`, at any depth.

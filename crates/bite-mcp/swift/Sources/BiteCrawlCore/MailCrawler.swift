@@ -97,6 +97,7 @@ public final class CrawlState {
     private var skippedMailboxes = 0
     private var mailboxFilterActive = false
     private var jobWatermarkMs: Int64?
+    private var watermarkFromCatchUpOnly = false
     private let cancelSem = DispatchSemaphore(value: 0)
 
     public init() {}
@@ -126,6 +127,21 @@ public final class CrawlState {
     public var jobWatermark: Int64? {
         lock.lock(); defer { lock.unlock() }
         return jobWatermarkMs
+    }
+
+    /// Set by a Mail job once it has made its plan (`startBackfill`): from
+    /// then on only its completed catch-up window stamps the watermark, and
+    /// a `done` of the job that stamped none keeps the file's (a skipped
+    /// mailbox in the catch-up, or no mailbox walked at all) instead of
+    /// taking the clock.
+    public func setWatermarkFromCatchUpOnly(_ on: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        watermarkFromCatchUpOnly = on
+    }
+
+    public var isWatermarkFromCatchUpOnly: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return watermarkFromCatchUpOnly
     }
 
     public func stop() {
@@ -364,6 +380,21 @@ public enum MailCrawler {
         if CrawlState.shared.isCancelled && state != "cancelled" { return }
         if state == "running" { CrawlState.shared.markStarted() }
         CrawlState.shared.setWindow(window)
+        // Read, modify and replace under ONE lock: the keys this write keeps
+        // (the watermark, the backfill cursor, the counters, the block) are
+        // read from the file it replaces, so a writer that read them before
+        // another one moved them must not write the older values back.
+        // Within this process that is the crawl thread, the progress echo,
+        // the post-mirror writes of main.swift and the SIGTERM handler. Two
+        // processes never write the file at once: the indexer starts one
+        // worker at a time (its spawn lock and live-crawler check), and a
+        // bulk job or a crawl filtered to one mailbox never sets the
+        // watermark or the cursor, it only copies what the file holds.
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        // re-check under the lock: cancellation may have been armed (and
+        // its terminal state written) while this call waited on the lock
+        if CrawlState.shared.isCancelled && state != "cancelled" { return }
         var dict: [String: Any] = [
             "job_id": jobID,
             "state": state,
@@ -390,19 +421,27 @@ public enum MailCrawler {
         // or the lead) completes, with the time its plan was made: from
         // then on the index is caught up to that moment whatever happens to
         // the backfill windows after it (dec-0s3jhm). A `done` write keeps
-        // that stamp; one of a job that stamped nothing takes the clock.
+        // that stamp. A Mail job (`runJob`) whose catch-up window did not
+        // complete (a skipped mailbox, no mailbox walked at all) stamped
+        // nothing and withholds the watermark: its `done` writes keep the
+        // file's. Only a `done` of a job that never began a Mail plan takes
+        // the clock.
         let coversAllMail = !jobID.hasPrefix("bulk-") && !CrawlState.shared.isMailboxFiltered
         if coversAllMail, let stamp = watermarkMs {
             dict["mail_completed_at"] = stamp
             CrawlState.shared.setJobWatermark(stamp)
-        } else if state == "done" && coversAllMail {
-            dict["mail_completed_at"] = CrawlState.shared.jobWatermark ?? Int64(Date().timeIntervalSince1970 * 1000)
+        } else if state == "done" && coversAllMail, let stamp = CrawlState.shared.jobWatermark {
+            dict["mail_completed_at"] = stamp
+        } else if state == "done" && coversAllMail && !CrawlState.shared.isWatermarkFromCatchUpOnly {
+            dict["mail_completed_at"] = Int64(Date().timeIntervalSince1970 * 1000)
         } else {
             dict["mail_completed_at"] = existingMailCompletedAtMs() ?? NSNull()
         }
         // The backfill cursor (`backfill_edge_ms`, `backfill_complete`):
         // written by the crawl that moves it, kept by every other write like
         // the watermark (a heartbeat, a cancel, a bulk job, a filtered crawl).
+        // A kept edge the file holds but this worker cannot read is kept as
+        // the restart `existingBackfillCursor` reads it as.
         let cursor = (coversAllMail ? backfill : nil) ?? existingBackfillCursor()
         if let edge = cursor.edgeMs { dict["backfill_edge_ms"] = edge }
         if cursor.edgeMs != nil || cursor.complete { dict["backfill_complete"] = cursor.complete }
@@ -420,11 +459,6 @@ public enum MailCrawler {
         if let r = block.reason { dict["reason"] = r }
         if let p = block.probe { dict["probe"] = p }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) else { return }
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        // re-check under the lock: cancellation may have been armed (and
-        // its terminal state written) while this call waited on the lock
-        if CrawlState.shared.isCancelled && state != "cancelled" { return }
         let path = statePath()
         let tmp = path.appendingPathExtension("\(ProcessInfo.processInfo.globallyUniqueString).tmp")
         guard FileManager.default.createFile(atPath: tmp.path, contents: data,
@@ -600,6 +634,18 @@ public enum MailCrawler {
             self.cursor = start
         }
 
+        /// Record how a window ended: `walked` target mailboxes walked to
+        /// the end of their walk, `skipped` of them skipped. The window is
+        /// complete only when at least one mailbox was walked and none was
+        /// skipped: a crawl with no target at all (no mailbox listed, a
+        /// `--mailbox` filter that matched none) covered nothing, so neither
+        /// the watermark nor the edge may move for it. True when either moved.
+        @discardableResult
+        public mutating func windowEnded(_ planned: PlannedWindow, walked: Int, skipped: Int) -> Bool {
+            guard walked > 0, skipped == 0 else { return false }
+            return windowCompleted(planned)
+        }
+
         /// Record a completed window; true when the watermark or the
         /// cursor moved (the caller writes the state).
         @discardableResult
@@ -622,15 +668,52 @@ public enum MailCrawler {
         }
     }
 
-    /// The backfill cursor carried in crawl-state.json (additive keys;
-    /// absent or malformed reads as no edge, not complete).
-    public static func existingBackfillCursor() -> BackfillCursor {
+    /// The backfill cursor carried in crawl-state.json (additive keys). An
+    /// absent or unreadable file, and a file with no `backfill_edge_ms` key,
+    /// read as no edge (with a watermark, the legacy complete state). A key
+    /// that is present but not a non-negative integer (null, a string, a
+    /// negative or fractional number, a boolean) is NOT complete: it reads
+    /// as a cursor restarted at `nowMs`, so the plan walks the backfill from
+    /// under its catch-up window down to the horizon, as a first full crawl
+    /// with a watermark does, and the Rust status (which reads such a key as
+    /// pending) agrees that it is not complete. `backfill_complete` counts
+    /// only as a JSON `true`.
+    public static func existingBackfillCursor(nowMs: Int64? = nil) -> BackfillCursor {
         guard let data = try? Data(contentsOf: statePath()),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return BackfillCursor(edgeMs: nil, complete: false)
         }
-        return BackfillCursor(edgeMs: obj["backfill_edge_ms"] as? Int64,
-                              complete: obj["backfill_complete"] as? Bool ?? false)
+        return backfillCursor(in: obj, nowMs: nowMs ?? Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    /// `existingBackfillCursor` over a parsed state object (pure).
+    static func backfillCursor(in obj: [String: Any], nowMs: Int64) -> BackfillCursor {
+        guard let raw = obj["backfill_edge_ms"] else { return BackfillCursor(edgeMs: nil, complete: false) }
+        guard let edge = jsonNonNegativeInteger(raw) else { return BackfillCursor(edgeMs: nowMs, complete: false) }
+        return BackfillCursor(edgeMs: edge, complete: jsonTrue(obj["backfill_complete"]))
+    }
+
+    /// A JSON number that is a non-negative integer that fits Int64, the
+    /// values Rust's `as_u64` accepts; nil for anything else (a boolean, a
+    /// fractional or negative number, a string, null).
+    static func jsonNonNegativeInteger(_ raw: Any) -> Int64? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        switch String(cString: n.objCType) {
+        case "c", "s", "i", "l", "q":
+            let v = n.int64Value
+            return v >= 0 ? v : nil
+        case "C", "S", "I", "L", "Q":
+            let v = n.uint64Value
+            return v <= UInt64(Int64.max) ? Int64(v) : nil
+        default:
+            return nil  // "d", "f": JSON written with a fraction or exponent
+        }
+    }
+
+    /// A JSON `true` (not the number 1, which Rust's `as_bool` refuses).
+    static func jsonTrue(_ raw: Any?) -> Bool {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }
+        return n.boolValue
     }
 
     /// The `mail_completed_at` watermark carried in crawl-state.json
@@ -662,22 +745,9 @@ public enum MailCrawler {
         }
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let watermark = existingMailCompletedAtMs()
-        let fileCursor = existingBackfillCursor()
-        let plan = crawlPlan(nowMs: now, lastCompletedAtMs: watermark, forceFull: forceFull,
-                             windowDays: windowDays, backfillEdgeMs: fileCursor.edgeMs,
-                             backfillComplete: fileCursor.complete)
-        // the cursor this plan was made from: a fresh start (`--full`, no
-        // watermark) resets the file's edge before the first window, and a
-        // legacy state gets its implied `backfill_complete`
-        var backfill = BackfillProgress(
-            nowMs: now,
-            start: backfillStart(nowMs: now, lastCompletedAtMs: watermark, forceFull: forceFull,
-                                 existing: fileCursor))
-        if backfill.cursor != fileCursor {
-            writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil,
-                       backfill: backfill.cursor)
-        }
+        let started = startBackfill(jobID: jobID, nowMs: now, forceFull: forceFull, windowDays: windowDays)
+        let plan = started.plan
+        var backfill = started.progress
 
         var targets: [(account: String, index: Int, name: String)] = []
         var anyListSucceeded = false
@@ -716,7 +786,8 @@ public enum MailCrawler {
 
         for planned in plan {
             let window = planned.window
-            var windowSkipped = false
+            var walked = 0
+            var windowSkips = 0
             for t in targets {
                 if state.isCancelled { break }
                 let label = windowLabel(planned)
@@ -730,13 +801,8 @@ public enum MailCrawler {
                     // a transport failure is a failed JOB, not a skipped
                     // mailbox — silently walking on would report done with
                     // holes in the index
-                    let counters = terminalCounters(state: "failed",
-                                                    previousFailures: existingFailureCount(),
-                                                    previousSkipped: existingSkippedCount(),
-                                                    newSkips: skippedMailboxes)
-                    writeState(jobID: jobID, state: "failed",
-                               processed: processed + r.scanned, found: found + r.indexed,
-                               window: err, failures: counters.failures, skipped: counters.skipped)
+                    jobFailed(jobID: jobID, processed: processed + r.scanned, found: found + r.indexed,
+                              error: err, newSkips: skippedMailboxes)
                     progress("failed", processed + r.scanned, found + r.indexed)
                     return "failed"
                 }
@@ -747,38 +813,104 @@ public enum MailCrawler {
                     // per-mailbox SKIP, not a job failure: the diagnostic
                     // lands in the state window label and the walk moves on
                     skippedMailboxes += 1
-                    windowSkipped = true
+                    windowSkips += 1
                     CrawlState.shared.addSkippedMailbox()
                     writeState(jobID: jobID, state: "running", processed: processed, found: found, window: skip)
                     progress("running", processed, found)
                     continue
                 }
+                // walked to the end of its walk: the window's date edge, the
+                // mailbox's end, or its 20,000-message cap (see crawlMailbox)
+                walked += 1
                 progress("running", processed, found)
             }
             if state.isCancelled { break }
-            // a window every target walked through: the watermark after the
-            // catch-up window, the edge after a contiguous backfill window
-            if !windowSkipped && backfill.windowCompleted(planned) {
-                writeState(jobID: jobID, state: "running", processed: processed, found: found,
-                           window: windowLabel(planned), watermarkMs: backfill.watermarkMs,
-                           backfill: backfill.cursor)
-            }
+            windowEnded(planned, walked: walked, skipped: windowSkips, backfill: &backfill, jobID: jobID,
+                        processed: processed, found: found, label: windowLabel(planned))
         }
 
-        let finalState = state.isCancelled ? "cancelled" : "done"
+        let finalState = jobEnded(jobID: jobID, cancelled: state.isCancelled, processed: processed, found: found,
+                                  newSkips: skippedMailboxes, backfill: backfill)
+        progress(finalState, processed, found)
+        return finalState
+    }
+
+    // ── runJob's bookkeeping steps (dec-0s3jhm) ──
+    //
+    // `runJob` calls these and so do the tests, so the plan, the window
+    // bookkeeping and the state writes they drive are the real wiring; what
+    // only `runJob` does is listing the targets, walking each mailbox
+    // (`crawlMailbox`), counting a window's walked and skipped mailboxes,
+    // and the cancel.
+
+    /// Begin a Mail job's plan: read the watermark and the cursor, make the
+    /// plan and the cursor it starts from, and write a reset cursor (`--full`,
+    /// no watermark) or a legacy state's implied
+    /// `backfill_complete` before the first window. From here on the job's
+    /// `done` writes stamp only what its catch-up window covered.
+    static func startBackfill(jobID: String, nowMs: Int64, forceFull: Bool, windowDays: Int)
+        -> (plan: [PlannedWindow], progress: BackfillProgress) {
+        CrawlState.shared.setJobWatermark(nil)
+        CrawlState.shared.setWatermarkFromCatchUpOnly(true)
+        let watermark = existingMailCompletedAtMs()
+        let fileCursor = existingBackfillCursor(nowMs: nowMs)
+        let plan = crawlPlan(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
+                             windowDays: windowDays, backfillEdgeMs: fileCursor.edgeMs,
+                             backfillComplete: fileCursor.complete)
+        let progress = BackfillProgress(
+            nowMs: nowMs,
+            start: backfillStart(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
+                                 existing: fileCursor))
+        if progress.cursor != fileCursor {
+            writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil,
+                       backfill: progress.cursor)
+        }
+        return (plan, progress)
+    }
+
+    /// One window of the plan ended (not cancelled, no transport error):
+    /// `walked` of its target mailboxes were walked, `skipped` were skipped.
+    /// A window with a skipped mailbox, or none walked, moves nothing: the
+    /// catch-up's watermark stays where it was (the file's), and the edge
+    /// stays uncrossed for the next crawl. Writes the state when the
+    /// watermark or the cursor moved; true when it wrote.
+    @discardableResult
+    static func windowEnded(_ planned: PlannedWindow, walked: Int, skipped: Int,
+                            backfill: inout BackfillProgress, jobID: String,
+                            processed: Int, found: Int, label: String) -> Bool {
+        guard backfill.windowEnded(planned, walked: walked, skipped: skipped) else { return false }
+        writeState(jobID: jobID, state: "running", processed: processed, found: found,
+                   window: label, watermarkMs: backfill.watermarkMs, backfill: backfill.cursor)
+        return true
+    }
+
+    /// A transport error failed the job: `failed`, the failure streak
+    /// bumped, the watermark and the cursor as they are.
+    static func jobFailed(jobID: String, processed: Int, found: Int, error: String, newSkips: Int) {
+        let counters = terminalCounters(state: "failed",
+                                        previousFailures: existingFailureCount(),
+                                        previousSkipped: existingSkippedCount(),
+                                        newSkips: newSkips)
+        writeState(jobID: jobID, state: "failed", processed: processed, found: found,
+                   window: error, failures: counters.failures, skipped: counters.skipped)
+    }
+
+    /// The plan ran out (or was cancelled): the terminal write. A `done`
+    /// stamps the watermark only when the catch-up window completed (with
+    /// the plan's time); otherwise it keeps the file's, or none, so the next
+    /// crawl's catch-up starts from the last watermark that was earned and
+    /// reaches what this one skipped. Returns the terminal state.
+    static func jobEnded(jobID: String, cancelled: Bool, processed: Int, found: Int, newSkips: Int,
+                         backfill: BackfillProgress) -> String {
+        let finalState = cancelled ? "cancelled" : "done"
         let counters = terminalCounters(state: finalState,
                                         previousFailures: existingFailureCount(),
                                         previousSkipped: existingSkippedCount(),
-                                        newSkips: skippedMailboxes)
-        // a done job whose catch-up window had a skipped mailbox still
-        // stamps (as every done crawl did): with the plan's time, never a
-        // later clock, so the next delta's overlap reaches what this one
-        // did not walk
+                                        newSkips: newSkips)
         writeState(jobID: jobID, state: finalState, processed: processed, found: found, window: nil,
                    failures: counters.failures, skipped: counters.skipped,
-                   watermarkMs: finalState == "done" ? (backfill.watermarkMs ?? now) : nil,
+                   watermarkMs: finalState == "done" ? backfill.watermarkMs : nil,
                    backfill: backfill.cursor)
-        progress(finalState, processed, found)
         return finalState
     }
 
@@ -857,6 +989,21 @@ public enum MailCrawler {
     /// One mailbox-window walk result. `transportError` fails the whole
     /// job; `skipReason` (zero yield / order undetectable) abandons just
     /// this mailbox's window with a diagnostic while the job continues.
+    ///
+    /// Neither set means the walk ENDED, and the window counts it as walked
+    /// for the watermark and the backfill edge: it reached the window's date
+    /// edge, the mailbox's end (a counted plan read to its last position, a
+    /// blind short read or out-of-range at width 1), or the cap. The cap is
+    /// the 20,000 positions `walkPlan` lays out from the newest message (a
+    /// counted newest-first or blind walk reads positions 1...20,000, a
+    /// counted oldest-first one the 20,000 at the far end), so mail older
+    /// than a mailbox's 20,000 newest messages is never read by any window,
+    /// in this crawl or the next: it is a fixed bound, not a transient
+    /// shortfall, and holding the edge on it would keep any mailbox of more
+    /// than 20,000 messages from ever completing its backfill. So the edge
+    /// guarantees that every listed mailbox was walked down to the edge or
+    /// to its 20,000 newest messages, whichever came first. A walk the
+    /// strike budget gave up on never ends here: it is a `transportError`.
     struct WalkOutcome {
         var scanned: Int
         var indexed: Int
