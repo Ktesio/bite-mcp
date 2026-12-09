@@ -833,6 +833,12 @@ const SOURCES: [&str; 6] = [
 /// (the worker's `fullCrawlHorizonDays`).
 pub const MAIL_HORIZON_MS: u64 = 365 * 86_400_000;
 
+/// How long a complete index stays complete while its next pass runs
+/// (dec-5av4k8): four refresh intervals, one hour. A Mail watermark and a
+/// mirror's last sync younger than this count as current during a live
+/// pass that follows a complete one; past it, a pass has been missed.
+pub const COMPLETE_HOLD_MS: u64 = 4 * crate::daemon::CRAWL_DUE_MS;
+
 /// The states a worker writes while it is alive. Every other state in the
 /// file is one a crawl ended with, or a label a mirror's skip leaves for a
 /// moment.
@@ -1008,6 +1014,7 @@ fn tick_input<'a>(
         bulk_job: seen.bulk,
         crawler_alive: parts.alive,
         last_completed_ms: seen.last_completed_ms,
+        backfill_pending: crate::daemon::backfill_pending(seen),
         updated_at_ms: seen.updated_at_ms,
         now_ms: parts.now_ms,
         // The state's counter, with the attempts only the heartbeat heard
@@ -1117,9 +1124,17 @@ fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Op
 
 /// `coverage`: each source with its rows, whether it is synced and, when
 /// it is not, the one reason why (int-6e1r07#ac2), and `complete`, true
-/// only when every source is synced (int-6e1r07#ac3). Mail is synced when
-/// its watermark is within the refresh interval of now; a mirror when its
-/// entry in the latest pass's `mirrors` record says so.
+/// when every source is synced (int-6e1r07#ac3). Mail is synced when its
+/// watermark is within the refresh interval of now and its backfill has
+/// reached the horizon; a mirror when its entry in the latest pass's
+/// `mirrors` record says so.
+///
+/// `complete` alone is held across a delta pass (dec-5av4k8,
+/// int-gmrvvh#ac7): while `complete_pass_held` says a live crawl follows a
+/// complete pass, Mail counts as current, and a mirror that reads
+/// `pending` counts as the state it had in the last pass that finished
+/// (`synced_before_this_pass`). Each source's own `synced` and `reason`
+/// still say the present (`crawling`, `pending`).
 fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Option<&str>) -> Value {
     let rows = |source: &str| {
         parts
@@ -1134,17 +1149,19 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
         .as_ref()
         .and_then(|file| file.get("mirrors"))
         .and_then(Value::as_object);
+    let held = complete_pass_held(parts.alive, seen, parts.now_ms);
     let mail = mail_coverage(parts.stats, seen, parts.now_ms, live, rows("mail"));
-    let mut complete = mail["synced"].as_bool() == Some(true);
+    let mut complete = held || mail["synced"].as_bool() == Some(true);
     let mut coverage = serde_json::Map::new();
     coverage.insert("mail".to_string(), mail);
     for source in &SOURCES[1..] {
-        let reason = mirror_reason(
-            record.and_then(|record| record.get(*source)),
-            parts.alive,
-            parts.now_ms,
-        );
-        complete &= reason.is_none();
+        let entry = record.and_then(|record| record.get(*source));
+        let reason = mirror_reason(entry, parts.alive, parts.now_ms);
+        complete &= match reason.as_deref() {
+            None => true,
+            Some("pending") if held => synced_before_this_pass(entry, parts.now_ms),
+            Some(_) => false,
+        };
         coverage.insert(
             source.to_string(),
             json!({ "rows": rows(source), "synced": reason.is_none(), "reason": reason }),
@@ -1154,16 +1171,59 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
     Value::Object(coverage)
 }
 
+/// Is `at_ms` under `COMPLETE_HOLD_MS` old? A stamp further ahead of now
+/// than one interval was written by a wrong clock and says nothing
+/// (dec-cr94ew); a nearer one is read as now.
+fn within_complete_hold(at_ms: Option<u64>, now_ms: u64) -> bool {
+    at_ms.is_some_and(|at| {
+        at <= now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
+            && now_ms.saturating_sub(at) < COMPLETE_HOLD_MS
+    })
+}
+
+/// Whether `complete` is held across the pass that is running
+/// (dec-5av4k8): a crawler is alive, the pass before it completed (a Mail
+/// watermark, with the backfill at the horizon) and that watermark is
+/// under an hour old. A live crawl inside that hour is the next pass, or
+/// the one that stamped the watermark finishing its mirrors: Mail is caught
+/// up to the watermark either way, so no start stamp is read for it (a
+/// crawl a server or `index rebuild` started leaves none in the heartbeat).
+/// Past the hour with no completed pass, or with nothing alive, nothing is
+/// held. Pure: a function of the crawl state, the liveness and the clock.
+fn complete_pass_held(alive: bool, seen: &crate::daemon::Seen, now_ms: u64) -> bool {
+    alive
+        && !crate::daemon::backfill_pending(seen)
+        && within_complete_hold(seen.last_completed_ms, now_ms)
+}
+
+/// Whether a mirror whose entry reads `pending` during a held pass synced
+/// in the pass before it. The worker's `begin` writes `pending` over every
+/// entry when a pass starts, so the last finished entry is gone; what
+/// survives is its `watermark_ms`, the start of the last pass in which the
+/// mirror synced, carried unchanged across the `pending` (dec-agt5y6). A
+/// `watermark_ms` under an hour old says it synced within the hour that
+/// holds `complete`; none, or an older one, says it did not, and
+/// `complete` turns false. (`at_ms` of a `pending` entry is this pass's
+/// start, and dates nothing before it.)
+fn synced_before_this_pass(entry: Option<&Value>, now_ms: u64) -> bool {
+    let watermark_ms = entry
+        .and_then(|entry| entry.get("watermark_ms"))
+        .and_then(Value::as_u64);
+    within_complete_hold(watermark_ms, now_ms)
+}
+
 /// `coverage.mail`: synced when the watermark is within the refresh
-/// interval of now, and else the one reason why: a crawl that is alive
-/// (`crawling`, or `waiting_mail`), a crawl left `blocked` (its reason,
-/// `needs_permission` or `mail_not_running`, or `unknown` when it names no
-/// token), a dead crawl left waiting for Mail
-/// (`waiting_mail`) or failed (`crawl_failed`; a bulk job's failed state
-/// says nothing about crawls), no watermark (`never_crawled`), and
-/// anything else `stale`. The cause comes before
-/// `never_crawled`: a first crawl waiting for Mail says so. The oldest and newest indexed time and the
-/// horizon are for the reader: whether the index reaches back that far.
+/// interval of now and the backfill has reached the horizon (dec-0s3jhm),
+/// and else the one reason why: a crawl that is alive (`crawling`, or
+/// `waiting_mail`), a crawl left `blocked` (its reason, `needs_permission`
+/// or `mail_not_running`, or `unknown` when it names no token), a dead
+/// crawl left waiting for Mail (`waiting_mail`) or failed (`crawl_failed`;
+/// a bulk job's failed state says nothing about crawls), no watermark
+/// (`never_crawled`), a fresh watermark over a backfill that has windows
+/// left (`backfill_pending`), and anything else `stale`. The cause comes
+/// before `never_crawled`: a first crawl waiting for Mail says so. The
+/// oldest and newest indexed time, the backfill's edge and the horizon are
+/// for the reader: whether the index reaches back that far.
 fn mail_coverage(
     stats: &bite_index::IndexStats,
     seen: &crate::daemon::Seen,
@@ -1172,7 +1232,8 @@ fn mail_coverage(
     rows: usize,
 ) -> Value {
     let watermark_ms = seen.last_completed_ms;
-    let synced = crate::daemon::watermark_fresh(now_ms, watermark_ms);
+    let fresh = crate::daemon::watermark_fresh(now_ms, watermark_ms);
+    let synced = fresh && !crate::daemon::backfill_pending(seen);
     let reason = if synced {
         None
     } else if live.is_some() {
@@ -1189,6 +1250,8 @@ fn mail_coverage(
         Some("crawl_failed")
     } else if watermark_ms.is_none() {
         Some("never_crawled")
+    } else if fresh {
+        Some("backfill_pending")
     } else {
         Some("stale")
     };
@@ -1201,6 +1264,8 @@ fn mail_coverage(
         "newest_ms": stats.mail_newest_updated_ms,
         "oldest_ms": stats.mail_oldest_updated_ms,
         "horizon_ms": now_ms.saturating_sub(MAIL_HORIZON_MS),
+        "backfill_edge_ms": seen.backfill_edge_ms,
+        "backfill_complete": seen.backfill_complete,
     })
 }
 
@@ -1566,6 +1631,17 @@ fn status_hint(
     if out["indexer"]["state"] == "blocked" {
         return Some(
             "the indexer is blocked and needs a person: `bite doctor` says what is missing"
+                .to_string(),
+        );
+    }
+    // The Mail backfill has windows left (dec-0s3jhm): the indexer walks
+    // them one crawl after another by itself, so there is nothing to do.
+    if out["coverage"]["mail"]["reason"] == "backfill_pending" {
+        return Some(
+            "the index is still catching up on older Mail, up to 365 days back, and the indexer \
+             continues it one crawl after another by itself, so there is nothing to do; only if \
+             `coverage.mail.backfill_edge_ms` has not moved for a day does `bite index rebuild \
+             --full` start it over"
                 .to_string(),
         );
     }
@@ -2354,6 +2430,7 @@ fn blocked_probe_due(
         bulk_job: seen.bulk,
         crawler_alive: false,
         last_completed_ms: seen.last_completed_ms,
+        backfill_pending: crate::daemon::backfill_pending(&seen),
         updated_at_ms: seen.updated_at_ms,
         now_ms,
         failures: seen.failures,
@@ -5103,6 +5180,8 @@ mod tests {
             assert_eq!(
                 sorted_keys(mail),
                 [
+                    "backfill_complete",
+                    "backfill_edge_ms",
                     "horizon_ms",
                     "newest_ms",
                     "oldest_ms",
@@ -6486,6 +6565,264 @@ mod tests {
                 s.status()["purge_scopes"],
                 json!([{ "app": "mail", "container": "Archive", "recorded_ms": 1_733_600_000_000i64 }])
             );
+        }
+
+        /// Every mirror synced a minute ago, in a pass that began then.
+        fn five_synced() -> Value {
+            let mut five = record(&[
+                ("calendar", entry(true, None)),
+                ("reminders", entry(true, None)),
+                ("contacts", entry(true, None)),
+                ("notes", entry(true, None)),
+                ("messages", entry(true, None)),
+            ]);
+            for source in &SOURCES[1..] {
+                five[*source]["watermark_ms"] = json!(NOW - MINUTE);
+            }
+            five
+        }
+
+        /// A finished crawl written `age_ms` ago, watermark as old, every
+        /// mirror synced, with the backfill cursor the worker writes.
+        fn backfilled(age_ms: u64, edge_ms: u64, complete: bool) -> Value {
+            let mut file = passed(age_ms, Some(five_synced()));
+            file["backfill_edge_ms"] = json!(edge_ms);
+            file["backfill_complete"] = json!(complete);
+            file
+        }
+
+        /// int-gmrvvh#ac6: a fresh watermark over a backfill that has not
+        /// reached the horizon is not synced: `coverage.mail` reads
+        /// `backfill_pending` with its edge, `complete` is false, the hint
+        /// says the indexer goes on by itself, and `indexer.next` is a crawl
+        /// held by the spacing alone, never by the watermark. A complete
+        /// backfill, or an older worker's state with no cursor, is synced.
+        #[test]
+        fn a_pending_backfill_reads_backfill_pending_and_is_not_complete() {
+            let edge = NOW - 100 * DAY;
+            let mut s = Situation::new(Some(backfilled(MINUTE, edge, false)));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            let v = s.status();
+            let mail = &v["coverage"]["mail"];
+            assert_eq!(mail["synced"], false, "{v}");
+            assert_eq!(mail["reason"], "backfill_pending", "{v}");
+            assert_eq!(mail["backfill_edge_ms"], edge);
+            assert_eq!(mail["backfill_complete"], false);
+            assert_eq!(v["coverage"]["complete"], false);
+            for source in &SOURCES[1..] {
+                assert_eq!(v["coverage"][*source]["synced"], true, "{source}: {v}");
+            }
+            let hint = v["hint"].as_str().unwrap_or_default();
+            assert!(
+                hint.contains("catching up on older Mail")
+                    && hint.contains("nothing to do")
+                    && hint.contains("`bite index rebuild --full`"),
+                "{v}"
+            );
+            // The crawl that walks the next windows: held by the spacing
+            // after the state's last word, a minute ago.
+            assert_eq!(v["indexer"]["next"]["action"], "crawl", "{v}");
+            assert_eq!(v["indexer"]["next"]["held_by"], "spacing", "{v}");
+            assert_eq!(
+                v["indexer"]["next"]["at_ms"],
+                NOW - MINUTE + crate::daemon::CRAWL_DUE_MS
+            );
+            // The last word a whole interval old, the watermark a minute:
+            // due now, where a complete backfill waits for the watermark.
+            let mut file = backfilled(MINUTE, edge, false);
+            file["updated_at"] = json!(rfc3339(NOW - crate::daemon::CRAWL_DUE_MS));
+            s.file = Some(file.clone());
+            let next = s.status()["indexer"]["next"].clone();
+            assert_eq!(next["held_by"], Value::Null, "{next}");
+            assert_eq!(next["in_ms"], 0, "{next}");
+            file["backfill_complete"] = json!(true);
+            s.file = Some(file);
+            assert_eq!(s.status()["indexer"]["next"]["held_by"], "watermark");
+
+            // The backfill at the horizon: synced, complete, nothing to say.
+            s.file = Some(backfilled(MINUTE, NOW - MAIL_HORIZON_MS, true));
+            let v = s.status();
+            assert_eq!(v["coverage"]["mail"]["synced"], true, "{v}");
+            assert_eq!(v["coverage"]["mail"]["reason"], Value::Null);
+            assert_eq!(v["coverage"]["mail"]["backfill_complete"], true);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+
+            // An older worker's state: a watermark and no cursor at all
+            // reads as complete (asm-703mbm).
+            s.file = Some(passed(MINUTE, Some(five_synced())));
+            let v = s.status();
+            assert_eq!(v["coverage"]["mail"]["backfill_edge_ms"], Value::Null);
+            assert_eq!(v["coverage"]["mail"]["backfill_complete"], true);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+
+            // A crawler alive still says `crawling`; a stale watermark still
+            // says `stale`; a failed crawl still says why.
+            s.file = Some(backfilled(MINUTE, edge, false));
+            s.alive = true;
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "crawling");
+            s.alive = false;
+            s.file = Some(backfilled(2 * crate::daemon::CRAWL_DUE_MS, edge, false));
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "stale");
+            let mut failed = backfilled(MINUTE, edge, false);
+            failed["state"] = json!("failed");
+            s.file = Some(failed);
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "crawl_failed");
+            // No watermark: never crawled, whatever the cursor says.
+            let mut first = backfilled(MINUTE, edge, true);
+            first.as_object_mut().unwrap().remove("mail_completed_at");
+            s.file = Some(first);
+            let mail = s.status()["coverage"]["mail"].clone();
+            assert_eq!(mail["reason"], "never_crawled");
+            assert_eq!(mail["backfill_complete"], false);
+        }
+
+        /// int-gmrvvh#ac6: mirrors are retried on every pass until each is
+        /// synced: a mirror refused in one pass reads synced once a later
+        /// pass's entry says so, and nothing in the status latches the
+        /// failure (the worker runs every mirror after every `done` Mail
+        /// pass, whatever its last outcome).
+        #[test]
+        fn a_mirror_refused_in_one_pass_reads_synced_after_a_later_pass_syncs_it() {
+            let pass = |reminders: Value, age_ms: u64| {
+                let mut mirrors = five_synced();
+                mirrors["reminders"] = reminders;
+                backfilled(age_ms, NOW - MAIL_HORIZON_MS, true)
+                    .as_object()
+                    .cloned()
+                    .map(|mut file| {
+                        file.insert("mirrors".to_string(), mirrors);
+                        Value::Object(file)
+                    })
+                    .expect("a state")
+            };
+            // The first pass: Reminders refused.
+            let mut s = Situation::new(Some(pass(
+                entry(false, Some("needs_permission")),
+                20 * MINUTE,
+            )));
+            let v = s.status();
+            assert_eq!(v["coverage"]["reminders"]["synced"], false);
+            assert_eq!(v["coverage"]["reminders"]["reason"], "needs_permission");
+            assert_eq!(v["coverage"]["complete"], false);
+            // The next pass begins: every mirror pending while it runs.
+            let mut pending = entry(false, Some("pending"));
+            pending["watermark_ms"] = Value::Null;
+            s.file = Some(pass(pending, 20 * MINUTE));
+            s.alive = true;
+            assert_eq!(s.status()["coverage"]["reminders"]["reason"], "pending");
+            // It ends with Reminders synced: synced, and complete again.
+            s.alive = false;
+            s.file = Some(pass(entry(true, None), MINUTE));
+            let v = s.status();
+            assert_eq!(
+                v["coverage"]["reminders"],
+                json!({ "rows": 0, "synced": true, "reason": null }),
+                "{v}"
+            );
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+        }
+
+        /// A mirror's `pending` entry, as a pass's `begin` writes it over the
+        /// entry of the pass before: this pass's start in `at_ms`, and the
+        /// start of the last pass in which it synced in `watermark_ms`.
+        fn pending_since(watermark_ms: Option<u64>) -> Value {
+            json!({
+                "synced": false, "reason": "pending", "at_ms": NOW - MINUTE,
+                "rows": null, "watermark_ms": watermark_ms,
+            })
+        }
+
+        /// A live delta pass that began a minute ago, after a complete pass
+        /// whose watermark is `watermark_age_ms` old; each mirror `pending`
+        /// with its last sync as old.
+        fn delta_pass(watermark_age_ms: u64) -> Value {
+            let mut mirrors = json!({ "job_id": "crawl-3" });
+            for source in &SOURCES[1..] {
+                mirrors[*source] = pending_since(Some(NOW - watermark_age_ms));
+            }
+            json!({
+                "job_id": "crawl-3", "state": "running", "processed": 0, "found": 0,
+                "window": "delta", "failures": 0,
+                "updated_at": rfc3339(NOW - MINUTE),
+                "mail_completed_at": NOW - watermark_age_ms,
+                "backfill_edge_ms": NOW - MAIL_HORIZON_MS,
+                "backfill_complete": true,
+                "mirrors": mirrors,
+            })
+        }
+
+        /// int-gmrvvh#ac7: once complete, the index stays `complete: true`
+        /// while its next delta crawl runs (dec-5av4k8): with a crawler alive
+        /// after a complete pass whose watermark is under an hour old, Mail
+        /// counts as current and a `pending` mirror as the sync of its last
+        /// pass, while each source still says the present (`crawling`,
+        /// `pending`). It turns false when a pass has been missed: the hour
+        /// gone with no completed pass, a mirror that did not sync in its
+        /// last finished pass, or nothing alive.
+        #[test]
+        fn complete_stays_complete_across_a_delta_pass_until_a_pass_is_missed() {
+            assert_eq!(COMPLETE_HOLD_MS, 4 * crate::daemon::CRAWL_DUE_MS);
+            assert_eq!(COMPLETE_HOLD_MS, 60 * MINUTE);
+            let complete = |file: Value, alive: bool| {
+                let mut s = Situation::new(Some(file));
+                s.alive = alive;
+                s.stats = stats(&[("mail", 12), ("calendar", 3)]);
+                s.status()
+            };
+            // Twenty minutes after the last pass, the next one running.
+            let v = complete(delta_pass(20 * MINUTE), true);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert_eq!(v["coverage"]["mail"]["synced"], false);
+            assert_eq!(v["coverage"]["mail"]["reason"], "crawling");
+            assert_eq!(v["coverage"]["calendar"]["reason"], "pending");
+            assert_eq!(v["coverage"]["calendar"]["synced"], false);
+            // Up to the hour, not at it.
+            assert_eq!(
+                complete(delta_pass(COMPLETE_HOLD_MS - 1), true)["coverage"]["complete"],
+                true
+            );
+            assert_eq!(
+                complete(delta_pass(COMPLETE_HOLD_MS), true)["coverage"]["complete"],
+                false,
+                "an hour with no completed pass: one was missed"
+            );
+            // Nothing alive: the pass ended before the mirrors, and nothing is
+            // held.
+            let v = complete(delta_pass(20 * MINUTE), false);
+            assert_eq!(v["coverage"]["complete"], false, "{v}");
+            assert_eq!(v["coverage"]["calendar"]["reason"], "not_reached");
+            // A mirror whose last sync is older than the hour did not sync in
+            // its last finished pass.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["contacts"] = pending_since(Some(NOW - 2 * COMPLETE_HOLD_MS));
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // …or never synced at all.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["notes"] = pending_since(None);
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // A mirror this pass has already run reads as it ended: refused
+            // is not complete, synced is.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["reminders"] = entry(false, Some("needs_permission"));
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["reminders"] = entry(true, None);
+            assert_eq!(complete(file, true)["coverage"]["complete"], true);
+            // A pending backfill was never complete, live or not.
+            let mut file = delta_pass(20 * MINUTE);
+            file["backfill_complete"] = json!(false);
+            file["backfill_edge_ms"] = json!(NOW - 100 * DAY);
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // No watermark: no pass to hold.
+            let mut file = delta_pass(20 * MINUTE);
+            file.as_object_mut().unwrap().remove("mail_completed_at");
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // A watermark from a clock far ahead says nothing.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mail_completed_at"] = json!(NOW + 2 * crate::daemon::CRAWL_DUE_MS);
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
         }
 
         /// int-6e1r07#ac6: `status_json` is a pure function of its inputs.

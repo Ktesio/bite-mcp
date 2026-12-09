@@ -1982,3 +1982,247 @@ fn an_unreadable_crawl_state_is_moved_aside_after_an_interval_and_a_crawl_follow
     assert_eq!(beat["action"], "spawned", "{beat}");
     assert_eq!(home.calls(), 1);
 }
+
+// ── the backfill and a complete index (int-gmrvvh#ac6, int-gmrvvh#ac7) ──
+
+/// Ends, when the test lets go of it however it ends, every stand-in crawl
+/// still running from this HOME's worker, found by its path: a crawl whose
+/// pidfile was rewritten or lost is stopped all the same.
+struct Strays(PathBuf);
+
+impl Drop for Strays {
+    fn drop(&mut self) {
+        let pattern = self.0.join("bin").join("bite-crawl");
+        let _ = Command::new("/usr/bin/pkill")
+            .arg("-f")
+            .arg("--")
+            .arg(pattern)
+            .status();
+    }
+}
+
+const MIN_MS: u64 = 60_000;
+const DAY_MS: u64 = 86_400_000;
+const HORIZON_MS: u64 = 365 * DAY_MS;
+const MIRRORS: [&str; 5] = ["calendar", "reminders", "contacts", "notes", "messages"];
+
+impl Home {
+    /// Write `state` as the crawl state.
+    fn seed_state(&self, state: &Value) {
+        std::fs::create_dir_all(self.data()).expect("data dir");
+        std::fs::write(
+            self.data().join("crawl-state.json"),
+            serde_json::to_vec(state).expect("state JSON"),
+        )
+        .expect("seed crawl state");
+    }
+
+    /// The crawl state on disk.
+    fn crawl_state(&self) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(self.data().join("crawl-state.json")).ok()?).ok()
+    }
+}
+
+/// A `mirrors` record: every mirror `synced` (its `at_ms` and its
+/// `watermark_ms` the pass's start) or every one `pending` with the
+/// watermark of the last pass in which it synced, as the worker's `begin`
+/// writes it.
+fn mirrors(job: &str, pass_start_ms: u64, last_sync_ms: u64, synced: bool) -> Value {
+    let mut record = json!({ "job_id": job });
+    for source in MIRRORS {
+        record[source] = if synced {
+            json!({ "synced": true, "reason": null, "at_ms": pass_start_ms, "rows": 0, "watermark_ms": pass_start_ms })
+        } else {
+            json!({ "synced": false, "reason": "pending", "at_ms": pass_start_ms, "rows": null, "watermark_ms": last_sync_ms })
+        };
+    }
+    record
+}
+
+/// A crawl state as the worker leaves it: `state` written `updated_ms`, the
+/// Mail watermark `watermark_ms`, the backfill cursor and `mirrors`.
+fn worker_state(
+    state: &str,
+    updated_ms: u64,
+    watermark_ms: u64,
+    edge_ms: u64,
+    complete: bool,
+    mirrors: Value,
+) -> Value {
+    json!({
+        "job_id": "crawl-seed", "state": state, "processed": 0, "found": 0,
+        "window": "seed", "skipped": 0, "failures": 0,
+        "updated_at": rfc3339(updated_ms),
+        "mail_completed_at": watermark_ms,
+        "backfill_edge_ms": edge_ms,
+        "backfill_complete": complete,
+        "mirrors": mirrors,
+    })
+}
+
+/// int-gmrvvh#ac6: backfill windows run one crawl after another with no
+/// `index rebuild --full`. A `done` crawl state whose Mail watermark is
+/// fresh and whose backfill is pending makes a tick start the next crawl as
+/// soon as the spacing lets it, and not before; the same state with the
+/// backfill complete waits for the watermark and starts none. (The last
+/// word is set older than the watermark so the two gates are told apart.)
+#[test]
+fn a_pending_backfill_starts_the_next_crawl_after_the_spacing_where_a_complete_one_waits() {
+    let now = now_ms();
+    let record = mirrors("crawl-seed", now - 2 * MIN_MS, now - 2 * MIN_MS, true);
+
+    // Pending: the spacing holds a crawl the moment after the last word…
+    let pending = Home::new();
+    let _strays = Strays(pending.data());
+    let edge = now - 100 * DAY_MS;
+    pending.seed_state(&worker_state(
+        "done",
+        now - MIN_MS,
+        now - 2 * MIN_MS,
+        edge,
+        false,
+        record.clone(),
+    ));
+    let beat = tick(&pending, "done", "a tick inside the spacing");
+    assert_eq!(beat["action"], "none", "{beat}");
+    assert_eq!(pending.calls(), 0, "the spacing holds a pending backfill");
+    // …and lets it go once the last word is an interval old, though the
+    // watermark is two minutes old.
+    pending.age_crawl_state(Duration::from_secs(16 * 60));
+    let beat = tick(&pending, "done", "a tick past the spacing");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(pending.calls(), 1, "the next backfill crawl, exactly one");
+    pending.end_the_crawl();
+
+    // Complete: the same stamps, and the watermark holds.
+    let complete = Home::new();
+    let _strays = Strays(complete.data());
+    complete.seed_state(&worker_state(
+        "done",
+        now - 16 * MIN_MS,
+        now - 2 * MIN_MS,
+        now - HORIZON_MS,
+        true,
+        record,
+    ));
+    let beat = tick(&complete, "done", "a tick over a complete backfill");
+    assert_eq!(beat["action"], "none", "{beat}");
+    assert_eq!(complete.calls(), 0, "a delta waits for the watermark");
+}
+
+/// int-gmrvvh#ac6: `bite index status` names a backfill that has not
+/// reached the horizon: `coverage.mail` reads `backfill_pending` with the
+/// edge, and `coverage.complete` is false though the watermark is fresh and
+/// every mirror synced. At the horizon it is complete.
+#[test]
+fn the_status_of_a_pending_backfill_says_backfill_pending_and_not_complete() {
+    let now = now_ms();
+    let home = Home::new();
+    let edge = now - 100 * DAY_MS;
+    let record = mirrors("crawl-seed", now - MIN_MS, now - MIN_MS, true);
+    home.seed_state(&worker_state(
+        "done",
+        now - MIN_MS,
+        now - MIN_MS,
+        edge,
+        false,
+        record.clone(),
+    ));
+    let status = home.status();
+    let mail = &status["coverage"]["mail"];
+    assert_eq!(mail["reason"], "backfill_pending", "status: {status}");
+    assert_eq!(mail["synced"], false, "status: {status}");
+    assert_eq!(mail["backfill_edge_ms"], edge, "status: {status}");
+    assert_eq!(mail["backfill_complete"], false, "status: {status}");
+    assert_eq!(status["coverage"]["complete"], false, "status: {status}");
+    for source in MIRRORS {
+        assert_eq!(
+            status["coverage"][source]["synced"], true,
+            "{source}: {status}"
+        );
+    }
+
+    home.seed_state(&worker_state(
+        "done",
+        now - MIN_MS,
+        now - MIN_MS,
+        now - HORIZON_MS,
+        true,
+        record,
+    ));
+    let status = home.status();
+    assert_eq!(
+        status["coverage"]["mail"]["synced"], true,
+        "status: {status}"
+    );
+    assert_eq!(status["coverage"]["complete"], true, "status: {status}");
+}
+
+/// int-gmrvvh#ac7: once `coverage.complete` is true the indexer keeps delta
+/// crawling, and the status stays `complete: true` while that delta crawl
+/// runs: a tick starts it after a complete pass, the worker's `begin`
+/// writes every mirror `pending` over the pass before, and the status
+/// still says complete (Mail `crawling`, each mirror `pending`). When the
+/// hour has gone by with no completed pass, it says false.
+#[test]
+fn complete_stays_true_through_a_live_delta_crawl_and_turns_false_when_a_pass_is_missed() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    let now = now_ms();
+    let last_pass = now - 16 * MIN_MS;
+    home.seed_state(&worker_state(
+        "done",
+        last_pass,
+        last_pass,
+        now - HORIZON_MS,
+        true,
+        mirrors("crawl-seed", last_pass, last_pass, true),
+    ));
+
+    let beat = tick(&home, "sleep:60", "the tick that starts the delta crawl");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(home.calls(), 1);
+    let pid = home.crawl_pid().expect("the crawl's pidfile");
+    assert!(pid_alive(pid));
+    // The stand-in writes a bare `running`; a real worker's carries the
+    // watermark, the cursor and the record its `begin` wrote.
+    home.wait_for("the stand-in's running state", 10, |_| {
+        home.crawl_state()
+            .is_some_and(|state| state["state"] == "running")
+    });
+    let begun = now_ms();
+    home.seed_state(&worker_state(
+        "running",
+        begun,
+        last_pass,
+        now - HORIZON_MS,
+        true,
+        mirrors("crawl-live", begun, last_pass, false),
+    ));
+    let status = home.status();
+    assert_eq!(status["crawl"]["alive"], true, "status: {status}");
+    assert_eq!(status["coverage"]["complete"], true, "status: {status}");
+    assert_eq!(
+        status["coverage"]["mail"]["reason"], "crawling",
+        "status: {status}"
+    );
+    assert_eq!(
+        status["coverage"]["calendar"]["reason"], "pending",
+        "status: {status}"
+    );
+
+    // The same live pass an hour after the last completed one: missed.
+    let hour_ago = now_ms() - 61 * MIN_MS;
+    home.seed_state(&worker_state(
+        "running",
+        now_ms(),
+        hour_ago,
+        now - HORIZON_MS,
+        true,
+        mirrors("crawl-live", now_ms(), hour_ago, false),
+    ));
+    let status = home.status();
+    assert_eq!(status["crawl"]["alive"], true, "status: {status}");
+    assert_eq!(status["coverage"]["complete"], false, "status: {status}");
+    home.end_the_crawl();
+}

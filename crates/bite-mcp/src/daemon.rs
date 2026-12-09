@@ -74,6 +74,10 @@ pub struct TickInput<'a> {
     pub crawler_alive: bool,
     /// The crawl state's `mail_completed_at`: when a crawl last completed.
     pub last_completed_ms: Option<u64>,
+    /// The Mail backfill has not reached the 365-day horizon yet
+    /// (`backfill_pending`, dec-0s3jhm): the next crawl has windows left to
+    /// walk, so the watermark does not hold it.
+    pub backfill_pending: bool,
     /// The crawl state's `updated_at`, as epoch ms.
     pub updated_at_ms: Option<u64>,
     pub now_ms: u64,
@@ -166,9 +170,12 @@ fn crawl_due(input: &TickInput) -> bool {
 /// When no crawler being alive calls for starting one. Three gates, in
 /// order: the crawl state is readable, a whole interval has passed since
 /// the crawl state's last word and since this process's last start, and
-/// a failing crawl has waited out its backoff. Only then the watermark.
-/// The answer is the latest moment a gate that holds names, since a crawl
-/// starts only once every gate has let it.
+/// a failing crawl has waited out its backoff. Only then the watermark,
+/// and only when the backfill is complete: the watermark gate is for a
+/// crawl that has nothing left to do but the delta, and a pending backfill
+/// still has windows to walk, one crawl after another (dec-0s3jhm,
+/// int-gmrvvh#ac6). The answer is the latest moment a gate that holds
+/// names, since a crawl starts only once every gate has let it.
 ///
 /// A `blocked` crawl state waits for a person (dec-5012a0): the spacing
 /// and the own-start gate hold for `blocked_hold_ms` of its reason, and
@@ -246,6 +253,11 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
         }
         // Past the backoff a crawl starts: the watermark is for crawls that
         // are not failing, and a failing one has no watermark to wait for.
+        return due(held);
+    }
+    // A pending backfill is not held by the watermark: the spacing and the
+    // own start above space its crawls like any other.
+    if input.backfill_pending {
         return due(held);
     }
     if let Some(at_ms) = watermark_due_at(input.now_ms, input.last_completed_ms) {
@@ -1121,6 +1133,12 @@ pub(crate) struct Seen {
     pub(crate) bulk: bool,
     pub(crate) terminal: bool,
     pub(crate) last_completed_ms: Option<u64>,
+    /// `backfill_edge_ms`: the oldest window edge the Mail backfill has
+    /// covered (dec-0s3jhm), when the state has one.
+    pub(crate) backfill_edge_ms: Option<u64>,
+    /// The Mail backfill has reached the 365-day horizon, as
+    /// `backfill_complete_of` reads it.
+    pub(crate) backfill_complete: bool,
     pub(crate) updated_at_ms: Option<u64>,
     pub(crate) failures: u64,
     /// A `blocked` state's `reason`, when it is a token (`[a-z_]{1,32}`);
@@ -1138,11 +1156,44 @@ impl Seen {
             bulk: false,
             terminal: false,
             last_completed_ms: None,
+            backfill_edge_ms: None,
+            backfill_complete: false,
             updated_at_ms: None,
             failures: 0,
             reason: None,
             probe: None,
         }
+    }
+}
+
+/// Whether the Mail backfill still has windows to walk (dec-0s3jhm): the
+/// crawl state does not read as complete (`backfill_complete_of`). One rule
+/// for the tick's gate and the status's coverage. Pure.
+pub(crate) fn backfill_pending(seen: &Seen) -> bool {
+    !seen.backfill_complete
+}
+
+/// Whether a crawl state's backfill is complete. With no watermark it is
+/// not: a first crawl (or one after a wipe or a rebuilt store) starts the
+/// backfill over, whatever the file says. With one, it is when the state
+/// says `backfill_complete: true`; when it has no `backfill_edge_ms` key at
+/// all, since that state was left by a worker older than the cursor, whose
+/// watermark only a whole 35-window plan could stamp (asm-703mbm); and when
+/// the edge is already at or past the horizon as the watermark's crawl drew
+/// it, so a plan has no backfill window left to walk. Otherwise (an edge
+/// above the horizon, and the flag not true) it is pending. Pure.
+fn backfill_complete_of(state: &Value, watermark_ms: Option<u64>) -> bool {
+    let Some(watermark_ms) = watermark_ms else {
+        return false;
+    };
+    if state.get("backfill_complete").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    match state.get("backfill_edge_ms") {
+        None => true,
+        Some(edge) => edge
+            .as_u64()
+            .is_some_and(|edge| edge <= watermark_ms.saturating_sub(crate::index::MAIL_HORIZON_MS)),
     }
 }
 
@@ -1340,6 +1391,7 @@ pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
         _ => return Seen::unknown(),
     };
     let (reason, probe) = block_tokens(state);
+    let last_completed_ms = state.get("mail_completed_at").and_then(Value::as_u64);
     Seen {
         // A worker that wrote `blocked` has ended, as it does after any
         // other terminal write, so its start is no silent failure; nor is
@@ -1353,7 +1405,9 @@ pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
             .get("job_id")
             .and_then(Value::as_str)
             .is_some_and(|id| id.starts_with("bulk-")),
-        last_completed_ms: state.get("mail_completed_at").and_then(Value::as_u64),
+        last_completed_ms,
+        backfill_edge_ms: state.get("backfill_edge_ms").and_then(Value::as_u64),
+        backfill_complete: backfill_complete_of(state, last_completed_ms),
         updated_at_ms: state
             .get("updated_at")
             .and_then(Value::as_str)
@@ -1857,6 +1911,7 @@ fn tick() -> Tick {
         bulk_job: seen.bulk,
         crawler_alive,
         last_completed_ms: seen.last_completed_ms,
+        backfill_pending: backfill_pending(&seen),
         updated_at_ms: seen.updated_at_ms,
         now_ms: now,
         failures,
@@ -2453,6 +2508,8 @@ mod tests {
         staged: usize,
         /// When this process last started a crawl, as ms before NOW.
         started_ago: Option<i64>,
+        /// The Mail backfill has windows left (dec-0s3jhm).
+        backfill_pending: bool,
         spawn: bool,
         ingest: bool,
     }
@@ -2476,9 +2533,15 @@ mod tests {
                 backoff_cap_ms: DAY_MS,
                 staged: 0,
                 started_ago: None,
+                backfill_pending: false,
                 spawn,
                 ingest: false,
             }
+        }
+
+        fn backfill_pending(mut self) -> Self {
+            self.backfill_pending = true;
+            self
         }
 
         fn bulk(mut self) -> Self {
@@ -2518,6 +2581,10 @@ mod tests {
     /// completed watermark, the time and the consecutive failures, with
     /// the staged batch count, the backoff cap and this process's last
     /// start beside them, and with no process, clock or data dir.
+    ///
+    /// int-gmrvvh#ac6: a pending backfill starts one crawl after another,
+    /// spaced like any other and never held by the watermark; the failure
+    /// backoff, the own start and a block still hold it.
     #[test]
     fn decide_table() {
         let cases = [
@@ -2967,6 +3034,92 @@ mod tests {
                 false,
             )
             .staged(1),
+            // The backfill (dec-0s3jhm). The stamps are set apart so the
+            // gates can be told apart: the watermark younger than the last
+            // word.
+            Case::new(
+                "done, watermark five minutes old, last word 15 minutes ago, backfill pending: crawl, the watermark does not hold it",
+                "done",
+                Some(5 * MIN),
+                Some(15 * MIN),
+                true,
+            )
+            .backfill_pending(),
+            Case::new(
+                "done, watermark five minutes old, last word 15 minutes ago, backfill complete: the watermark holds, as before",
+                "done",
+                Some(5 * MIN),
+                Some(15 * MIN),
+                false,
+            ),
+            Case::new(
+                "done a minute ago with a fresh watermark, backfill pending: the spacing holds",
+                "done",
+                Some(MIN),
+                Some(MIN),
+                false,
+            )
+            .backfill_pending(),
+            Case::new(
+                "done 15 minutes less a millisecond ago, backfill pending: still spaced",
+                "done",
+                Some(MIN),
+                Some(15 * MIN - 1),
+                false,
+            )
+            .backfill_pending(),
+            Case::new(
+                "backfill pending, a crawl started here a minute ago died before writing: the own start holds",
+                "done",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .backfill_pending()
+            .started(MIN),
+            Case::new(
+                "six failures, the last 20 minutes ago, backfill pending: the backoff still holds",
+                "failed",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .failures(6)
+            .backfill_pending(),
+            Case::new(
+                "six failures, the last exactly 30 minutes ago, backfill pending: retry",
+                "failed",
+                Some(5 * MIN),
+                Some(30 * MIN),
+                true,
+            )
+            .failures(6)
+            .backfill_pending(),
+            Case::new(
+                "blocked a minute ago, backfill pending: held for the block, as before",
+                "blocked",
+                Some(5 * MIN),
+                Some(MIN),
+                false,
+            )
+            .backfill_pending(),
+            Case::new(
+                "blocked 15 minutes ago, backfill pending: probed again, as before",
+                "blocked",
+                Some(5 * MIN),
+                Some(15 * MIN),
+                true,
+            )
+            .backfill_pending(),
+            Case::new(
+                "a crawler is alive, backfill pending: never a second crawl",
+                "running",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .alive()
+            .backfill_pending(),
             Case::new(
                 "nothing alive, nothing due, nothing staged: none",
                 "done",
@@ -2981,6 +3134,7 @@ mod tests {
                 bulk_job: c.bulk,
                 crawler_alive: c.alive,
                 last_completed_ms: c.completed_ago.and_then(stamp),
+                backfill_pending: c.backfill_pending,
                 updated_at_ms: c.updated_ago.and_then(stamp),
                 now_ms: NOW,
                 failures: c.failures,
@@ -3016,6 +3170,7 @@ mod tests {
             bulk_job: false,
             crawler_alive: false,
             last_completed_ms,
+            backfill_pending: false,
             updated_at_ms,
             now_ms: 100_000_000,
             failures: 0,
@@ -3025,6 +3180,103 @@ mod tests {
             blocked_reason: None,
             access_granted_ms: None,
         }
+    }
+
+    /// int-gmrvvh#ac6: the crawl state says whether the backfill is pending
+    /// the way the worker leaves it (dec-0s3jhm, asm-703mbm), and a pending
+    /// one is held by the spacing alone where a complete one waits for the
+    /// watermark, which `indexer.next.held_by` names.
+    #[test]
+    fn a_pending_backfill_is_read_from_the_crawl_state_and_never_waits_for_the_watermark() {
+        let now: u64 = 400 * 86_400_000;
+        let horizon = now - crate::index::MAIL_HORIZON_MS;
+        let state = |extra: Value| {
+            let mut state = json!({ "state": "done", "mail_completed_at": now - 60_000 });
+            for (key, value) in extra.as_object().expect("an object") {
+                state[key] = value.clone();
+            }
+            state
+        };
+        let rows: [(&str, Value, bool); 8] = [
+            (
+                "the worker says complete",
+                state(json!({ "backfill_edge_ms": horizon, "backfill_complete": true })),
+                true,
+            ),
+            (
+                "an edge above the horizon, the flag false",
+                state(
+                    json!({ "backfill_edge_ms": now - 20 * 86_400_000_u64, "backfill_complete": false }),
+                ),
+                false,
+            ),
+            (
+                "an edge above the horizon, no flag",
+                state(json!({ "backfill_edge_ms": now - 20 * 86_400_000_u64 })),
+                false,
+            ),
+            (
+                "an older worker's state: a watermark and no edge key at all",
+                state(json!({})),
+                true,
+            ),
+            (
+                "an edge at the horizon: nothing left to walk",
+                state(json!({ "backfill_edge_ms": horizon - 60_000, "backfill_complete": false })),
+                true,
+            ),
+            (
+                "an edge that is not a number",
+                state(json!({ "backfill_edge_ms": null })),
+                false,
+            ),
+            (
+                "no watermark: a first crawl, whatever the flag says",
+                json!({ "state": "running", "backfill_complete": true }),
+                false,
+            ),
+            (
+                "no watermark and no keys: a first crawl",
+                json!({ "state": "running" }),
+                false,
+            ),
+        ];
+        for (name, file, complete) in rows {
+            let seen = seen_from_state(Some(&file));
+            assert_eq!(seen.backfill_complete, complete, "{name}");
+            assert_eq!(backfill_pending(&seen), !complete, "{name}");
+            assert_eq!(
+                seen.backfill_edge_ms,
+                file.get("backfill_edge_ms").and_then(Value::as_u64),
+                "{name}"
+            );
+        }
+        assert!(backfill_pending(&seen_from_state(None)), "never crawled");
+        assert!(backfill_pending(&Seen::unknown()), "unreadable");
+
+        // The gate: a watermark younger than the last word.
+        let mut input = reading("done", Some(now - CRAWL_DUE_MS), Some(now - 5 * 60_000));
+        input.now_ms = now;
+        assert_eq!(
+            crawl_due_at(&input),
+            CrawlDue::At {
+                at_ms: now - 5 * 60_000 + CRAWL_DUE_MS,
+                gate: Gate::Watermark
+            },
+            "complete: the watermark holds"
+        );
+        input.backfill_pending = true;
+        assert_eq!(crawl_due_at(&input), CrawlDue::Now, "pending: due now");
+        input.updated_at_ms = Some(now - 60_000);
+        assert_eq!(
+            crawl_due_at(&input),
+            CrawlDue::At {
+                at_ms: now - 60_000 + CRAWL_DUE_MS,
+                gate: Gate::Spacing
+            },
+            "pending: the spacing still holds"
+        );
+        assert_eq!(next_json(&input, now)["held_by"], "spacing");
     }
 
     const SECOND: u64 = 1_000;
@@ -4129,6 +4381,7 @@ mod tests {
                         bulk_job: false,
                         crawler_alive: alive,
                         last_completed_ms: Some(t - 2 * CRAWL_DUE_MS),
+                        backfill_pending: false,
                         updated_at_ms: (state != "never_run").then_some(t),
                         now_ms: now,
                         failures,
@@ -4545,6 +4798,8 @@ mod tests {
             bulk: false,
             terminal: matches!(state, "done" | "failed" | "cancelled" | "blocked"),
             last_completed_ms: None,
+            backfill_edge_ms: None,
+            backfill_complete: false,
             updated_at_ms,
             failures: 0,
             reason: None,
