@@ -1285,6 +1285,70 @@ fn doctor_fix_reports_a_refused_probe_and_exits_2() {
         .any(|call| call.starts_with(&format!("submit -l {LABEL}.probe -- "))));
 }
 
+/// dec-b3hffa: the crawl's mirrors only read what macOS holds, so a
+/// Calendar nobody was asked about stays `needs_permission` until `bite
+/// doctor --fix` has launchd run the probe as the indexer, which asks for
+/// it too. A done crawl with that mirror is not a problem (exit 0); the
+/// fix runs the same launchctl calls as for a Mail block and opens only
+/// the Calendars pane.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_asks_for_a_mirror_that_needs_permission_as_the_indexer() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    let entry = |synced: bool, reason: Value| json!({ "synced": synced, "reason": reason, "at_ms": 1, "rows": if synced { json!(4) } else { Value::Null } });
+    crawl_state(
+        &home,
+        json!({
+            "state": "done",
+            "failures": 0,
+            "mirrors": {
+                "job_id": "crawl-1",
+                "calendar": entry(false, json!("needs_permission")),
+                "reminders": entry(true, Value::Null),
+                "contacts": entry(false, json!("timeout")),
+            },
+        }),
+    );
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    let report = ok(&out, "bite doctor --fix --json");
+    assert_eq!(report["crawl_block"], Value::Null);
+    assert_eq!(report["problems"], 0, "a mirror is coverage, not a problem");
+    let label = format!("{LABEL}.probe");
+    assert_eq!(
+        home.calls()[before..],
+        [
+            format!("remove {label}"),
+            format!(
+                "submit -l {label} -- {} daemon probe",
+                env!("CARGO_BIN_EXE_bite")
+            ),
+        ]
+    );
+    assert_eq!(
+        opened(&home),
+        ["x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"],
+        "only the Calendars pane"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "asked launchd to run the probe as the indexer: answer the dialog for Calendar;"
+        ),
+        "{stderr}"
+    );
+
+    // Without --fix nothing is asked and nothing opens.
+    let calls = home.calls().len();
+    let out = doctor(&home, &["--json"]);
+    ok(&out, "bite doctor --json");
+    assert_eq!(home.calls().len(), calls, "doctor asks nothing of launchd");
+    assert_eq!(opened(&home).len(), 1, "and opens nothing more");
+}
+
 /// int-s3zjz1#ac5: `bite doctor` exits 2 while the crawl is blocked and 0
 /// once it is done, and without `--fix` asks nothing: no launchctl, no
 /// pane, and the worker's Mail check never with the flag that asks.

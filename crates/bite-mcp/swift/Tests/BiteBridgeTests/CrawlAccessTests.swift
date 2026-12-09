@@ -406,14 +406,55 @@ final class CrawlAccessTests: XCTestCase {
         XCTAssertTrue(job.contains("MailAE.automationAccess()"))
     }
 
+    private func requests(in text: String) throws -> [String] {
+        let asking = try NSRegularExpression(pattern: "request\\w*Access\\w*")
+        return asking.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            .compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+    }
+
     func testNoMirrorAsksForAccess() throws {
-        // dec-b3hffa: the worker reads the state macOS holds and never asks
+        // dec-b3hffa: the mirrors read the state macOS holds and never ask;
+        // the one place a request is made is Mirrors.askForAccess
+        var seenMirrors = false
         for (name, text) in try coreSources() {
-            let body = code(text)
-            let asking = try NSRegularExpression(pattern: "request\\w*Access")
-            let hits = asking.matches(in: body, range: NSRange(body.startIndex..., in: body))
-                .compactMap { Range($0.range, in: body).map { String(body[$0]) } }
-            XCTAssertEqual(hits, [], "\(name) asks for access")
+            var body = code(text)
+            if name == "Mirrors.swift" {
+                seenMirrors = true
+                let ask = try span(body, from: "public static func askForAccess", to: "\n    }\n")
+                XCTAssertEqual(try requests(in: ask), [
+                    "requestFullAccessToEvents", "requestAccess",
+                    "requestFullAccessToReminders", "requestAccess",
+                    "requestAccess",
+                ], "the ask asks for the three sources, and nothing else")
+                XCTAssertEqual(count("func askForAccess", in: body), 1)
+                body = body.replacingOccurrences(of: ask, with: "")
+            }
+            XCTAssertEqual(try requests(in: body), [], "\(name) asks for access outside askForAccess")
+        }
+        XCTAssertTrue(seenMirrors, "Mirrors.swift not found")
+        XCTAssertEqual(try requests(in: code(try mainSource())), [], "main.swift asks for access itself")
+        // the crawl job reaches no asking function
+        let crawler = try XCTUnwrap(try coreSources().first { $0.name == "MailCrawler.swift" }?.text)
+        let job = code(try span(crawler, from: "public static func runJob", to: "public static func zeroYieldSkipReason"))
+        XCTAssertFalse(job.contains("askForAccess"))
+        XCTAssertEqual(try requests(in: job), [])
+    }
+
+    func testOnlyTheExplicitAskReachesTheMirrorsAsk() throws {
+        // dec-b3hffa: main.swift asks for the mirrors' sources only inside
+        // the probe, behind --ask
+        let main = code(try mainSource())
+        XCTAssertEqual(count("askForAccess", in: main), 1)
+        let probe = try span(main, from: "if probeMail {", to: "exit(0)")
+        let behindAsk = try span(probe, from: "if askRequested {", to: "\n    }\n")
+        XCTAssertTrue(behindAsk.contains("Mirrors.askForAccess()"), behindAsk)
+        // after the Mail ask
+        let mail = try XCTUnwrap(probe.range(of: "MailAE.automationAccessAskingUser()"))
+        let mirrors = try XCTUnwrap(probe.range(of: "Mirrors.askForAccess()"))
+        XCTAssertLessThan(mail.lowerBound, mirrors.lowerBound)
+        // no other file of the worker calls it
+        for (name, text) in try coreSources() where name != "Mirrors.swift" {
+            XCTAssertFalse(code(text).contains("askForAccess"), name)
         }
     }
 

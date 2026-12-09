@@ -7,7 +7,9 @@
 //                               when fresh; --full forces the full schedule)
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
 //   --probe-mail [--ask]        doctor diagnostic (one-shot Mail OSA probe;
-//                               only --ask may show the automation dialog)
+//                               only --ask may show the automation dialog,
+//                               and then the Calendar, Reminders and
+//                               Contacts dialogs too)
 //
 // ALL Mail access happens in THIS process through the OSA transport
 // (NSAppleScript on a serialized executor — raw Apple Event sending returns
@@ -151,7 +153,14 @@ if probeMail {
         let reason = AccessReason.forProbe(code: failed.code)
         line += ", \"reason\": \"\(reason.rawValue)\", \"probe\": \"\(failed.token)\""
     }
-    if askRequested { line += ", \"asked\": true" }
+    if askRequested {
+        line += ", \"asked\": true"
+        // The mirrors' sources are asked here too, after Mail and nowhere
+        // else: the crawl's mirrors only read what macOS holds.
+        let granted = Mirrors.askForAccess()
+        let fields = MirrorSource.allCases.map { "\"\($0.rawValue)\": \(granted[$0.rawValue] == true)" }
+        line += ", \"mirrors\": {" + fields.joined(separator: ", ") + "}"
+    }
     print(line + "}")
     exit(0)
 }

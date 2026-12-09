@@ -187,6 +187,59 @@ public enum Mirrors {
     /// How long a mirror may take before it is given up on for this pass.
     static let deadlineSeconds: TimeInterval = 300
 
+    /// The one place the crawl worker asks macOS for Calendar, Reminders
+    /// and Contacts, reached only from `bite-crawl --probe-mail --ask`,
+    /// which only `bite daemon probe` passes: run by launchd for `bite
+    /// doctor --fix`, so the grant lands on the indexer's program
+    /// (dec-b3hffa). A source nobody has been asked about yet is asked,
+    /// each under a five-minute deadline since the dialog waits on a
+    /// person; a source already decided is only reported, since macOS
+    /// shows no dialog for it. Returns whether each mirror may now read
+    /// its source, keyed by `MirrorSource`.
+    public static func askForAccess() -> [String: Bool] {
+        if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+            _ = withDeadline(300) { () -> Bool in
+                let store = EKEventStore()
+                let sem = DispatchSemaphore(value: 0)
+                if #available(macOS 14.0, *) {
+                    store.requestFullAccessToEvents { _, _ in sem.signal() }
+                } else {
+                    store.requestAccess(to: .event) { _, _ in sem.signal() }
+                }
+                sem.wait()
+                return true
+            }
+        }
+        if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
+            _ = withDeadline(300) { () -> Bool in
+                let store = EKEventStore()
+                let sem = DispatchSemaphore(value: 0)
+                if #available(macOS 14.0, *) {
+                    store.requestFullAccessToReminders { _, _ in sem.signal() }
+                } else {
+                    store.requestAccess(to: .reminder) { _, _ in sem.signal() }
+                }
+                sem.wait()
+                return true
+            }
+        }
+        if CNContactStore.authorizationStatus(for: .contacts) == .notDetermined {
+            _ = withDeadline(300) { () -> Bool in
+                let store = CNContactStore()
+                let sem = DispatchSemaphore(value: 0)
+                store.requestAccess(for: .contacts) { _, _ in sem.signal() }
+                sem.wait()
+                return true
+            }
+        }
+        // What macOS holds now, read the way the mirrors read it.
+        return [
+            MirrorSource.calendar.rawValue: MirrorAccess.eventGranted(),
+            MirrorSource.reminders.rawValue: MirrorAccess.reminderGranted(),
+            MirrorSource.contacts.rawValue: MirrorAccess.contactsGranted(),
+        ]
+    }
+
     static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
     }

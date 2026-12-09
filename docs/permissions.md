@@ -57,9 +57,16 @@ needs **Full Disk Access** for the terminal/agent app. Without FDA,
   dev.ktesio.bite.indexer.probe -- <bite> daemon probe`, after removing a
   leftover probe job): the Mail dialog then asks for the program the
   indexer runs, so the grant lands on the process that crawls. Answer it;
-  the indexer picks the grant up within minutes. With no indexer
-  registered it asks nothing and says to run `bite daemon install` first,
-  since a dialog asked from the terminal would grant the terminal.
+  the indexer picks the grant up within minutes. The same probe asks for
+  Calendar, Reminders and Contacts: `--fix` also runs it when the crawl
+  state's `mirrors` record says a mirror's last run was
+  `needs_permission`, opens that mirror's pane (`Privacy_Calendars`,
+  `Privacy_Reminders`, `Privacy_Contacts`; the Automation pane only for a
+  Mail block) and names the dialogs to expect. Such a mirror is not a
+  problem on its own (`bite index status` shows it as coverage); only the
+  block counts toward the exit code. With no indexer registered it asks
+  nothing and says to run `bite daemon install` first, since a dialog
+  asked from the terminal would grant the terminal.
 - `bite doctor --json` prints the same report as one compact JSON object
   (helper, per-app raw states, the indexer, storage, clients) for scripts
   and CI; the exit code (0 clean / 2 problems) is identical to the human
@@ -148,13 +155,14 @@ dropped without updating this page (or the other way around) fails CI.
 
 ## `bite daemon probe`
 
-The one command that may show the Mail automation dialog. It runs
+The one command that may show the Mail automation dialog, and the
+Calendar, Reminders and Contacts dialogs for the crawl's mirrors. It runs
 `bite-crawl --probe-mail --ask` from the data dir, with those fixed
 arguments, waits at most five minutes for the answer, and prints one JSON
 object:
 
 ```json
-{ "granted": false, "mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743" }
+{ "granted": false, "mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": { "calendar": true, "reminders": true, "contacts": false } }
 ```
 
 `granted` is true for `authorized` and `no_accounts`; `mail_automation`
@@ -165,12 +173,23 @@ and `probe` appear only when access is missing, and only as tokens. A
 grant is stamped in the data dir's `access-granted`, and the indexer's
 next tick lifts a blocked crawl at once. Exit 0 when granted, 2 when not.
 
+After Mail, the worker asks for each mirror's source that nobody has been
+asked about yet (a source already allowed or refused is only reported;
+macOS shows no dialog for it), each under its own five-minute deadline.
+`mirrors` says whether each mirror may now read its source; it is there
+only when the worker printed exactly those three booleans, and it never
+changes `granted` or the exit code, which are Mail's. The next crawl
+reads what was granted. The crawl's mirrors never ask: they only read
+what macOS holds, and a source nobody was asked about reads as
+`needs_permission` until this probe has run.
+
 The dialog asks for whatever process runs it: from a terminal, the
 terminal; run by launchd through `bite doctor --fix`, the indexer's
 program. A probe launchd ran removes its own one-shot job when it ends,
 since `launchctl submit` would otherwise start it again every ten
-seconds. Neither the indexer nor the crawl worker ever asks: a dialog from
-a background process arrives with no context.
+seconds. Neither the indexer nor the crawl worker ever asks, for Mail or
+for the mirrors' sources: a dialog from a background process arrives with
+no context.
 
 ## Recovery flows
 
