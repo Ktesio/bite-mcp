@@ -1,5 +1,6 @@
 // Mirror crawlers for the native-framework apps (Calendar, Reminders,
-// Contacts) and Notes (through ScriptingBridge, see NotesMirror.swift).
+// Contacts), Notes (through ScriptingBridge, see NotesMirror.swift) and
+// Messages (chat.db, read-only, see MessagesMirror.swift).
 // These sources are already fast — the mirror exists so the unified
 // `search` index is total across apps. Same JSONL batch pipeline as the
 // Mail crawler.
@@ -58,13 +59,16 @@ public enum MirrorOutcome {
     case appNotRunning
     /// The read itself failed, so what was staged is not the whole of it.
     case readFailed
+    /// The store exists but this process may not open it: Full Disk
+    /// Access, which macOS has no dialog for (Messages).
+    case fullDiskAccess
     /// Read and staged: `rows` records, every batch written.
     case synced(rows: Int)
 }
 
 /// The mirrors a crawl pass runs: the keys of the `mirrors` record.
 public enum MirrorSource: String, CaseIterable {
-    case calendar, reminders, contacts, notes
+    case calendar, reminders, contacts, notes, messages
 }
 
 /// What each mirror did in the latest crawl pass, kept in crawl-state.json
@@ -203,6 +207,8 @@ public final class MirrorLog {
             entry["reason"] = "read_failed"
         case .appNotRunning:
             entry["reason"] = "app_not_running"
+        case .fullDiskAccess:
+            entry["reason"] = "full_disk_access"
         case .synced(let rows):
             entry["synced"] = true
             entry["rows"] = rows
@@ -251,6 +257,8 @@ public enum Mirrors {
     /// person; a source already decided is only reported, since macOS
     /// shows no dialog for it. Notes is asked only while it is running
     /// (bite never opens it) and its automation was never asked (-1744).
+    /// Messages is never asked (Full Disk Access has no dialog): its answer
+    /// is whether chat.db can be read now.
     /// Returns whether each mirror may now read its source, keyed by
     /// `MirrorSource`.
     public static func askForAccess() -> [String: Bool] {
@@ -299,6 +307,7 @@ public enum Mirrors {
             MirrorSource.reminders.rawValue: MirrorAccess.reminderGranted(),
             MirrorSource.contacts.rawValue: MirrorAccess.contactsGranted(),
             MirrorSource.notes.rawValue: MailAE.notesAutomationAccess().code == 0,
+            MirrorSource.messages.rawValue: ChatDatabase().isReadable(),
         ]
     }
 

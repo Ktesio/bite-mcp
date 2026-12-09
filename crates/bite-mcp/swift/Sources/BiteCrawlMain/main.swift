@@ -3,7 +3,8 @@
 // Spawned by the Rust control plane (`bite index rebuild`, bulk tools).
 // Modes:
 //   --crawl-worker              30-day Mail window + 10-day backfill + mirrors
-//                               (Calendar, Reminders, Contacts, Notes)
+//                               (Calendar, Reminders, Contacts, Notes,
+//                               Messages)
 //                               (delta window since the last completed crawl
 //                               when fresh; --full forces the full schedule)
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
@@ -220,6 +221,9 @@ case "crawl":
             // in the record, not a failed crawl: only a batch that could not
             // be written is false
             mirrorsOK = Mirrors.notes(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
+            // the same for Messages: no Full Disk Access or a missing
+            // chat.db is its reason, never a failed crawl
+            mirrorsOK = Mirrors.messages(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
         }
         if mirrorsOK {
             // only a genuinely done crawl reports done — never clobber a

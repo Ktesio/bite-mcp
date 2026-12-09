@@ -57,7 +57,8 @@ final class MirrorRecordTests: XCTestCase {
         func entry(_ outcome: MirrorOutcome) -> [String: Any] {
             MirrorLog.entry(atMs: 7, outcome: outcome)
         }
-        for outcome in [MirrorOutcome.pending, .denied, .timedOut, .writeFailed, .readFailed, .appNotRunning] {
+        for outcome in [MirrorOutcome.pending, .denied, .timedOut, .writeFailed, .readFailed, .appNotRunning,
+                        .fullDiskAccess] {
             let made = entry(outcome)
             assertEntryKeys(made)
             XCTAssertEqual(made["synced"] as? Bool, false)
@@ -71,6 +72,7 @@ final class MirrorRecordTests: XCTestCase {
         XCTAssertEqual(entry(.writeFailed)["reason"] as? String, "write_failed")
         XCTAssertEqual(entry(.readFailed)["reason"] as? String, "read_failed")
         XCTAssertEqual(entry(.appNotRunning)["reason"] as? String, "app_not_running")
+        XCTAssertEqual(entry(.fullDiskAccess)["reason"] as? String, "full_disk_access")
         // the watermark is whatever the log hands the entry
         XCTAssertEqual(MirrorLog.entry(atMs: 7, outcome: .readFailed, watermarkMs: 5)["watermark_ms"] as? Int64, 5)
 
@@ -91,8 +93,8 @@ final class MirrorRecordTests: XCTestCase {
         let record = try record()
         XCTAssertEqual(record["job_id"] as? String, "crawl-1")
         let sources = Set(record.keys).subtracting(["job_id"])
-        XCTAssertEqual(sources, ["calendar", "reminders", "contacts", "notes"])
-        XCTAssertEqual(MirrorLog.sources, [.calendar, .reminders, .contacts, .notes])
+        XCTAssertEqual(sources, ["calendar", "reminders", "contacts", "notes", "messages"])
+        XCTAssertEqual(MirrorLog.sources, [.calendar, .reminders, .contacts, .notes, .messages])
         for source in MirrorLog.sources {
             let entry = try entry(source)
             assertEntryKeys(entry)
