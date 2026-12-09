@@ -249,6 +249,14 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
   the dialog and the next check carries on; `bite doctor` exits 2 until
   then. Full Disk Access cannot be asked for at all: it is added by hand
   in Settings.
+- **Messages are read as they arrive, not kept in step.** After the first
+  pass the Messages mirror reads only what is new (by ROWID, and by date).
+  A message deleted or unsent in Messages after it was indexed stays in
+  the index until `bite index forget --app messages` or a full rebuild
+  from an empty index (`bite index wipe --yes`, then `bite index rebuild
+  --full`); edits are not re-read. `bite index forget` also keeps later
+  crawls from reading Messages again until `bite index unforget --app
+  messages --yes`.
 - **`indexer`** says whether the indexer is installed and its daemon
   alive, what it is doing (`idle`, `running`, `blocked` or `backoff`; with
   no daemon, the login item's own word) and, under `next`, what it does

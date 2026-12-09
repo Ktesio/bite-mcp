@@ -219,11 +219,15 @@ case "crawl":
             mirrorsOK = Mirrors.contacts(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
             // a closed Notes or a refused permission is the mirror's reason
             // in the record, not a failed crawl: only a batch that could not
-            // be written is false
-            mirrorsOK = Mirrors.notes(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
+            // be written is false. A full crawl (`--full`, which `bite
+            // index rebuild --full` passes) reads every note and every
+            // message, whatever the watermark and the cursor say.
+            mirrorsOK = Mirrors.notes(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress,
+                                      full: fullCrawl) && mirrorsOK
             // the same for Messages: no Full Disk Access or a missing
             // chat.db is its reason, never a failed crawl
-            mirrorsOK = Mirrors.messages(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
+            mirrorsOK = Mirrors.messages(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress,
+                                         full: fullCrawl) && mirrorsOK
         }
         if mirrorsOK {
             // only a genuinely done crawl reports done — never clobber a

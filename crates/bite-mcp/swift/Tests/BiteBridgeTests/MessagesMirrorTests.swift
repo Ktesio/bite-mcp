@@ -69,11 +69,17 @@ final class MessagesMirrorTests: XCTestCase {
         var guid: String?
         var text: String?
         var body: Data?
-        var handle: Int64
-        var date: Int64
+        /// nil is a NULL handle_id
+        var handle: Int64?
+        /// nil is a NULL date
+        var date: Int64?
         var fromMe: Bool
         var service: String
         var chat: Int64?
+        /// more chats the message also sits in
+        var alsoIn: [Int64] = []
+        var associatedType: Int64 = 0
+        var itemType: Int64 = 0
     }
 
     /// The fixture's messages: two in a named group, one recovered from its
@@ -103,19 +109,23 @@ final class MessagesMirrorTests: XCTestCase {
         sqlite3_free(err)
     }
 
-    /// A chat.db with the columns of Apple's schema the reader uses.
+    /// A chat.db with the columns of Apple's schema the reader uses, in WAL
+    /// mode as the real one is (its -wal and -shm stay beside it after
+    /// this writer closes, as macOS's SQLite keeps them).
     private func makeFixture(_ rows: [Row]) throws {
         try FileManager.default.createDirectory(at: messagesDir, withIntermediateDirectories: true)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
         defer { sqlite3_close_v2(db) }
+        exec(db, "PRAGMA journal_mode=WAL")
         exec(db, """
             CREATE TABLE handle (ROWID INTEGER PRIMARY KEY AUTOINCREMENT UNIQUE, id TEXT NOT NULL, service TEXT);
             CREATE TABLE chat (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL,
                                chat_identifier TEXT, service_name TEXT, display_name TEXT);
             CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, text TEXT,
                                   handle_id INTEGER DEFAULT 0, service TEXT, date INTEGER, is_from_me INTEGER DEFAULT 0,
-                                  attributedBody BLOB);
+                                  attributedBody BLOB, associated_message_type INTEGER DEFAULT 0,
+                                  item_type INTEGER DEFAULT 0);
             CREATE TABLE chat_message_join (chat_id INTEGER REFERENCES chat (ROWID) ON DELETE CASCADE,
                                             message_id INTEGER REFERENCES message (ROWID) ON DELETE CASCADE,
                                             message_date INTEGER DEFAULT 0, PRIMARY KEY (chat_id, message_id));
@@ -134,8 +144,9 @@ final class MessagesMirrorTests: XCTestCase {
     private func insert(_ rows: [Row], into db: OpaquePointer?) throws {
         var stmt: OpaquePointer?
         XCTAssertEqual(sqlite3_prepare_v2(db, """
-            INSERT INTO message (ROWID, guid, text, attributedBody, handle_id, date, is_from_me, service)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO message (ROWID, guid, text, attributedBody, handle_id, date, is_from_me, service,
+                                 associated_message_type, item_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, -1, &stmt, nil), SQLITE_OK)
         defer { sqlite3_finalize(stmt) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -149,13 +160,16 @@ final class MessagesMirrorTests: XCTestCase {
             } else {
                 sqlite3_bind_null(stmt, 4)
             }
-            sqlite3_bind_int64(stmt, 5, row.handle)
-            sqlite3_bind_int64(stmt, 6, row.date)
+            if let handle = row.handle { sqlite3_bind_int64(stmt, 5, handle) } else { sqlite3_bind_null(stmt, 5) }
+            if let date = row.date { sqlite3_bind_int64(stmt, 6, date) } else { sqlite3_bind_null(stmt, 6) }
             sqlite3_bind_int64(stmt, 7, row.fromMe ? 1 : 0)
             sqlite3_bind_text(stmt, 8, row.service, -1, transient)
+            sqlite3_bind_int64(stmt, 9, row.associatedType)
+            sqlite3_bind_int64(stmt, 10, row.itemType)
             XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
-            if let chat = row.chat {
-                exec(db, "INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (\(chat), \(row.rowID), \(row.date))")
+            // the higher chat first: the reader must pick the lowest itself
+            for chat in ([row.chat].compactMap { $0 } + row.alsoIn).sorted(by: >) {
+                exec(db, "INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (\(chat), \(row.rowID), \(row.date ?? 0))")
             }
         }
     }
@@ -229,8 +243,8 @@ final class MessagesMirrorTests: XCTestCase {
         XCTAssertEqual(db.rowsRead, 6)
         XCTAssertEqual(db.skipped, 2)
         XCTAssertEqual(Set(records.compactMap { $0["app"] as? String }), ["messages"])
-        // date order: the seconds-dated one first
-        XCTAssertEqual(records.compactMap { $0["id"] as? String }, ["G-5", "G-1", "G-2", "G-3"])
+        // ROWID order, whatever the dates
+        XCTAssertEqual(records.compactMap { $0["id"] as? String }, ["G-1", "G-2", "G-3", "G-5"])
         let byID = Dictionary(uniqueKeysWithValues: records.map { ($0["id"] as? String ?? "", $0) })
 
         let first = try XCTUnwrap(byID["G-1"])
@@ -262,6 +276,70 @@ final class MessagesMirrorTests: XCTestCase {
         XCTAssertEqual(entry["synced"] as? Bool, true)
         XCTAssertEqual(entry["rows"] as? Int, 4)
         XCTAssertEqual(entry["watermark_ms"] as? Int64, Self.t0)
+        XCTAssertEqual(entry["cursor"] as? Int64, 6, "the highest ROWID read, skipped rows included")
+    }
+
+    /// M8 (dec-kkhr7f): a message in two chats takes the lowest chat id; a
+    /// message received in a group with no handle (0 or NULL) has no
+    /// sender and is still staged; a NULL date is staged with no date.
+    func testChatsHandlesAndDatesAtTheirEdges() throws {
+        try makeFixture([
+            Row(rowID: 1, guid: "two-chats", text: "in both", body: nil, handle: 1,
+                date: Self.ns(Self.t0), fromMe: false, service: "iMessage", chat: 2, alsoIn: [1]),
+            Row(rowID: 2, guid: "no-handle-0", text: "from someone", body: nil, handle: 0,
+                date: Self.ns(Self.t0), fromMe: false, service: "iMessage", chat: 1),
+            Row(rowID: 3, guid: "no-handle-null", text: "from someone else", body: nil, handle: nil,
+                date: Self.ns(Self.t0), fromMe: false, service: "iMessage", chat: 1),
+            Row(rowID: 4, guid: "no-date", text: "undated", body: nil, handle: 1,
+                date: nil, fromMe: false, service: "iMessage", chat: 1),
+        ])
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertTrue(runMessages(try reader()))
+        let byID = Dictionary(uniqueKeysWithValues: try staged().map { ($0["id"] as? String ?? "", $0) })
+        XCTAssertEqual(Set(byID.keys), ["two-chats", "no-handle-0", "no-handle-null", "no-date"])
+
+        XCTAssertEqual(byID["two-chats"]?["container"] as? String, "chat100", "the lowest chat id")
+        XCTAssertEqual(byID["two-chats"]?["title"] as? String, "Family")
+        for id in ["no-handle-0", "no-handle-null"] {
+            let record = try XCTUnwrap(byID[id])
+            XCTAssertNil(record["participants"] as? String, id)
+            XCTAssertEqual(record["container"] as? String, "chat100", id)
+            XCTAssertTrue((record["props"] as? String ?? "").contains("\"is_from_me\":false"), id)
+        }
+        let undated = try XCTUnwrap(byID["no-date"])
+        XCTAssertNil(undated["start_ms"] as? Int64, "a NULL date is no date, not 2001-01-01")
+        XCTAssertNil(undated["updated_ms"] as? Int64)
+        XCTAssertEqual(try entry(.messages)["rows"] as? Int, 4)
+
+        // with a cutoff, a NULL date reads as 0: never after it
+        let dated = try ChatDatabase().messages(afterMs: Self.t0 - Self.day).map(\.guid)
+        XCTAssertEqual(Set(dated), ["two-chats", "no-handle-0", "no-handle-null"])
+    }
+
+    /// M7: tapbacks and other reactions (`associated_message_type` 2000 to
+    /// 3007) are not messages, nor a row of another item_type with no text.
+    func testReactionsAndEventsAreNotMessages() throws {
+        try makeFixture([
+            Row(rowID: 1, guid: "real", text: "Dinner at 7?", body: nil, handle: 1,
+                date: Self.ns(Self.t0), fromMe: false, service: "iMessage", chat: 1),
+            Row(rowID: 2, guid: "liked", text: "Liked \u{201C}Dinner at 7?\u{201D}", body: nil, handle: 1,
+                date: Self.ns(Self.t0 + 1), fromMe: false, service: "iMessage", chat: 1, associatedType: 2000),
+            Row(rowID: 3, guid: "laughed", text: "Laughed at \u{201C}Dinner at 7?\u{201D}", body: nil, handle: 1,
+                date: Self.ns(Self.t0 + 2), fromMe: true, service: "iMessage", chat: 1, associatedType: 2003),
+            Row(rowID: 4, guid: "unliked", text: "Removed a like", body: nil, handle: 1,
+                date: Self.ns(Self.t0 + 3), fromMe: false, service: "iMessage", chat: 1, associatedType: 3001),
+            Row(rowID: 5, guid: "sticker", text: "\u{FFFC}", body: nil, handle: 1,
+                date: Self.ns(Self.t0 + 4), fromMe: false, service: "iMessage", chat: 1, associatedType: 3007),
+            Row(rowID: 6, guid: "joined", text: nil, body: Self.attributedBody("someone joined"), handle: 1,
+                date: Self.ns(Self.t0 + 5), fromMe: false, service: "iMessage", chat: 1, itemType: 1),
+            Row(rowID: 7, guid: "reply", text: "Yes!", body: nil, handle: 1,
+                date: Self.ns(Self.t0 + 6), fromMe: false, service: "iMessage", chat: 1, associatedType: 0),
+        ])
+        let reads = Reads()
+        let db = try reader(counting: reads)
+        let got = try db.messages(afterMs: nil).map(\.guid)
+        XCTAssertEqual(got, ["real", "reply"])
+        XCTAssertEqual(reads.rowIDs, [1, 7], "left out by the query, not read and dropped")
     }
 
     /// The path comes from HOME, and from nothing else.
@@ -361,12 +439,17 @@ final class MessagesMirrorTests: XCTestCase {
         XCTAssertEqual(state["failures"] as? Int, 0)
     }
 
-    /// A file that is not a database, or one without Apple's tables, is a
-    /// read that failed.
+    /// M1: a file that opens at the file level but is not a database, or
+    /// one without Apple's tables, is a read that failed: the SQLite error
+    /// is never read as a permission.
     func testAnotherSqliteErrorIsReadFailed() throws {
         try FileManager.default.createDirectory(at: messagesDir, withIntermediateDirectories: true)
-        try Data("not a database at all, just some bytes that are long enough".utf8).write(to: dbURL)
+        try Data(String(repeating: "not a database at all, just garbage bytes. ", count: 40).utf8).write(to: dbURL)
         MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertThrowsError(try ChatDatabase().messages(afterMs: nil)) { error in
+            XCTAssertEqual(error as? MessagesReadError, .sqlite(SQLITE_NOTADB))
+        }
+        XCTAssertFalse(ChatDatabase().isReadable())
         XCTAssertTrue(runMessages(try reader()))
         XCTAssertEqual(try entry(.messages)["reason"] as? String, "read_failed")
 
@@ -389,25 +472,83 @@ final class MessagesMirrorTests: XCTestCase {
 
     // ── read-only ──
 
-    /// dec-bmva90: the reader opens chat.db read-only: its bytes and its
-    /// modification time are the same after a run, and no -wal, -shm or
-    /// -journal file appears beside it.
+    private func listing() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: messagesDir.path).sorted()
+    }
+
+    private func mtime() throws -> Date {
+        try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: dbURL.path)[.modificationDate] as? Date)
+    }
+
+    /// dec-bmva90, M2: the reader opens the WAL chat.db read-only: the main
+    /// file's bytes and modification time are the same after a run, and no
+    /// file appears beside it (the -wal and -shm macOS keeps are the only
+    /// ones there, before and after).
     func testTheReaderNeverWritesTheDatabase() throws {
         try makeFixture(fixtureRows())
         let before = try Data(contentsOf: dbURL)
-        let mtime = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: dbURL.path)[.modificationDate] as? Date)
-        let listing = try FileManager.default.contentsOfDirectory(atPath: messagesDir.path)
-        XCTAssertEqual(listing, ["chat.db"])
+        let stamp = try mtime()
+        let files = try listing()
+        XCTAssertEqual(files, ["chat.db", "chat.db-shm", "chat.db-wal"], "a WAL fixture, as the real store")
 
         MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
         XCTAssertTrue(runMessages(try reader()))
+        XCTAssertEqual(try entry(.messages)["rows"] as? Int, 4)
         XCTAssertTrue(ChatDatabase().isReadable())
         _ = try ChatDatabase().messages(afterMs: Self.t0 - 2 * Self.day - 1)
 
         XCTAssertEqual(try Data(contentsOf: dbURL), before)
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: dbURL.path)[.modificationDate] as? Date, mtime)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: messagesDir.path), ["chat.db"],
-                       "no -wal, -shm or -journal")
+        XCTAssertEqual(try mtime(), stamp)
+        XCTAssertEqual(try listing(), files, "no -journal or other file")
+    }
+
+    /// M2: with Messages' own connection open (a writer holding the -wal
+    /// and -shm, rows still only in the -wal), the reader sees every row,
+    /// writes nothing and checkpoints nothing into the main file.
+    func testTheReaderWorksBesideAnOpenWriter() throws {
+        try makeFixture(fixtureRows())
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &writer, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close_v2(writer) }
+        exec(writer, "PRAGMA wal_autocheckpoint=0")
+        try insert([Row(rowID: 7, guid: "G-7", text: "only in the wal", body: nil, handle: 1,
+                        date: Self.ns(Self.t0), fromMe: false, service: "iMessage", chat: 1)], into: writer)
+        let before = try Data(contentsOf: dbURL)
+        let stamp = try mtime()
+        let files = try listing()
+        XCTAssertEqual(files, ["chat.db", "chat.db-shm", "chat.db-wal"])
+
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertTrue(runMessages(try reader()))
+        XCTAssertEqual(try staged().compactMap { $0["id"] as? String }, ["G-1", "G-2", "G-3", "G-5", "G-7"])
+        XCTAssertTrue(ChatDatabase().isReadable())
+
+        XCTAssertEqual(try Data(contentsOf: dbURL), before, "nothing checkpointed into the main file")
+        XCTAssertEqual(try mtime(), stamp)
+        XCTAssertEqual(try listing(), files)
+    }
+
+    /// M2, M1, seen by experiment with macOS's SQLite (3.54): a WAL
+    /// database with no -wal or -shm beside it opens read-only, then its
+    /// first read says CANTOPEN (errno ENOENT: the -shm a read-only
+    /// connection may not create). That is `read_failed`, retried once, and
+    /// never `full_disk_access`; no file is created.
+    func testAWalDatabaseWithNoWalOrShmIsReadFailedNotFullDiskAccess() throws {
+        try makeFixture(fixtureRows())
+        try FileManager.default.removeItem(at: messagesDir.appendingPathComponent("chat.db-wal"))
+        try FileManager.default.removeItem(at: messagesDir.appendingPathComponent("chat.db-shm"))
+        XCTAssertEqual(try listing(), ["chat.db"])
+        let before = try Data(contentsOf: dbURL)
+
+        XCTAssertThrowsError(try ChatDatabase().messages(afterMs: nil)) { error in
+            XCTAssertEqual(error as? MessagesReadError, .sqlite(SQLITE_CANTOPEN))
+        }
+        XCTAssertFalse(ChatDatabase().isReadable())
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertTrue(runMessages(try reader()))
+        XCTAssertEqual(try entry(.messages)["reason"] as? String, "read_failed")
+        XCTAssertEqual(try listing(), ["chat.db"], "nothing created")
+        XCTAssertEqual(try Data(contentsOf: dbURL), before)
     }
 
     /// The reader hands its rows over in pages, in date order, and every
@@ -422,12 +563,153 @@ final class MessagesMirrorTests: XCTestCase {
         try makeFixture(rows)
         var pages: [Int] = []
         var guids: [String] = []
-        try ChatDatabase().forEachPage(afterMs: nil) { page in
+        var lastRowIDs: [Int64] = []
+        try ChatDatabase().forEachPage(afterMs: nil, afterRowID: nil) { page, lastRowID in
             pages.append(page.count)
             guids += page.map(\.guid)
+            lastRowIDs.append(lastRowID)
         }
         XCTAssertEqual(pages, [ChatDatabase.pageSize, 7])
         XCTAssertEqual(guids, rows.map { $0.guid! })
+        XCTAssertEqual(lastRowIDs, [Int64(ChatDatabase.pageSize), Int64(count)])
+    }
+
+    // ── the ROWID cursor (M3, M4) ──
+
+    /// M3: a message that arrives late (iCloud backfill, a new Mac, an
+    /// offline iPhone) carries an old date and a new ROWID: the second pass
+    /// reads it through the cursor, though its date is long before the
+    /// watermark.
+    func testALateArrivingMessageIsReadThroughTheCursor() throws {
+        try makeFixture(fixtureRows())
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertTrue(runMessages(try reader()))
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 6)
+
+        try append([
+            Row(rowID: 7, guid: "G-late", text: "sent a month ago", body: nil, handle: 1,
+                date: Self.ns(Self.t0 - 30 * Self.day), fromMe: false, service: "iMessage", chat: 1),
+        ])
+        MirrorLog.shared.reset()
+        MirrorLog.shared.begin(jobID: "crawl-2", atMs: Self.t0 + Self.day)
+        try FileManager.default.removeItem(at: staging)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let reads = Reads()
+        XCTAssertTrue(runMessages(try reader(counting: reads)))
+        XCTAssertEqual(reads.rowIDs, [7])
+        XCTAssertEqual(try staged().compactMap { $0["id"] as? String }, ["G-late"])
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 7)
+        XCTAssertEqual(try entry(.messages)["watermark_ms"] as? Int64, Self.t0 + Self.day)
+    }
+
+    /// The source in a wrapper that says when its read has ended, even one
+    /// that outlived the mirror's deadline.
+    final class Finished: MessagesSource {
+        let inner: ChatDatabase
+        let done = DispatchSemaphore(value: 0)
+        init(_ inner: ChatDatabase) { self.inner = inner }
+        func forEachPage(afterMs: Int64?, afterRowID: Int64?,
+                         _ body: ([MessageItem], Int64) throws -> Void) throws {
+            defer { done.signal() }
+            try inner.forEachPage(afterMs: afterMs, afterRowID: afterRowID, body)
+        }
+    }
+
+    /// M4: a first pass that times out after two pages records the cursor
+    /// of the last page it staged, stages nothing after the timeout (the
+    /// batch counter does not move again), and the next pass reads only the
+    /// rows after the cursor.
+    func testATimedOutPassResumesAfterItsCursor() throws {
+        let rows = (1...8).map { i in
+            Row(rowID: Int64(i), guid: "R-\(i)", text: "message \(i)", body: nil, handle: 1,
+                date: Self.ns(Self.t0 - Self.day + Int64(i) * 1000), fromMe: false, service: "iMessage", chat: 1)
+        }
+        try makeFixture(rows)
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+
+        // the read stalls on the first row of the third page, past the deadline
+        let gate = DispatchSemaphore(value: 0)
+        let db = try reader()
+        db.rowsPerPage = 3
+        db.onRowRead = { rowID, _ in if rowID == 7 { gate.wait() } }
+        let source = Finished(db)
+        let seq = SeqCounter()
+        XCTAssertTrue(Mirrors.messages(staging: staging, jobID: "crawl-1", seq: seq, progress: progress,
+                                       source: source, deadline: 0.5))
+        XCTAssertEqual(try entry(.messages)["reason"] as? String, "timeout")
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 6, "advanced by a timed-out pass")
+        XCTAssertTrue(try entry(.messages)["watermark_ms"] is NSNull, "the watermark is not")
+        let seqAtTimeout = seq.value
+        XCTAssertEqual(try staged().compactMap { $0["id"] as? String }, (1...6).map { "R-\($0)" })
+
+        // the stalled read goes on and ends; it stages nothing more
+        gate.signal()
+        XCTAssertEqual(source.done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(seq.value, seqAtTimeout, "the counter did not move after the timeout")
+        XCTAssertEqual(try staged().count, 6, "no batch after the mirror returned timeout")
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 6)
+
+        // the next pass resumes after the cursor
+        MirrorLog.shared.begin(jobID: "crawl-2", atMs: Self.t0 + Self.day)
+        let reads = Reads()
+        let next = try reader(counting: reads)
+        next.rowsPerPage = 3
+        XCTAssertTrue(runMessages(next))
+        XCTAssertEqual(reads.rowIDs, [7, 8])
+        XCTAssertEqual(try entry(.messages)["synced"] as? Bool, true)
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 8)
+        XCTAssertEqual(Mirrors.messagesDeadlineSeconds, 1800)
+    }
+
+    /// What a pass reads: everything when full, when there is no cursor, or
+    /// (for the dates) when the watermark is ahead of the clock (N2).
+    func testWhatAPassReads() {
+        let now: Int64 = 10_000_000
+        let o = NotesDelta.overlapMs
+        let table: [(watermark: Int64?, cursor: Int64?, full: Bool, afterMs: Int64?, afterRowID: Int64?)] = [
+            (nil, nil, false, nil, nil),
+            (now - 1000, nil, false, nil, nil),
+            (now - 1000, 42, false, now - 1000 - o, 42),
+            (nil, 42, false, nil, 42),
+            (now + 1, 42, false, nil, 42),
+            (now - 1000, 42, true, nil, nil),
+            (nil, 42, true, nil, nil),
+        ]
+        for row in table {
+            let plan = MessagesDelta.plan(watermarkMs: row.watermark, cursor: row.cursor, full: row.full, nowMs: now)
+            XCTAssertEqual(plan.afterMs, row.afterMs, "\(row)")
+            XCTAssertEqual(plan.afterRowID, row.afterRowID, "\(row)")
+        }
+    }
+
+    /// N1: a full crawl reads every message whatever the watermark and the
+    /// cursor the log holds.
+    func testAFullCrawlReadsEveryMessage() throws {
+        try makeFixture(fixtureRows())
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertTrue(runMessages(try reader()))
+        MirrorLog.shared.begin(jobID: "crawl-2", atMs: Self.t0 + Self.day)
+        XCTAssertEqual(MirrorLog.shared.messagesCursor(), 6)
+
+        let incremental = Reads()
+        XCTAssertTrue(runMessages(try reader(counting: incremental)))
+        XCTAssertEqual(incremental.rowIDs, [])
+
+        let full = Reads()
+        XCTAssertTrue(Mirrors.messages(staging: staging, jobID: "crawl-2", seq: SeqCounter(), progress: progress,
+                                       source: try reader(counting: full), full: true))
+        XCTAssertEqual(full.rowIDs, [1, 2, 3, 4, 5, 6])
+        XCTAssertEqual(try entry(.messages)["rows"] as? Int, 4)
+    }
+
+    /// A cursor past the store's last ROWID (chat.db replaced, its ROWIDs
+    /// begun again) reads everything.
+    func testACursorPastTheLastRowReadsEverything() throws {
+        try makeFixture(fixtureRows())
+        let reads = Reads()
+        let got = try reader(counting: reads).messages(afterMs: Self.t0, afterRowID: 1_000)
+        XCTAssertEqual(reads.rowIDs, [1, 2, 3, 4, 5, 6])
+        XCTAssertEqual(got.count, 4)
     }
 
     // ── the watermark (int-zaz9hs#ac5, dec-agt5y6) ──
@@ -508,22 +790,33 @@ final class MessagesMirrorTests: XCTestCase {
         XCTAssertEqual(MirrorLog.shared.watermark(for: .messages), 1_000)
     }
 
-    /// The Messages entry has the five keys of every mirror entry.
+    /// The Messages entry has the five keys of every mirror entry, and
+    /// `cursor` (M3): null until a page was staged, then carried.
     func testTheMessagesEntryHasTheShapeOfEveryEntry() throws {
         let keys: Set<String> = ["synced", "reason", "at_ms", "rows", "watermark_ms"]
         MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
         progress("running", 0, 0)
-        XCTAssertEqual(Set(try entry(.messages).keys), keys)
+        XCTAssertEqual(Set(try entry(.messages).keys), keys.union(["cursor"]))
+        XCTAssertTrue(try entry(.messages)["cursor"] is NSNull)
+        XCTAssertEqual(Set(try entry(.notes).keys), keys, "only Messages has a cursor")
         XCTAssertEqual(try entry(.messages)["reason"] as? String, "pending")
         try makeFixture(fixtureRows())
         XCTAssertTrue(runMessages(try reader()))
         let synced = try entry(.messages)
-        XCTAssertEqual(Set(synced.keys), keys)
+        XCTAssertEqual(Set(synced.keys), keys.union(["cursor"]))
         XCTAssertTrue(synced["reason"] is NSNull)
         XCTAssertNotNil(synced["at_ms"] as? Int64)
         let refused = MirrorLog.entry(atMs: 9, outcome: .fullDiskAccess)
         XCTAssertEqual(Set(refused.keys), keys)
         XCTAssertEqual(refused["reason"] as? String, "full_disk_access")
+        // carried across a pending and a pass that did not sync
+        MirrorLog.shared.reset()
+        MirrorLog.shared.begin(jobID: "crawl-2", atMs: Self.t0 + 1)
+        progress("running", 0, 0)
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 6)
+        MirrorLog.shared.set(.messages, atMs: Self.t0 + 2, outcome: .fullDiskAccess)
+        progress("running", 0, 0)
+        XCTAssertEqual(try entry(.messages)["cursor"] as? Int64, 6)
     }
 
     /// A long message is cut, and the record's content is the text alone.
@@ -557,9 +850,22 @@ final class MessagesMirrorTests: XCTestCase {
         for banned in ["askUserIfNeeded", "AskingUser", "askForAccess", "AEDeterminePermissionToAutomateTarget",
                        "determinePermission(", "requestAccess", "requestFullAccess", "Process(", "NSTask",
                        "posix_spawn", "popen", "system(", "execv", "/usr/bin/sqlite3", "NSWorkspace", "openURL",
-                       "SQLITE_OPEN_READWRITE", "SQLITE_OPEN_CREATE", "INSERT ", "UPDATE ", "DELETE ", "PRAGMA"] {
+                       "SQLITE_OPEN_READWRITE", "SQLITE_OPEN_CREATE", "INSERT ", "UPDATE ", "DELETE ", "PRAGMA",
+                       "sqlite3_open(", "sqlite3_open16", "sqlite3_exec", "ATTACH", "VACUUM", "sqlite3_wal_checkpoint",
+                       "REPLACE ", "CREATE ", "DROP ", "O_RDWR", "O_WRONLY", "O_CREAT", "O_TRUNC"] {
             XCTAssertFalse(code.contains(banned), banned)
         }
+        // no pragma of any case, and no write statement whatever its case
+        let writes = try NSRegularExpression(
+            pattern: "(?i)\\b(pragma|attach|vacuum|insert|update|delete|replace|create|drop|alter)\\s",
+            options: [])
+        let sqlStrings = code.components(separatedBy: "\"\"\"").enumerated()
+            .filter { $0.offset % 2 == 1 }.map(\.element).joined(separator: "\n")
+        XCTAssertEqual(writes.numberOfMatches(in: sqlStrings, range: NSRange(sqlStrings.startIndex..., in: sqlStrings)), 0,
+                       sqlStrings)
+        // the file-level open is read-only, and is the only one
+        XCTAssertEqual(code.components(separatedBy: "Darwin.open(").count - 1, 1)
+        XCTAssertTrue(code.contains("Darwin.open(path, O_RDONLY | O_CLOEXEC)"))
         let asking = try NSRegularExpression(pattern: "request\\w*Access\\w*|[A-Za-z_]*(Ask|[Pp]rompt)[A-Za-z_]*\\s*\\(")
         XCTAssertEqual(asking.numberOfMatches(in: code, range: NSRange(code.startIndex..., in: code)), 0)
         XCTAssertEqual(code.components(separatedBy: "sqlite3_open_v2(").count - 1, 1, "one open")

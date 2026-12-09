@@ -97,7 +97,13 @@ final class MirrorRecordTests: XCTestCase {
         XCTAssertEqual(MirrorLog.sources, [.calendar, .reminders, .contacts, .notes, .messages])
         for source in MirrorLog.sources {
             let entry = try entry(source)
-            assertEntryKeys(entry)
+            if source == .messages {
+                // Messages alone carries its ROWID cursor beside the five keys
+                XCTAssertEqual(Set(entry.keys), ["synced", "reason", "at_ms", "rows", "watermark_ms", "cursor"])
+                XCTAssertTrue(entry["cursor"] is NSNull, "no page staged yet")
+            } else {
+                assertEntryKeys(entry)
+            }
             XCTAssertEqual(entry["synced"] as? Bool, false, "\(source)")
             XCTAssertEqual(entry["reason"] as? String, "pending", "\(source)")
             XCTAssertEqual(entry["at_ms"] as? Int64, 1_000, "\(source)")

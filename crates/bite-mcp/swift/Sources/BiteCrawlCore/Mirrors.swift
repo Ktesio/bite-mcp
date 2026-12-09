@@ -41,6 +41,55 @@ public final class SeqCounter {
     public init(_ v: Int = 0) { value = v }
 }
 
+/// One mirror's run as its deadline sees it. `withDeadline` cannot cancel a
+/// body that outlives it: the body keeps running on its queue while the
+/// worker goes on to the next mirror, which stages through the same
+/// `SeqCounter`. So the body checks `isStopped` between notes or pages,
+/// and every batch it stages goes through `write`, under the lock `stop`
+/// takes: once `Mirrors.run` has stopped the run (at the deadline, or when
+/// the body returned) no batch is staged and the counter never moves again.
+public final class MirrorRun {
+    private let lock = NSLock()
+    private var stopped = false
+    private var resumeAt: Int64?
+
+    public init() {}
+
+    /// Whether the run was stopped: the body ends at its next check.
+    public var isStopped: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopped
+    }
+
+    /// Stop the run. Waits for a batch being written to land, so nothing is
+    /// written after this returns.
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
+    }
+
+    /// Stage one batch unless the run was stopped: true written, false the
+    /// write failed, nil stopped (nothing written, the counter untouched).
+    func write(_ records: [CrawlRecord], staging: URL, jobID: String, seq: SeqCounter) -> Bool? {
+        lock.lock(); defer { lock.unlock() }
+        if stopped { return nil }
+        return Mirrors.write(records, staging: staging, jobID: jobID, seq: seq)
+    }
+
+    /// Where a later pass may resume: set after a page is wholly staged,
+    /// and never once the run was stopped.
+    func advance(cursor: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        if !stopped { resumeAt = max(resumeAt ?? cursor, cursor) }
+    }
+
+    /// The highest cursor a wholly staged page reached in this run.
+    public var cursor: Int64? {
+        lock.lock(); defer { lock.unlock() }
+        return resumeAt
+    }
+}
+
 /// How a mirror's run in a pass went, or that it has not run. One case
 /// per way it can go, so `bite index status` can say what is missing
 /// without guessing.
@@ -76,7 +125,11 @@ public enum MirrorSource: String, CaseIterable {
 /// watermark_ms}}`. `watermark_ms` is the start of the last pass in which
 /// the mirror synced (dec-agt5y6): set when it ends synced, carried
 /// unchanged across the `pending` of a later pass and across a pass in
-/// which it did not sync, so a failed pass skips nothing.
+/// which it did not sync, so a failed pass skips nothing. The `messages`
+/// entry also has `cursor`, the highest chat.db ROWID read and staged
+/// through (null until a page was): carried like `watermark_ms`, but
+/// advanced by any pass that staged a whole page, a timed-out one
+/// included, so a long first read resumes where it stopped.
 /// A crawl pass begins with every mirror `pending` and a mirror overwrites
 /// its own entry when its run has ended, so a pass that has not reached the
 /// mirrors is seen for what it is. Every state write carries the record,
@@ -106,19 +159,22 @@ public final class MirrorLog {
         for source in MirrorLog.sources {
             if let mark = MirrorLog.watermark(in: previous, for: source) { watermarks[source] = mark }
         }
-        record = MirrorLog.passBeginning(jobID: jobID, atMs: atMs, watermarks: watermarks)
+        record = MirrorLog.passBeginning(jobID: jobID, atMs: atMs, watermarks: watermarks,
+                                         cursor: MirrorLog.cursor(in: previous))
         passStartMs = atMs
     }
 
     /// How one mirror's run went. Synced, its watermark becomes the start
-    /// of the pass; otherwise it keeps the one its entry had.
-    public func set(_ source: MirrorSource, atMs: Int64, outcome: MirrorOutcome) {
+    /// of the pass; otherwise it keeps the one its entry had. `cursor`
+    /// (Messages only) replaces the entry's when the run staged a page,
+    /// whatever the outcome; nil keeps the one it had.
+    public func set(_ source: MirrorSource, atMs: Int64, outcome: MirrorOutcome, cursor: Int64? = nil) {
         lock.lock(); defer { lock.unlock() }
         // A mirror that reports before any pass began here (which the
         // worker never lets happen) gets a record of a pass that is not
         // named, not a graft onto the one the state file holds: that one
         // describes another pass.
-        var current = record ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs, watermarks: [:])
+        var current = record ?? MirrorLog.passBeginning(jobID: NSNull(), atMs: atMs, watermarks: [:], cursor: nil)
         if passStartMs == nil { passStartMs = atMs }
         let watermark: Int64?
         if case .synced = outcome {
@@ -126,8 +182,20 @@ public final class MirrorLog {
         } else {
             watermark = MirrorLog.watermark(in: current, for: source)
         }
-        current[source.rawValue] = MirrorLog.entry(atMs: atMs, outcome: outcome, watermarkMs: watermark)
+        var entry = MirrorLog.entry(atMs: atMs, outcome: outcome, watermarkMs: watermark)
+        if source == .messages {
+            let kept = cursor ?? MirrorLog.cursor(in: current)
+            entry["cursor"] = kept.map { $0 as Any } ?? NSNull()
+        }
+        current[source.rawValue] = entry
         record = current
+    }
+
+    /// The Messages mirror's `cursor` now: the highest ROWID read and
+    /// staged through, or nil when no page was. Read like `watermark(for:)`.
+    public func messagesCursor() -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        return MirrorLog.cursor(in: record ?? MirrorLog.existing(at: MailCrawler.statePath()))
     }
 
     /// The watermark `source` carries now: the start of the last pass in
@@ -165,7 +233,18 @@ public final class MirrorLog {
     /// is none (or it is not a whole number).
     static func watermark(in record: [String: Any]?, for source: MirrorSource) -> Int64? {
         guard let entry = record?[source.rawValue] as? [String: Any] else { return nil }
-        switch entry["watermark_ms"] {
+        return wholeNumber(entry["watermark_ms"])
+    }
+
+    /// The `cursor` of the `messages` entry in `record`, nil when there is
+    /// none (or it is not a whole number).
+    static func cursor(in record: [String: Any]?) -> Int64? {
+        guard let entry = record?[MirrorSource.messages.rawValue] as? [String: Any] else { return nil }
+        return wholeNumber(entry["cursor"])
+    }
+
+    private static func wholeNumber(_ value: Any?) -> Int64? {
+        switch value {
         case let n as Int64: return n
         case let n as Int: return Int64(n)
         case let n as NSNumber:
@@ -176,11 +255,14 @@ public final class MirrorLog {
     }
 
     /// The record of a pass that begins: every mirror pending, stamped
-    /// `atMs`, with the watermark it had.
-    private static func passBeginning(jobID: Any, atMs: Int64, watermarks: [MirrorSource: Int64]) -> [String: Any] {
+    /// `atMs`, with the watermark it had (and Messages its cursor).
+    private static func passBeginning(jobID: Any, atMs: Int64, watermarks: [MirrorSource: Int64],
+                                      cursor: Int64?) -> [String: Any] {
         var record: [String: Any] = ["job_id": jobID]
         for source in sources {
-            record[source.rawValue] = entry(atMs: atMs, outcome: .pending, watermarkMs: watermarks[source])
+            var e = entry(atMs: atMs, outcome: .pending, watermarkMs: watermarks[source])
+            if source == .messages { e["cursor"] = cursor.map { $0 as Any } ?? NSNull() }
+            record[source.rawValue] = e
         }
         return record
     }
@@ -248,6 +330,20 @@ public enum Mirrors {
     /// How long a mirror may take before it is given up on for this pass.
     static let deadlineSeconds: TimeInterval = 300
 
+    /// The Notes mirror's deadline: 30 minutes, not 300 s. A first pass
+    /// reads every note's body through Apple Events, a few at a time, and a
+    /// library of thousands of notes cannot be read in five minutes; under
+    /// that deadline it timed out and began again from nothing every pass.
+    /// The stop flag (`MirrorRun`) still ends it cleanly at the deadline.
+    public static let notesDeadlineSeconds: TimeInterval = 1800
+
+    /// The Messages mirror's deadline: 30 minutes, not 300 s. A first pass
+    /// over a history of hundreds of thousands of messages (recovering text
+    /// from attributedBody blobs as it goes) can outlast five minutes; it
+    /// stops at the deadline through `MirrorRun`, and its ROWID cursor lets
+    /// the next pass resume after the last page it staged.
+    public static let messagesDeadlineSeconds: TimeInterval = 1800
+
     /// The one place the crawl worker asks macOS for Calendar, Reminders,
     /// Contacts and the automation of Notes, reached only from `bite-crawl --probe-mail --ask`,
     /// which only `bite daemon probe` passes: run by launchd for `bite
@@ -311,7 +407,7 @@ public enum Mirrors {
         ]
     }
 
-    static func nowMs() -> Int64 {
+    public static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
     }
 
@@ -324,8 +420,22 @@ public enum Mirrors {
                     deadline: TimeInterval = deadlineSeconds,
                     progress: @escaping (String, Int, Int) -> Void,
                     body: @escaping () -> MirrorOutcome) -> Bool {
-        let outcome = withDeadline(deadline, body: body) ?? .timedOut
-        MirrorLog.shared.set(source, atMs: nowMs(), outcome: outcome)
+        run(source, deadline: deadline, progress: progress, stoppable: { _ in body() })
+    }
+
+    /// `run` for a body that stages through a `MirrorRun`: once the
+    /// deadline passes (or the body returns) the run is stopped, so a body
+    /// still running writes nothing more and the next mirror has the
+    /// `SeqCounter` to itself. The run's cursor, if a page was staged, is
+    /// recorded whatever the outcome.
+    static func run(_ source: MirrorSource,
+                    deadline: TimeInterval,
+                    progress: @escaping (String, Int, Int) -> Void,
+                    stoppable body: @escaping (MirrorRun) -> MirrorOutcome) -> Bool {
+        let mirrorRun = MirrorRun()
+        let outcome = withDeadline(deadline) { body(mirrorRun) } ?? .timedOut
+        mirrorRun.stop()
+        MirrorLog.shared.set(source, atMs: nowMs(), outcome: outcome, cursor: mirrorRun.cursor)
         // One heartbeat after every mirror, written once the record is
         // set, so the state file says at once how the mirror went: the
         // next mirror may take its whole deadline, and a worker that is

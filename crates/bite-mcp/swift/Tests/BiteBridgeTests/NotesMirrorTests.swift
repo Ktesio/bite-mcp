@@ -35,6 +35,9 @@ final class NotesMirrorTests: XCTestCase {
         var code: Int? = 0
         var failure: Error?
         var list: [Note]
+        /// When set, the read waits for it before answering, and never
+        /// asks `shouldStop`: a read that outlives its deadline.
+        var gate: DispatchSemaphore?
         private(set) var accessChecks = 0
         private(set) var reads = 0
         private(set) var bodyReads = 0
@@ -49,9 +52,10 @@ final class NotesMirrorTests: XCTestCase {
             return code
         }
 
-        func notes(modifiedAfterMs cutoff: Int64?) throws -> [NoteItem] {
+        func notes(modifiedAfterMs cutoff: Int64?, shouldStop: () -> Bool) throws -> [NoteItem] {
             reads += 1
             cutoffs.append(cutoff)
+            gate?.wait()
             if let failure { throw failure }
             return list.compactMap { note in
                 // the real source's rule: the date first, the body only
@@ -164,7 +168,16 @@ final class NotesMirrorTests: XCTestCase {
             ("<style>p { color: red }</style><p>shown</p>", "shown"),
             ("<html><head><title>t</title></head><body><h1>Title</h1>  body\n\n\ttext</body></html>", "Title body text"),
             ("<!-- a comment --><div>after</div>", "after"),
+            // a `>` inside a quoted value or a comment does not end it
+            ("<div><a title=\"a>b\">x</a></div>", "x"),
+            ("<p data-x='1>2'>y</p>", "y"),
+            ("<!-- a>b -->after", "after"),
+            ("<!-- never closed > text", ""),
+            ("<script>var s = \"<b>\"; if (a > b) {}</script><p>shown</p>", "shown"),
+            ("<SCRIPT type=\"x\">hidden</SCRIPT>seen", "seen"),
+            ("<style>a > b { x: 1 }</style>kept", "kept"),
             ("1 < 2", "1 < 2"),
+            ("1 < 2 and 3 > 2", "1 < 2 and 3 > 2"),
             ("", ""),
         ]
         for (html, plain) in table {
@@ -272,6 +285,108 @@ final class NotesMirrorTests: XCTestCase {
         let entry = try entry(.notes)
         XCTAssertEqual(entry["rows"] as? Int, 1, "rows is what this pass staged")
         XCTAssertEqual(entry["watermark_ms"] as? Int64, pass2)
+    }
+
+    /// A watermark ahead of the clock (a pass run under a wrong clock,
+    /// carried across failed passes) is no watermark: the pass reads
+    /// everything instead of nothing while saying synced.
+    func testAWatermarkAheadOfTheClockReadsEverything() {
+        let now: Int64 = 10_000_000
+        let table: [(watermark: Int64?, cutoff: Int64?)] = [
+            (nil, nil),
+            (now, now - NotesDelta.overlapMs),
+            (now - 1, now - 1 - NotesDelta.overlapMs),
+            (now - 86_400_000, now - 86_400_000 - NotesDelta.overlapMs),
+            (now + 1, nil),
+            (now + 86_400_000 * 365, nil),
+            (.max, nil),
+        ]
+        for (watermark, cutoff) in table {
+            XCTAssertEqual(NotesDelta.cutoff(watermarkMs: watermark, nowMs: now), cutoff, "\(String(describing: watermark))")
+        }
+        // through the mirror: a watermark a year ahead reads every note
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        let notes = threeNotes()
+        XCTAssertTrue(Mirrors.notes(staging: staging, jobID: "crawl-1", seq: SeqCounter(), progress: progress,
+                                    source: notes, watermarkMs: Mirrors.nowMs() + 365 * Self.day))
+        XCTAssertEqual(notes.cutoffs, [nil])
+        XCTAssertEqual(try? staged().count, 3)
+    }
+
+    /// `bite index rebuild --full` (the worker's `--full`) reads every note
+    /// whatever the watermark the log holds.
+    func testAFullCrawlReadsEveryNoteWhateverTheWatermark() throws {
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        XCTAssertTrue(runNotes(threeNotes()))
+        MirrorLog.shared.begin(jobID: "crawl-2", atMs: Self.t0 + Self.day)
+        XCTAssertEqual(MirrorLog.shared.watermark(for: .notes), Self.t0)
+
+        let incremental = threeNotes()
+        XCTAssertTrue(runNotes(incremental))
+        XCTAssertEqual(incremental.cutoffs, [Self.t0 - NotesDelta.overlapMs])
+        XCTAssertEqual(incremental.bodyReads, 0)
+
+        let full = threeNotes()
+        XCTAssertTrue(Mirrors.notes(staging: staging, jobID: "crawl-2", seq: SeqCounter(), progress: progress,
+                                    source: full, full: true))
+        XCTAssertEqual(full.cutoffs, [nil], "a full crawl reads with no cutoff")
+        XCTAssertEqual(full.bodyReads, 3)
+        XCTAssertEqual(try entry(.notes)["rows"] as? Int, 3)
+        // the worker passes its --full flag through
+        let main = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/BiteCrawlMain/main.swift"), encoding: .utf8)
+        XCTAssertEqual(main.components(separatedBy: "full: fullCrawl)").count - 1, 2, "notes and messages")
+    }
+
+    /// N4: a read that outlives its deadline stages nothing once the mirror
+    /// has returned timeout, and the batch counter the next mirror uses
+    /// never moves again.
+    func testARunPastItsDeadlineWritesNothingAfterTheTimeout() throws {
+        MirrorLog.shared.begin(jobID: "crawl-1", atMs: Self.t0)
+        let notes = threeNotes()
+        let gate = DispatchSemaphore(value: 0)
+        notes.gate = gate
+        let seq = SeqCounter(7)
+        XCTAssertTrue(Mirrors.notes(staging: staging, jobID: "crawl-1", seq: seq, progress: progress,
+                                    source: notes, deadline: 0.2))
+        XCTAssertEqual(try entry(.notes)["reason"] as? String, "timeout")
+        // the body now goes on, past its deadline
+        gate.signal()
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(notes.reads, 1)
+        XCTAssertEqual(try staged().count, 0, "no batch after the mirror returned timeout")
+        XCTAssertEqual(seq.value, 7, "the counter did not move")
+        XCTAssertEqual(Mirrors.notesDeadlineSeconds, 1800)
+    }
+
+    /// N3: events that fail while one note is read leave that note out
+    /// when Notes still runs and still allows the read; otherwise the read
+    /// stops (`read_failed`).
+    func testAFailedNoteIsSkippedAndAGoneTransportStops() {
+        XCTAssertEqual(NoteReadFailure.verdict(running: true, accessCode: 0), .skipNote)
+        XCTAssertEqual(NoteReadFailure.verdict(running: false, accessCode: nil), .stopRead)
+        XCTAssertEqual(NoteReadFailure.verdict(running: true, accessCode: -1743), .stopRead)
+        XCTAssertEqual(NoteReadFailure.verdict(running: true, accessCode: -600), .stopRead)
+        XCTAssertEqual(NoteReadFailure.verdict(running: true, accessCode: nil), .stopRead)
+    }
+
+    /// N5: the running check comes right before every body read, and before
+    /// every note's first event; a note left out is a count on stderr, never
+    /// its title.
+    func testNotesIsCheckedRunningBeforeEachBodyRead() throws {
+        let path = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/BiteCrawlCore/NotesMirror.swift")
+        let lines = try String(contentsOf: path, encoding: .utf8).split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.hasPrefix("//") && !$0.isEmpty }
+        let body = try XCTUnwrap(lines.firstIndex(of: "let body = Self.string(note, \"body\")"))
+        XCTAssertEqual(lines[body - 1], "try stillRunning()")
+        let date = try XCTUnwrap(lines.firstIndex(of: "let modified = Self.ms(note, \"modificationDate\")"))
+        XCTAssertEqual(lines[date - 1], "try stillRunning()")
+        let skipped = try XCTUnwrap(lines.first { $0.contains("unreadable skipped") })
+        XCTAssertTrue(skipped.contains("\\(real.skippedNotes)") && !skipped.contains("title"), skipped)
     }
 
     func testTheOverlapRule() {

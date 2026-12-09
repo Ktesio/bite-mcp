@@ -321,22 +321,49 @@ nothing; a worker that begins a pass takes it from the record the state
 file holds. The Notes mirror reads only notes modified after it, and the
 Messages mirror only messages dated after it, each less a five-minute
 overlap (ingest upserts by id, so the overlap costs nothing); a first
-pass, with no watermark, reads every note and every message. Calendar, Reminders
+pass, with no watermark, reads every note and every message, and so does
+a pass whose watermark is ahead of the worker's clock (a pass run under a
+clock set wrong would otherwise leave every later pass reading nothing
+while saying synced). A full crawl (`bite-crawl --crawl-worker --full`,
+which `bite index rebuild --full` starts) reads every note and every
+message whatever the watermark. Calendar, Reminders
 and Contacts carry the key and still read in full. The Rust status reads
 the other four keys and ignores this one.
+
+The `messages` entry alone has a sixth key, `cursor`: the highest chat.db
+`ROWID` the mirror has read and staged through, null until a page was.
+It is carried like `watermark_ms`, but any pass that staged a whole page
+advances it, a pass that ended `timeout` included, so a long first read
+resumes after the last page it staged instead of starting again. A later
+pass reads the messages whose ROWID is above the cursor or whose date is
+after the watermark less the overlap: a message's date is when it was
+sent, not when it reached this Mac, so one that arrives late (iCloud
+backfill, a new Mac, an iPhone that was offline) has an old date and a new
+ROWID, and the cursor is what finds it. A pass with no cursor, and a full
+crawl, read every message; a cursor above the store's last ROWID (chat.db
+replaced) does too.
 
 The mirrors are `calendar`, `reminders`, `contacts`, `notes` and
 `messages`, run in that order. The Notes mirror reads every note of every folder of every
 account through ScriptingBridge, one record each: app `notes`, the note's
 id, the account, the folder as `container`, the title, the body as plain
-text (tags stripped, entities decoded, whitespace collapsed, cut at
+text (tags stripped, a quoted attribute value or a comment taken whole
+whatever `>` it holds, the content of `script`, `style`, `head` and
+`title` dropped, entities decoded, whitespace collapsed, cut at
 200,000 characters) as `content`, the creation date as `start_ms` and
 the modification date as `updated_ms`. It never opens Notes: a closed
 Notes is `app_not_running`, seen through the running applications before
-any Apple Event; its automation permission is checked without a dialog
+any Apple Event, and checked again before every note and right before
+every body is read, so a Notes that quits mid-read is not opened again by
+the next event; its automation permission is checked without a dialog
 (`AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false), and
 refused or never asked is `needs_permission`, no answer from the check
-`timeout`, and a read that stopped halfway `read_failed`. Only
+`timeout`, and a read that stopped halfway (Notes quit, or the permission
+withdrawn, which is checked again after any failed event) `read_failed`. A
+single note whose own read failed while Notes still runs and still allows
+the read (a locked note, a body Notes would not hand over) is left out,
+counted on the worker's stderr as a number (never a title), and the rest
+sync. Only
 `bite-crawl --probe-mail --ask` asks for it, and only while Notes is open
 and the permission was never asked; its JSON line's `mirrors` then holds
 `notes` beside the other three.
@@ -345,21 +372,35 @@ The Messages mirror reads `$HOME/Library/Messages/chat.db` (HOME as the
 worker's process has it) through the system libsqlite3 in the worker
 itself, never a `sqlite3` child process, opened read-only: it creates,
 writes and checkpoints nothing, and every value it passes to SQLite is a
-bound parameter. It reads in pages of 2,000 rows in date order, and stages
+bound parameter. It reads in pages of 2,000 rows in ROWID order, and stages
 one record per message: app `messages`, the message's guid as `id`, the
-chat's identifier as `container`, the chat's display name (else its
+chat's identifier as `container` (the chat with the lowest id, for a
+message in several), the chat's display name (else its
 identifier) as `title`, the sender's handle as `participants` (`me` for a
-message sent from this Mac's accounts), the text as `content` (cut at
+message sent from this Mac's accounts; none for a received message with no
+handle), the text as `content` (cut at
 20,000 characters; when `text` is empty, the plain text recovered from the
 `attributedBody` blob, best effort), the message's date as both `start_ms`
 and `updated_ms` (Apple's nanoseconds since 2001-01-01 converted to Unix
-milliseconds, or seconds on a database older macOS wrote), and `props`
-`{"is_from_me": …, "service": …}`. A message with no text to recover (an
+milliseconds, or seconds on a database older macOS wrote; none when the
+row has no date), and `props`
+`{"is_from_me": …, "service": …}`. Tapbacks and other reactions
+(`associated_message_type` 2000 to 3007, the `Liked "…"` rows) and rows of
+another `item_type` with no text (a rename, a member who joined) are not
+messages and are not read. A message with no text to recover (an
 attachment alone) is skipped and counted on the worker's stderr, not
-failed. Its reasons are its own: a chat.db that exists but cannot be
-opened or read for want of permission (EPERM or EACCES, or SQLite's
-CANTOPEN, PERM or AUTH on a file that is there) is `full_disk_access`; no
-chat.db, or any other SQLite error, is `read_failed`; `timeout` and
+failed. A message deleted or unsent in Messages after it was indexed
+stays in the index until `bite index forget --app messages` or a full
+rebuild from an empty index (`bite index wipe --yes`, then `bite index
+rebuild --full`; `rebuild --full` alone upserts and removes nothing);
+edits are not re-read: a delta read never removes a row. Its
+reasons are its own: `full_disk_access` only when chat.db's own `stat` or
+read-only `open` is refused with EPERM or EACCES (what macOS answers
+without Full Disk Access), checked before SQLite sees the path; no
+chat.db, and every SQLite error, is `read_failed`, CANTOPEN included (a
+WAL database with no `-wal` or `-shm` beside it says CANTOPEN to a
+read-only reader, which is tried once more after 200 ms first), and
+BUSY, LOCKED and IOERR are never read as a permission; `timeout` and
 `write_failed` are as for every mirror. It never writes `needs_permission`:
 Full Disk Access has no dialog, so nothing can ask for it, and `bite doctor
 --fix` only opens its Settings pane, where a person adds the indexer.
@@ -371,8 +412,11 @@ its own entry when its run has ended: synced, or not synced with the
 reason. `needs_permission` is EventKit or Contacts refusing access, or
 Notes' automation refused or never asked; `app_not_running` is a closed
 Notes; `full_disk_access` is a chat.db the worker may not open;
-`timeout` is the mirror not answering within its 300 s deadline, which may
-be a permission dialog nobody answered or a slow read; `read_failed` is a
+`timeout` is the mirror not answering within its deadline (300 s; 30
+minutes for Notes and Messages, whose first read of a large library or
+history is long), which may be a permission dialog nobody answered or a
+slow read; at the deadline the mirror is told to stop, and nothing it
+reads after that is staged; `read_failed` is a
 read that did not get through, which used to pass as an empty list; and
 `write_failed` is a batch that could not be written, which also fails the
 job. Every other reason, `needs_permission`, `app_not_running` and
