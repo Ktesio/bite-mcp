@@ -1600,3 +1600,385 @@ fn an_impossible_install_is_shown_and_climbs_the_ladder_until_one_succeeds() {
     assert!(beat["detail"].get("install").is_none(), "{beat}");
     assert_eq!(beat["action"], "spawned", "and the crawl starts: {beat}");
 }
+
+// ── failures that must not stop the indexer for good (int-gmrvvh) ──
+
+/// Every file under `dir`, at any depth.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// The names in `data` that start with `prefix`.
+fn names_with(data: &Path, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(data)
+        .expect("the data dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Does the process own `path` as root? Root reads a folder at mode 000.
+fn owned_by_root(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).expect("metadata").uid() == 0
+}
+
+/// Puts a folder's mode back however the test ends, so its HOME can go.
+struct Mode(PathBuf, u32);
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(
+            &self.0,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(self.1),
+        );
+    }
+}
+
+impl Home {
+    /// Break the store's own files: every manifest of its table overwritten
+    /// with bytes that are not one, as a crash mid-write or a bad disk
+    /// leaves them.
+    fn break_store(&self) {
+        let versions = self.data().join("index.lance/entities.lance/_versions");
+        let manifests = files_under(&versions);
+        assert!(!manifests.is_empty(), "a store with manifests to break");
+        for manifest in manifests {
+            std::fs::write(manifest, b"not a manifest, not at all").expect("break a manifest");
+        }
+    }
+
+    /// Edit the crawl state on disk.
+    fn edit_crawl_state(&self, edit: impl FnOnce(&mut Value)) {
+        let path = self.data().join("crawl-state.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("crawl state")).expect("JSON");
+        edit(&mut state);
+        std::fs::write(&path, serde_json::to_vec(&state).expect("JSON")).expect("crawl state");
+    }
+
+    /// Register an agent's plist a moment ago: the hint then speaks of the
+    /// index rather than of installing the indexer.
+    fn register_a_moment_ago(&self) {
+        let agents = self.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).expect("LaunchAgents");
+        std::fs::write(agents.join("dev.ktesio.bite.indexer.plist"), "").expect("the plist");
+    }
+}
+
+/// int-gmrvvh#ac4: when the index store cannot be opened, the indexer moves
+/// it aside (kept, not deleted), starts an empty one and crawls from
+/// scratch; recorded purge scopes survive and status shows `rebuilt`.
+///
+/// One tick finds the store's manifests broken: it renames `index.lance`
+/// to `index.lance.corrupt-<ms>` beside it, opens an empty one, ingests the
+/// staged notes and messages into it (a forgotten chat's rows stay out),
+/// clears the crawl state's watermark, backfill cursor and mirrors record
+/// and nothing else, and records the rebuild by name. The status shows it,
+/// and the next crawl the gates allow is a full one.
+#[test]
+fn a_store_that_cannot_be_opened_is_kept_aside_and_rebuilt_empty() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.edit_crawl_state(|state| {
+        state["failures"] = json!(2);
+        state["backfill_edge_ms"] = json!(at - 86_400_000);
+        state["backfill_complete"] = json!(true);
+    });
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[
+            message_record("G-1", "chat-a", "+15550100", "saffron at noon", at),
+            message_record("G-2", "chat-b", "friend@example.com", "saffron later", at),
+            note_record("N-1", "Recipes", "Rice", "saffron rice", at),
+        ],
+    );
+    assert_eq!(home.status()["total"], 3, "the store before it broke");
+    assert_eq!(home.forget("messages", "chat-a")["deleted"], 1);
+
+    home.break_store();
+    assert!(
+        !home
+            .bite()
+            .args(["index", "status", "--json"])
+            .output()
+            .expect("status")
+            .status
+            .success(),
+        "a store that cannot be opened is unavailable to everything but the daemon"
+    );
+    home.stage(
+        "crawl-1733800000",
+        0,
+        &[
+            message_record("G-1", "chat-a", "+15550100", "saffron at noon", at),
+            message_record("G-4", "chat-a", "+15550100", "saffron news", at + 1),
+            message_record(
+                "G-5",
+                "chat-b",
+                "friend@example.com",
+                "saffron soon",
+                at + 1,
+            ),
+            note_record("N-2", "Recipes", "Paella", "saffron paella", at + 1),
+        ],
+    );
+
+    let beat = tick(&home, "done", "the tick that finds the store broken");
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+    assert_eq!(beat["action"], "ingested", "{beat}");
+    assert_eq!(beat["detail"]["ingest"]["rows"], 2, "{beat}");
+    assert_eq!(beat["detail"]["ingest"]["skipped_purged"], 2, "{beat}");
+
+    // Kept, not deleted, under its new name in the same folder.
+    let kept = names_with(&home.data(), "index.lance.corrupt-");
+    assert_eq!(kept.len(), 1, "one store kept aside: {kept:?}");
+    let kept_dir = home.data().join(&kept[0]);
+    assert!(
+        files_under(&kept_dir.join("entities.lance/_versions"))
+            .iter()
+            .all(|f| std::fs::read(f).unwrap() == b"not a manifest, not at all"),
+        "the old store is kept as it was"
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(home.data().join("index-rebuilt.json")).expect("the rebuild's record"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        record["kept_as"], kept[0],
+        "a file name, not a path: {record}"
+    );
+    let rebuilt_at = record["at_ms"].as_u64().expect("at_ms");
+
+    // Only the watermark, the backfill and the mirrors are cleared.
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(home.data().join("crawl-state.json")).expect("crawl state"),
+    )
+    .expect("JSON");
+    for cleared in [
+        "mail_completed_at",
+        "backfill_edge_ms",
+        "backfill_complete",
+        "mirrors",
+    ] {
+        assert!(state.get(cleared).is_none(), "{cleared} cleared: {state}");
+    }
+    assert_eq!(state["failures"], 2, "everything else kept: {state}");
+    assert_eq!(state["job_id"], "crawl-1", "{state}");
+    assert_eq!(state["state"], "done", "{state}");
+    assert!(home.data().join("purge-scopes.json").exists());
+
+    let status = home.status();
+    assert_eq!(status["total"], 2, "{status}");
+    assert_eq!(per_app_rows(&status, "messages"), 1, "{status}");
+    assert_eq!(status["rebuilt"]["at_ms"], rebuilt_at, "{status}");
+    assert_eq!(status["rebuilt"]["kept"], json!(kept), "{status}");
+    assert!(status["rebuilt"]["age_ms"].is_u64(), "{status}");
+    assert!(
+        status["coverage"]["mail"]["watermark_ms"].is_null(),
+        "{status}"
+    );
+    assert!(
+        status["purge_scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|s| s["container"] == "chat-a")),
+        "the purge scope survived: {status}"
+    );
+    let mut found = hit_ids(&home.search("saffron", None));
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("messages".to_string(), "G-5".to_string()),
+            ("notes".to_string(), "N-2".to_string()),
+        ],
+        "nothing of the forgotten chat came back"
+    );
+    home.register_a_moment_ago();
+    let hint = home.status()["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        hint,
+        format!(
+            "the index was rebuilt from scratch after it could not be opened, and the old one is kept as `{}` in the data dir, safe to delete when it is not needed",
+            kept[0]
+        )
+    );
+    assert!(!hint.contains(&home.path().display().to_string()), "{hint}");
+
+    // The next crawl the gates allow starts, with no watermark to hold it:
+    // a full one, into the empty store.
+    home.age_crawl_state(Duration::from_secs(20 * 60));
+    let beat = tick(&home, "done", "the tick after the rebuild");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert!(beat["detail"].get("rebuilt").is_none(), "{beat}");
+    assert_eq!(
+        names_with(&home.data(), "index.lance.corrupt-"),
+        kept,
+        "one rebuild, once"
+    );
+}
+
+/// int-gmrvvh#ac4: a store that cannot be opened for a reason around it (a
+/// folder this process may not read) is not corrupt: the tick leaves it
+/// where it is, says why it could not ingest, and keeps nothing aside.
+#[test]
+fn a_store_this_process_may_not_read_is_left_where_it_is() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[note_record("N-1", "Recipes", "Rice", "saffron rice", at)],
+    );
+    assert_eq!(home.status()["total"], 1);
+    let table = home.data().join("index.lance/entities.lance");
+    if owned_by_root(&home.data()) {
+        eprintln!("skipped: root reads a folder at mode 000");
+        return;
+    }
+    let _mode = Mode(table.clone(), 0o700);
+    std::fs::set_permissions(
+        &table,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000),
+    )
+    .expect("chmod 000");
+    home.stage(
+        "crawl-1733800000",
+        0,
+        &[note_record(
+            "N-2",
+            "Recipes",
+            "Paella",
+            "saffron paella",
+            at,
+        )],
+    );
+
+    let out = home
+        .daemon("done", &["--once", "--json"])
+        .output()
+        .expect("run one tick");
+    let beat: Value = serde_json::from_slice(&out.stdout).expect("a heartbeat");
+    assert!(beat["detail"].get("rebuilt").is_none(), "{beat}");
+    assert!(
+        beat["detail"]["error"].is_string(),
+        "why it could not ingest: {beat}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the tick could not do what it decided"
+    );
+    assert!(
+        names_with(&home.data(), "index.lance.corrupt-").is_empty(),
+        "nothing moved aside"
+    );
+    assert!(table.exists(), "the store is where it was");
+    assert!(!home.data().join("index-rebuilt.json").exists());
+    assert_eq!(
+        names_with(&home.data().join("batches"), "crawl-1733800000"),
+        ["crawl-1733800000-0.jsonl"],
+        "the batch waits for a store it can write"
+    );
+}
+
+/// Set the file at `path`'s mtime `ago` back.
+fn age_mtime(path: &Path, ago: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open to age")
+        .set_modified(SystemTime::now() - ago)
+        .expect("set the mtime");
+}
+
+/// int-gmrvvh#ac5: no failure stops the indexer for good. A crawl state
+/// that cannot be read starts no crawl while it is young, and once it has
+/// been unreadable for a whole interval, by the daemon's first sighting and
+/// by its mtime, a tick moves it aside as
+/// `crawl-state.json.unreadable-<ms>` (kept) and the following tick starts
+/// a crawl. A daemon that starts again keeps counting from the first
+/// sighting, which the heartbeat carries.
+#[test]
+fn an_unreadable_crawl_state_is_moved_aside_after_an_interval_and_a_crawl_follows() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.data()).expect("data dir");
+    let path = home.data().join("crawl-state.json");
+    let garbage: &[u8] = b"\x00\xffnot json {";
+    std::fs::write(&path, garbage).expect("an unreadable crawl state");
+
+    // Young: left alone, and no crawl starts beside it.
+    let beat = tick(&home, "done", "the first sighting");
+    assert_eq!(beat["action"], "none", "{beat}");
+    assert!(
+        beat["detail"].get("crawl_state_moved_aside").is_none(),
+        "{beat}"
+    );
+    let first_seen = beat["unreadable_since_ms"]
+        .as_u64()
+        .expect("the first sighting");
+    let beat = tick(&home, "done", "a second look, still young");
+    assert_eq!(
+        beat["unreadable_since_ms"], first_seen,
+        "counted from the first: {beat}"
+    );
+    assert_eq!(std::fs::read(&path).expect("still there"), garbage);
+    assert_eq!(home.calls(), 0, "no crawl while it cannot be read");
+
+    // An old file seen only a moment ago is left alone too.
+    age_mtime(&path, Duration::from_secs(20 * 60));
+    let beat = tick(&home, "done", "an old file, seen a moment ago");
+    assert!(
+        beat["detail"].get("crawl_state_moved_aside").is_none(),
+        "{beat}"
+    );
+    assert!(path.exists());
+
+    // Unreadable for an interval, and written no later: moved aside.
+    let heartbeat = home.heartbeat();
+    let mut stored: Value =
+        serde_json::from_slice(&std::fs::read(&heartbeat).expect("heartbeat")).expect("JSON");
+    stored["unreadable_since_ms"] = json!(first_seen - 20 * 60_000);
+    std::fs::write(&heartbeat, serde_json::to_vec(&stored).expect("JSON")).expect("heartbeat");
+    let beat = tick(&home, "done", "the tick that moves it aside");
+    assert_eq!(beat["detail"]["crawl_state_moved_aside"], true, "{beat}");
+    assert_eq!(
+        beat["action"], "none",
+        "this tick still starts nothing: {beat}"
+    );
+    assert!(beat.get("unreadable_since_ms").is_none(), "{beat}");
+    assert!(!path.exists(), "moved aside");
+    let aside = names_with(&home.data(), "crawl-state.json.unreadable-");
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(
+        std::fs::read(home.data().join(&aside[0])).expect("kept"),
+        garbage,
+        "kept as it was"
+    );
+
+    // The following tick reads no crawl state: a full crawl.
+    let beat = tick(&home, "done", "the tick after");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(home.calls(), 1);
+}

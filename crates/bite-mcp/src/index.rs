@@ -147,17 +147,232 @@ pub(crate) fn staged_batch_count_in(dir: &std::path::Path) -> usize {
 /// lazy initialization — one thread opens the store, everyone else clones
 /// the `Arc`. It is deliberately never held across queries or maintenance.
 fn shared_index() -> Result<Arc<bite_index::EntityIndex>, BiteError> {
+    shared_index_raw().map_err(|e| {
+        BiteError::from(BridgeError::new(
+            "index_unavailable",
+            format!("cannot open entity index: {e}"),
+        ))
+    })
+}
+
+/// `shared_index` with the store's own error, which the daemon classifies
+/// (see `daemon_store_check`).
+fn shared_index_raw() -> Result<Arc<bite_index::EntityIndex>, bite_index::IndexError> {
     let mut guard = INDEX.lock().unwrap();
     if guard.is_none() {
-        let index = bite_index::EntityIndex::open(&dir()).map_err(|e| {
-            BridgeError::new(
-                "index_unavailable",
-                format!("cannot open entity index: {e}"),
-            )
-        })?;
-        *guard = Some(Arc::new(index));
+        *guard = Some(Arc::new(bite_index::EntityIndex::open(&dir())?));
     }
     Ok(Arc::clone(guard.as_ref().unwrap()))
+}
+
+// ── a store that cannot be opened (dec-sp347e, int-gmrvvh#ac4) ──
+
+/// What a store moved aside is renamed to, in the same folder, followed by
+/// the epoch ms of the move.
+pub(crate) const CORRUPT_STORE_PREFIX: &str = "index.lance.corrupt-";
+
+/// The record of the last rebuild, in the data dir: `{"at_ms": N,
+/// "kept_as": "index.lance.corrupt-N", "crawl_state_cleared": bool}`, a
+/// file name and never a path.
+const REBUILT_FILE: &str = "index-rebuilt.json";
+
+/// How long `bite index status` shows `rebuilt` after a rebuild.
+pub(crate) const REBUILT_SHOWN_MS: u64 = 30 * 86_400_000;
+
+/// How long the hint names a rebuild.
+pub(crate) const REBUILT_HINT_MS: u64 = 7 * 86_400_000;
+
+/// The crawl state's keys a rebuild clears, so the next crawl is a full
+/// one: Mail's watermark, its backfill cursor and verdict, and the mirrors
+/// record. Every other key (the failures, the job, the state) is kept.
+const CLEARED_BY_REBUILD: [&str; 4] = [
+    "mail_completed_at",
+    "backfill_edge_ms",
+    "backfill_complete",
+    "mirrors",
+];
+
+/// Is `name` a store moved aside: the prefix and the digits of its ms?
+pub(crate) fn is_corrupt_store_name(name: &str) -> bool {
+    name.strip_prefix(CORRUPT_STORE_PREFIX)
+        .is_some_and(|ms| (1..=20).contains(&ms.len()) && ms.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The stores moved aside in `data`, newest first, as file names.
+fn corrupt_stores_in(data: &std::path::Path) -> Vec<String> {
+    let mut kept: Vec<(u64, String)> = std::fs::read_dir(data)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| is_corrupt_store_name(name))
+                .filter_map(|name| {
+                    let ms = name[CORRUPT_STORE_PREFIX.len()..].parse().ok()?;
+                    Some((ms, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    kept.sort_by(|a, b| b.cmp(a));
+    kept.into_iter().map(|(_, name)| name).collect()
+}
+
+/// What a daemon tick found when it looked at the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoreCheck {
+    /// The store is open, or there is none yet to look at.
+    Ready,
+    /// It could not be opened and its own files were at fault: it was
+    /// moved aside under `kept_as` and an empty one opened.
+    Rebuilt { kept_as: String },
+    /// It could not be opened for a reason around it (a permission, a
+    /// lock, a full disk): left as it is, and the steps that need it say
+    /// why.
+    Unavailable,
+}
+
+/// For the daemon's tick only: open the store the way every index call
+/// does, and when that fails because the store's own files cannot be read,
+/// move it aside (kept, never deleted) and open an empty one in its place.
+/// A `bite mcp` server never does this: it reports `index_unavailable`.
+/// An error is a rebuild that could not be finished.
+pub(crate) fn daemon_store_check(now_ms: u64) -> Result<StoreCheck, String> {
+    let data = bite_core::config::data_dir();
+    // No store yet: the first index call creates one, and nothing can be
+    // wrong with what is not there. One already open is handed back as it
+    // is, at no cost.
+    if std::fs::symlink_metadata(dir()).is_err() {
+        return Ok(StoreCheck::Ready);
+    }
+    let error = match shared_index_raw() {
+        Ok(_) => return Ok(StoreCheck::Ready),
+        Err(e) => e,
+    };
+    if bite_index::classify_open_error(&error) != bite_index::StoreOpenFailure::Corrupt {
+        return Ok(StoreCheck::Unavailable);
+    }
+    eprintln!("bite daemon: the index store cannot be opened ({error}); moving it aside");
+    rebuild_store(&data, now_ms).map(|kept_as| StoreCheck::Rebuilt { kept_as })
+}
+
+/// Move `index.lance` aside as `index.lance.corrupt-<ms>` in the same
+/// folder, open an empty store in its place and record the rebuild in
+/// `index-rebuilt.json`. The crawl state is cleared by
+/// `clear_crawl_state_after_rebuild`, once no crawl is alive to write back
+/// what it read before. `purge-scopes.json` is not touched: it lives beside
+/// the store, so the scopes keep their rows out of the new one. The name
+/// moved to, never a path.
+fn rebuild_store(data: &std::path::Path, now_ms: u64) -> Result<String, String> {
+    let mut at_ms = now_ms;
+    let kept_as = loop {
+        let name = format!("{CORRUPT_STORE_PREFIX}{at_ms}");
+        if std::fs::symlink_metadata(data.join(&name)).is_err() {
+            break name;
+        }
+        at_ms += 1;
+    };
+    std::fs::rename(dir(), data.join(&kept_as))
+        .map_err(|e| format!("cannot move the index store aside: {e}"))?;
+    let record = json!({ "at_ms": now_ms, "kept_as": kept_as, "crawl_state_cleared": false });
+    bite_core::fsops::write_private(
+        &data.join(REBUILT_FILE),
+        &serde_json::to_vec(&record).unwrap_or_default(),
+    )
+    .map_err(|e| format!("cannot record the rebuild of the index store: {e}"))?;
+    shared_index_raw().map_err(|e| format!("cannot open an empty index store: {e}"))?;
+    Ok(kept_as)
+}
+
+/// The rebuild record in `data`, read as a plain file of a sane size.
+fn read_rebuilt(data: &std::path::Path) -> Option<Value> {
+    serde_json::from_slice(&crate::daemon::read_state_file(&data.join(REBUILT_FILE)).ok()?).ok()
+}
+
+/// After a rebuild, clear the crawl state's watermark, backfill cursor and
+/// mirrors record, so the next crawl is a full one into the empty store.
+/// Waits for a tick with no crawl alive: a live worker writes back what it
+/// read when it started. Under the spawn lock, so no crawl starts between
+/// the look and the write; a lock another spawner holds is the next tick's
+/// turn. Every other key is kept, and the file is replaced atomically. A
+/// crawl state that cannot be read is left: it is moved aside on its own,
+/// and then the next crawl is a full one anyway. True when it cleared
+/// something this tick.
+pub(crate) fn clear_crawl_state_after_rebuild() -> Result<bool, String> {
+    let data = bite_core::config::data_dir();
+    let Some(mut record) = read_rebuilt(&data) else {
+        return Ok(false);
+    };
+    if record["crawl_state_cleared"].as_bool() != Some(false) {
+        return Ok(false);
+    }
+    let Some(_spawn_lock) = take_spawn_lock().map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if crawl_running() {
+        return Ok(false);
+    }
+    let path = data.join("crawl-state.json");
+    let mut cleared = false;
+    if let Ok(text) = crate::daemon::read_state_file(&path) {
+        if let Ok(Value::Object(mut state)) = serde_json::from_slice::<Value>(&text) {
+            for key in CLEARED_BY_REBUILD {
+                cleared |= state.remove(key).is_some();
+            }
+            if cleared {
+                bite_core::fsops::write_private(
+                    &path,
+                    &serde_json::to_vec(&state).unwrap_or_default(),
+                )
+                .map_err(|e| format!("cannot clear the crawl state after a rebuild: {e}"))?;
+            }
+        }
+    }
+    record["crawl_state_cleared"] = json!(true);
+    bite_core::fsops::write_private(
+        &data.join(REBUILT_FILE),
+        &serde_json::to_vec(&record).unwrap_or_default(),
+    )
+    .map_err(|e| format!("cannot record the rebuild of the index store: {e}"))?;
+    Ok(cleared)
+}
+
+/// The last rebuild, as `bite index status` reads it: when, the name the
+/// store was kept as, and every store moved aside in the data dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rebuilt {
+    pub(crate) at_ms: u64,
+    /// The name the last rebuild moved the store to, when it is one.
+    pub(crate) kept_as: Option<String>,
+    /// Every store moved aside that is still in the data dir, newest
+    /// first: none is ever deleted, so a person removes them.
+    pub(crate) kept: Vec<String>,
+}
+
+/// The last rebuild in the data dir, when there was one.
+fn rebuilt_now() -> Option<Rebuilt> {
+    let data = bite_core::config::data_dir();
+    let record = read_rebuilt(&data)?;
+    Some(Rebuilt {
+        at_ms: record["at_ms"].as_u64()?,
+        kept_as: record["kept_as"]
+            .as_str()
+            .filter(|name| is_corrupt_store_name(name))
+            .map(str::to_string),
+        kept: corrupt_stores_in(&data),
+    })
+}
+
+/// `rebuilt` in `bite index status`: shown for 30 days after a rebuild. A
+/// stamp more than one crawl interval ahead of the clock was written by a
+/// wrong clock and is not shown. Pure.
+fn rebuilt_json(rebuilt: Option<&Rebuilt>, now_ms: u64) -> Option<Value> {
+    let rebuilt = rebuilt?;
+    if rebuilt.at_ms > now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS) {
+        return None;
+    }
+    let age_ms = now_ms.saturating_sub(rebuilt.at_ms);
+    (age_ms <= REBUILT_SHOWN_MS)
+        .then(|| json!({ "at_ms": rebuilt.at_ms, "age_ms": age_ms, "kept": rebuilt.kept }))
 }
 
 /// Open (or reuse) the entity index and run `f`. Opportunistically ingests
@@ -674,6 +889,7 @@ pub fn status() -> Result<Value, BiteError> {
                 &crate::daemon::access_granted_path(),
             ),
             uid: crate::login_item::euid(),
+            rebuilt: rebuilt_now(),
             now_ms: now_ms(),
         });
         // Recorded purge scopes: an agent wondering why a container never
@@ -728,6 +944,9 @@ struct StatusParts<'a> {
     access_granted_ms: Option<u64>,
     /// The account's uid, for the line that asks launchd why.
     uid: u32,
+    /// The last time the daemon rebuilt a store it could not open, when
+    /// it ever did (`index-rebuilt.json`).
+    rebuilt: Option<Rebuilt>,
     now_ms: u64,
 }
 
@@ -759,6 +978,9 @@ fn status_json(parts: StatusParts<'_>) -> Value {
     });
     if let Some(last) = last_crawl {
         base["last_crawl"] = last;
+    }
+    if let Some(rebuilt) = rebuilt_json(parts.rebuilt.as_ref(), parts.now_ms) {
+        base["rebuilt"] = rebuilt;
     }
     if let Some(hint) = status_hint(&parts, &seen, &input, &base) {
         base["hint"] = json!(hint);
@@ -1193,6 +1415,22 @@ fn status_hint(
                 .to_string(),
         );
     }
+    // The store could not be opened and was rebuilt from scratch
+    // (dec-sp347e): said for a week, so a person who wonders why the index
+    // is filling up again learns why, and that the old one is kept.
+    if let Some(rebuilt) = parts.rebuilt.as_ref().filter(|rebuilt| {
+        rebuilt.at_ms <= parts.now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
+            && parts.now_ms.saturating_sub(rebuilt.at_ms) <= REBUILT_HINT_MS
+    }) {
+        let kept_as = rebuilt
+            .kept_as
+            .clone()
+            .unwrap_or_else(|| format!("{CORRUPT_STORE_PREFIX}<ms>"));
+        return Some(format!(
+            "the index was rebuilt from scratch after it could not be opened, and the old one is \
+             kept as `{kept_as}` in the data dir, safe to delete when it is not needed"
+        ));
+    }
     // What a source is missing. Mail's own waits and refusals have their
     // own words below, so it is not named here.
     let missing = |reasons: &[&str]| -> Vec<&'static str> {
@@ -1247,11 +1485,14 @@ fn status_hint(
     }
     // What the crawls ran into.
     if !parts.alive && seen.state == "unknown" {
-        return Some(
-            "the crawl state cannot be read: move `crawl-state.json` out of the data dir \
-             (`bite config path` names the folder) and run `bite index rebuild --full`"
-                .to_string(),
-        );
+        return Some(format!(
+            "the crawl state cannot be read: the indexer moves `crawl-state.json` aside by \
+             itself once it has stayed unreadable for {} minutes, then crawls from scratch; if it \
+             is still there after that, the data dir is not writable: move `crawl-state.json` out \
+             of the data dir (`bite config path` names the folder) and run `bite index rebuild \
+             --full`",
+            crate::daemon::CRAWL_DUE_MS / 60_000
+        ));
     }
     let waiting_for_mail = out["crawl"]["state"] == "waiting_mail"
         || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
@@ -2951,7 +3192,7 @@ mod tests {
         assert_eq!(
             lock_sites.len(),
             1,
-            "the global INDEX mutex must have exactly one lock site (shared_index)"
+            "the global INDEX mutex must have exactly one lock site (shared_index_raw)"
         );
 
         let body = |marker: &str, known_line: &str| {
@@ -2977,12 +3218,15 @@ mod tests {
             slice
         };
 
-        // the single lock site lives inside shared_index, which does no
-        // maintenance of its own
-        let shared = body("fn shared_index(", "Arc::clone(guard.as_ref().unwrap())");
+        // the single lock site lives inside shared_index_raw (the open
+        // behind shared_index), which does no maintenance of its own
+        let shared = body(
+            "fn shared_index_raw(",
+            "Arc::clone(guard.as_ref().unwrap())",
+        );
         assert!(
             !shared.contains("ingest") && !shared.contains("refresh_fts"),
-            "shared_index must only open-or-clone — no maintenance under the lock"
+            "shared_index_raw must only open-or-clone — no maintenance under the lock"
         );
 
         // and with_index runs the maintenance + query WITHOUT touching the
@@ -4522,6 +4766,7 @@ mod tests {
                 by_launchd: Some(by_launchd),
                 install_failures: 0,
                 install_last_ms: None,
+                unreadable_since_ms: None,
             }
         }
 
@@ -4576,6 +4821,7 @@ mod tests {
             purge_scopes: Vec<bite_index::PurgeScope>,
             jobs: Value,
             access_granted_ms: Option<u64>,
+            rebuilt: Option<Rebuilt>,
         }
 
         impl Situation {
@@ -4592,6 +4838,7 @@ mod tests {
                     purge_scopes: Vec::new(),
                     jobs: json!({ "jobs": [], "pending_batches": 0 }),
                     access_granted_ms: None,
+                    rebuilt: None,
                 }
             }
 
@@ -4611,6 +4858,7 @@ mod tests {
                         failure_backoff_ms: 24 * 60 * MINUTE,
                         access_granted_ms: self.access_granted_ms,
                         uid: 501,
+                        rebuilt: self.rebuilt.clone(),
                         now_ms: NOW,
                     }),
                     &self.purge_scopes,
@@ -5338,6 +5586,57 @@ mod tests {
                 ])),
             ));
 
+            // 3b. the store was rebuilt within the week: said before what a
+            // source is missing, by the name it was kept as and no path
+            let kept_as = format!("index.lance.corrupt-{}", NOW - DAY);
+            s.rebuilt = Some(Rebuilt {
+                at_ms: NOW - DAY,
+                kept_as: Some(kept_as.clone()),
+                kept: vec![kept_as.clone()],
+            });
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("needs_permission"))),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            assert_eq!(
+                s.hint(),
+                format!(
+                    "the index was rebuilt from scratch after it could not be opened, and the old one is kept as `{kept_as}` in the data dir, safe to delete when it is not needed"
+                )
+            );
+            // a record whose name is not one of ours (`rebuilt_now` reads
+            // only `index.lance.corrupt-<digits>`) names none
+            assert!(!is_corrupt_store_name(
+                "/Users/someone/index.lance.corrupt-1"
+            ));
+            assert!(!is_corrupt_store_name("index.lance.corrupt-"));
+            assert!(!is_corrupt_store_name("index.lance.corrupt-12a"));
+            s.rebuilt.as_mut().unwrap().kept_as = None;
+            assert!(
+                s.hint().contains("kept as `index.lance.corrupt-<ms>`"),
+                "{}",
+                s.hint()
+            );
+            // past the week the hint moves on; `rebuilt` stays for 30 days
+            s.rebuilt.as_mut().unwrap().at_ms = NOW - 8 * DAY;
+            assert!(
+                s.hint().starts_with("Reminders did not sync"),
+                "{}",
+                s.hint()
+            );
+            assert_eq!(s.status()["rebuilt"]["age_ms"], 8 * DAY);
+            // and is gone after them, or when a wrong clock wrote it
+            s.rebuilt.as_mut().unwrap().at_ms = NOW - 31 * DAY;
+            assert!(s.status().get("rebuilt").is_none());
+            s.rebuilt.as_mut().unwrap().at_ms = NOW + DAY;
+            assert!(s.status().get("rebuilt").is_none());
+            assert!(s.hint().starts_with("Reminders did not sync"));
+            s.rebuilt = None;
+
             // 4. a mirror was refused access: doctor opens the pane to grant it
             s.file = Some(passed(
                 MINUTE,
@@ -5424,11 +5723,20 @@ mod tests {
             );
             assert!(hint.contains(DOCTOR), "{hint}");
 
-            // 5. the crawl state cannot be read
+            // 5. the crawl state cannot be read: the indexer moves it aside
+            // itself, and the person's step is for when it cannot
             s.file = Some(json!({ "state": "unknown" }));
             let hint = s.hint();
             assert!(
-                hint.starts_with("the crawl state cannot be read: move `crawl-state.json`"),
+                hint.starts_with(
+                    "the crawl state cannot be read: the indexer moves `crawl-state.json` aside by itself once it has stayed unreadable for 15 minutes, then crawls from scratch"
+                ),
+                "{hint}"
+            );
+            assert!(
+                hint.contains(
+                    "the data dir is not writable: move `crawl-state.json` out of the data dir"
+                ),
                 "{hint}"
             );
             assert!(hint.contains(REBUILD), "{hint}");
@@ -6302,6 +6610,12 @@ mod tests {
                 app: Some("mail".to_string()),
                 container: Some("Archive".to_string()),
                 recorded_ms: Some(1_733_600_000_000),
+            });
+            // Rebuilt ten days ago: shown, and past the week the hint names it.
+            s.rebuilt = Some(Rebuilt {
+                at_ms: NOW - 10 * DAY,
+                kept_as: Some(format!("index.lance.corrupt-{}", NOW - 10 * DAY)),
+                kept: vec![format!("index.lance.corrupt-{}", NOW - 10 * DAY)],
             });
             let live = s.status();
             assert!(

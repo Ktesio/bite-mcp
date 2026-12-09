@@ -152,7 +152,8 @@ pub enum CrawlDue {
     /// that holds it longest.
     At { at_ms: u64, gate: Gate },
     /// The crawl state cannot be read, and no tick starts a crawl while
-    /// it is: a person has to move it aside.
+    /// it is. After one interval of that the daemon moves it aside itself
+    /// (`unreadable_action`), and the next tick reads `never_run`.
     Never,
 }
 
@@ -176,7 +177,8 @@ fn crawl_due(input: &TickInput) -> bool {
 /// this process, lifts it: due now.
 pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     // A state that cannot be read is not "never run": leave Mail alone
-    // until a person looks.
+    // while it is. A worker mid-write must never lose its file, so it is
+    // only moved aside after an interval (`unreadable_action`).
     if input.crawl_state == "unknown" {
         return CrawlDue::Never;
     }
@@ -384,6 +386,12 @@ pub struct Heartbeat {
     /// attempt waits out its hold from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_last_ms: Option<u64>,
+    /// When a daemon first saw the crawl state unreadable, while it still
+    /// is (dec-bj7vt1): a restart keeps counting from there, so a daemon
+    /// relaunched every few minutes still moves the file aside after one
+    /// interval. Left out while the crawl state reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_since_ms: Option<u64>,
 }
 
 /// Leave a count of nothing out of the heartbeat.
@@ -1010,6 +1018,9 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
             last_ms: previous.install_last_ms,
         }
         .store();
+        // An unreadable crawl state is counted from its first sighting
+        // across restarts, or a daemon relaunched often would never move it.
+        UNREADABLE_SINCE_MS.store(previous.unreadable_since_ms.unwrap_or(0), Ordering::SeqCst);
     }
 
     // How many daemons in a row stepped aside before any of them ticked,
@@ -1179,6 +1190,138 @@ pub(crate) fn read_crawl_state_from(data: &std::path::Path) -> Seen {
         return Seen::unknown();
     };
     seen_from_state(Some(&state))
+}
+
+// ── a crawl state that cannot be read (dec-bj7vt1, int-gmrvvh#ac5) ──
+
+/// What a tick does about a crawl state it cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadableAction {
+    /// Leave it: it may be a worker's write under way, or a person's.
+    Wait,
+    /// Rename it aside: it has been unreadable for a whole interval, and
+    /// nothing has written it for as long.
+    MoveAside,
+}
+
+/// Whether to move an unreadable crawl state aside: once one crawl interval
+/// has passed since this daemon (or the one before it) first saw it
+/// unreadable, and since the file was last written. The worker writes
+/// through an atomic rename, so a file a worker is writing is never
+/// unreadable for long; the mtime makes sure of it. An mtime further ahead
+/// than one interval was written by a wrong clock and says nothing (the
+/// first sighting alone decides), as for every other stamp (dec-cr94ew); a
+/// nearer one holds until it is an interval old. No mtime (it could not be
+/// read) leaves the first sighting alone too. A first sighting ahead of the
+/// clock has not elapsed. Pure.
+pub fn unreadable_action(
+    first_seen_ms: u64,
+    mtime_ms: Option<u64>,
+    now_ms: u64,
+) -> UnreadableAction {
+    let mtime_ms = mtime_ms.filter(|at| *at <= now_ms.saturating_add(CRAWL_DUE_MS));
+    if elapsed(now_ms, Some(first_seen_ms), CRAWL_DUE_MS) && elapsed(now_ms, mtime_ms, CRAWL_DUE_MS)
+    {
+        UnreadableAction::MoveAside
+    } else {
+        UnreadableAction::Wait
+    }
+}
+
+/// When this daemon first saw the crawl state unreadable, while it still
+/// is; 0 when it reads (or is not there).
+static UNREADABLE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `UNREADABLE_SINCE_MS` for the heartbeat.
+fn unreadable_since_ms() -> Option<u64> {
+    match UNREADABLE_SINCE_MS.load(Ordering::SeqCst) {
+        0 => None,
+        at => Some(at),
+    }
+}
+
+/// How many crawl states moved aside are kept: the newest three.
+const UNREADABLE_KEPT: usize = 3;
+
+/// What a crawl state moved aside is renamed to, followed by the epoch ms.
+const UNREADABLE_PREFIX: &str = "crawl-state.json.unreadable-";
+
+/// Keep the newest `UNREADABLE_KEPT` crawl states moved aside in `data` and
+/// delete the older ones: only files of that name, never anything else.
+fn prune_unreadable(data: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return;
+    };
+    let mut moved: Vec<(u64, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let ms = name.strip_prefix(UNREADABLE_PREFIX)?;
+            if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((ms.parse().ok()?, entry.path()))
+        })
+        .collect();
+    moved.sort_by(|a, b| b.cmp(a));
+    for (_, path) in moved.into_iter().skip(UNREADABLE_KEPT) {
+        // A link or a directory moved aside goes as itself, never through.
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = gone {
+            eprintln!("bite daemon: cannot remove an old unreadable crawl state: {e}");
+        }
+    }
+}
+
+/// The crawl state in `data` as `seen` read it, looked after: a readable
+/// one (or none) ends any count of it being unreadable; an unreadable one
+/// is counted from the first time it was seen so, and moved aside to
+/// `crawl-state.json.unreadable-<ms>` once `unreadable_action` says so (a
+/// link, a directory or an oversize file the same way, renamed as itself).
+/// True when it was moved this tick: the next tick reads `never_run`.
+fn look_after_unreadable(data: &std::path::Path, seen: &Seen, now_ms: u64) -> bool {
+    if seen.state != "unknown" {
+        UNREADABLE_SINCE_MS.store(0, Ordering::SeqCst);
+        return false;
+    }
+    // First seen now, or as the daemon before this one saw it; a sighting
+    // ahead of the clock (it stepped back) counts from now.
+    let first_seen = unreadable_since_ms().map_or(now_ms, |at| at.min(now_ms));
+    UNREADABLE_SINCE_MS.store(first_seen, Ordering::SeqCst);
+    let path = data.join("crawl-state.json");
+    let mtime_ms = std::fs::symlink_metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64);
+    if unreadable_action(first_seen, mtime_ms, now_ms) == UnreadableAction::Wait {
+        return false;
+    }
+    let mut at_ms = now_ms;
+    let aside = loop {
+        let aside = data.join(format!("{UNREADABLE_PREFIX}{at_ms}"));
+        if std::fs::symlink_metadata(&aside).is_err() {
+            break aside;
+        }
+        at_ms += 1;
+    };
+    match std::fs::rename(&path, &aside) {
+        Ok(()) => {
+            UNREADABLE_SINCE_MS.store(0, Ordering::SeqCst);
+            prune_unreadable(data);
+            true
+        }
+        Err(e) => {
+            // A folder that is not writable: the status's hint names the
+            // step for a person, and the next tick tries again.
+            eprintln!("bite daemon: cannot move the unreadable crawl state aside: {e}");
+            false
+        }
+    }
 }
 
 /// `Seen` for a crawl state that was read elsewhere: `None` when there is
@@ -1658,7 +1801,32 @@ fn tick() -> Tick {
     let now = crate::index::now_ms();
     settle_own_start(now);
     let data = bite_core::config::data_dir();
+    let mut detail = serde_json::Map::new();
+    let mut error: Option<String> = None;
+    // The store first (dec-sp347e, int-gmrvvh#ac4): one whose own files
+    // cannot be read is moved aside and an empty one opened, before
+    // anything ingests into it. Once open it stays open for the daemon's
+    // life, so this costs nothing after the first tick.
+    match crate::index::daemon_store_check(now) {
+        Ok(crate::index::StoreCheck::Rebuilt { .. }) => {
+            detail.insert("rebuilt".into(), json!(true));
+        }
+        Ok(crate::index::StoreCheck::Ready | crate::index::StoreCheck::Unavailable) => {}
+        Err(e) => error = Some(e),
+    }
+    // After a rebuild the next crawl must be a full one: the crawl state's
+    // watermark and mirrors are cleared once no crawl is alive to write
+    // them back.
+    if let Err(e) = crate::index::clear_crawl_state_after_rebuild() {
+        error = error.or(Some(e));
+    }
     let seen = read_crawl_state_from(&data);
+    // A crawl state that has stayed unreadable for an interval is moved
+    // aside (dec-bj7vt1): this tick still reads it as `unknown` and starts
+    // nothing, and the next one reads `never_run`, a full crawl.
+    if look_after_unreadable(&data, &seen, now) {
+        detail.insert("crawl_state_moved_aside".into(), json!(true));
+    }
     let crawler_alive = crate::index::crawl_running();
     let silent = silent_failures(&seen, crawler_alive);
     let cap_ms = backoff_cap_ms();
@@ -1703,11 +1871,9 @@ fn tick() -> Tick {
         return Tick::Stopped;
     }
 
-    let mut detail = serde_json::Map::new();
     let mut crawl_pid: Option<u32> = None;
     let mut crawl_left = false;
     let mut stopped_early = false;
-    let mut error: Option<String> = None;
     let mut crawl_started_ms = last_spawn_ms();
 
     // Two crawls side by side rest on process state, never on the clock
@@ -1841,6 +2007,7 @@ fn tick() -> Tick {
             by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
             install_failures: install.book.failures,
             install_last_ms: install.book.last_ms,
+            unreadable_since_ms: unreadable_since_ms(),
         },
         clean: error.is_none(),
         stopped_early,
@@ -1984,6 +2151,7 @@ fn step_aside(path: &std::path::Path, count: u64) -> Value {
         by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
         install_failures: InstallBook::load().failures,
         install_last_ms: InstallBook::load().last_ms,
+        unreadable_since_ms: unreadable_since_ms(),
     };
     if let Err(e) = write_heartbeat(&beat) {
         // The reason to go stands whatever this says.
@@ -3404,6 +3572,118 @@ mod tests {
         }
     }
 
+    /// int-gmrvvh#ac5: no failure stops the indexer for good. A crawl state
+    /// that cannot be read is moved aside once it has been unreadable for a
+    /// whole interval and nothing has written it for as long, so a worker
+    /// mid-write never loses its file and nobody has to move it by hand
+    /// (dec-bj7vt1).
+    #[test]
+    fn an_unreadable_crawl_state_is_moved_aside_after_one_interval() {
+        use UnreadableAction::{MoveAside, Wait};
+        let now = 1_800_000_000_000;
+        let i = CRAWL_DUE_MS;
+        let cases = [
+            ("young file, just seen", now, Some(now - 1_000), Wait),
+            (
+                "young file, seen long ago",
+                now - 2 * i,
+                Some(now - 60_000),
+                Wait,
+            ),
+            ("old file, just seen", now, Some(now - 2 * i), Wait),
+            (
+                "old file, seen an interval ago",
+                now - i,
+                Some(now - i),
+                MoveAside,
+            ),
+            (
+                "old file, seen long ago",
+                now - 3 * i,
+                Some(now - 5 * i),
+                MoveAside,
+            ),
+            (
+                "mtime a little ahead of the clock",
+                now - 2 * i,
+                Some(now + 60_000),
+                Wait,
+            ),
+            (
+                "mtime far ahead of the clock",
+                now - 2 * i,
+                Some(now + 2 * i),
+                MoveAside,
+            ),
+            ("mtime far ahead, just seen", now, Some(now + 2 * i), Wait),
+            ("no mtime, seen an interval ago", now - i, None, MoveAside),
+            ("no mtime, just seen", now - 1_000, None, Wait),
+            (
+                "first sighting ahead of the clock",
+                now + 60_000,
+                Some(now - 2 * i),
+                Wait,
+            ),
+        ];
+        for (what, first_seen, mtime, expected) in cases {
+            assert_eq!(
+                unreadable_action(first_seen, mtime, now),
+                expected,
+                "{what}"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac5: the move keeps the newest three crawl states moved
+    /// aside and deletes only older files of that name.
+    #[test]
+    fn only_the_newest_three_unreadable_crawl_states_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        for ms in [10, 40, 20, 30, 50] {
+            std::fs::write(data.join(format!("{UNREADABLE_PREFIX}{ms}")), b"x").unwrap();
+        }
+        std::fs::write(data.join("crawl-state.json.unreadable-old"), b"x").unwrap();
+        std::fs::write(data.join("index.lance.corrupt-1"), b"x").unwrap();
+        prune_unreadable(data);
+        let mut left: Vec<String> = std::fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "crawl-state.json.unreadable-30",
+                "crawl-state.json.unreadable-40",
+                "crawl-state.json.unreadable-50",
+                "crawl-state.json.unreadable-old",
+                "index.lance.corrupt-1",
+            ]
+        );
+    }
+
+    /// A heartbeat from before `unreadable_since_ms` reads with none, and a
+    /// heartbeat with none leaves the key out.
+    #[test]
+    fn the_first_sighting_of_an_unreadable_crawl_state_rides_the_heartbeat() {
+        let old: Heartbeat = serde_json::from_value(json!({
+            "last_tick_ms": 1, "action": "none", "pid": 2, "version": "0.5.0",
+            "crawl_started_ms": null,
+        }))
+        .unwrap();
+        assert_eq!(old.unreadable_since_ms, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("unreadable_since_ms"));
+        let seen = Heartbeat {
+            unreadable_since_ms: Some(7),
+            ..old
+        };
+        let back: Heartbeat = serde_json::from_str(&serde_json::to_string(&seen).unwrap()).unwrap();
+        assert_eq!(back.unreadable_since_ms, Some(7));
+    }
+
     /// A state file that is a link, a directory or far larger than bite
     /// writes it is not read.
     #[test]
@@ -3507,6 +3787,7 @@ mod tests {
             by_launchd: Some(false),
             install_failures: 0,
             install_last_ms: None,
+            unreadable_since_ms: None,
         }
     }
 
@@ -4164,6 +4445,7 @@ mod tests {
             by_launchd: Some(true),
             install_failures: 0,
             install_last_ms: None,
+            unreadable_since_ms: None,
         };
         let text = serde_json::to_string(&beat).unwrap();
         assert_eq!(
@@ -4189,6 +4471,7 @@ mod tests {
         let failing = Heartbeat {
             install_failures: 2,
             install_last_ms: Some(6),
+            unreadable_since_ms: None,
             ..beat
         };
         let text = serde_json::to_string(&failing).unwrap();

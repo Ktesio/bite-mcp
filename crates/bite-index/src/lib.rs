@@ -5,8 +5,8 @@ pub mod test_support;
 use std::path::Path;
 
 pub use store::{
-    EntityIndex, Hit, IndexStats, IngestStats, LockError, Record, SearchQuery, SearchResult,
-    WriteGuard,
+    classify_open_error, EntityIndex, Hit, IndexError, IndexStats, IngestStats, LockError, Record,
+    SearchQuery, SearchResult, StoreOpenFailure, WriteGuard,
 };
 
 /// One recorded `index_forget` scope. Records whose (app, container) match a
