@@ -100,6 +100,26 @@ whole of a cancel's hold. A tick that starts a crawl waits up to 10 s
 for it, so a short crawl is indexed by the same tick; a longer one is
 left running for later ticks.
 
+The crawl worker a tick starts must be the one this `bite` builds, which
+`bite install-helper` stamps beside it (`bin/bite-crawl.stamp`). When it
+is missing or another version installed it, the tick starts no crawl and
+runs `bite install-helper --force` in the background instead, with its
+output in `install-helper.log` in the data dir; the next tick after it
+finishes crawls. An install that fails (no Swift toolchain, say) is
+retried after 15 minutes, then 30, 60 and on up to `auto_refresh_hours`,
+and `bite index status` shows the indexer `blocked` with a hint to run
+`bite install-helper --force` and read what it says.
+
+No failure stops the indexer for good. An index store whose own files
+cannot be read is renamed to `index.lance.corrupt-<ms>` in the data dir
+(kept, never deleted: remove it once it is not needed) and an empty one
+takes its place; the next crawl is a full one, and scopes `bite index
+forget` recorded stay out. `bite index status` shows `rebuilt` for 30 days
+after. A store that cannot be opened for a reason around it (a permission,
+a full disk) is left where it is. A `crawl-state.json` that stays
+unreadable for 15 minutes is renamed to `crawl-state.json.unreadable-<ms>`
+(the newest three are kept), and the next tick starts a full crawl.
+
 One daemon runs per data dir: a second exits 1 at once and names the
 holder. SIGTERM or SIGINT stop it cleanly (exit 0), also mid-tick, and a
 second signal ends one that is stuck in a long step, so it can run under
