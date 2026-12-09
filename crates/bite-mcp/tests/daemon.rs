@@ -418,6 +418,79 @@ fn one_crawl_at_a_time() {
     home.end_the_crawl();
 }
 
+/// int-gmrvvh#ac1: a killed indexer is relaunched by launchd, and its first
+/// tick resumes from on-disk state without starting a second crawl beside a
+/// live one. The relaunch is launchd's `KeepAlive`, which the agent's plist
+/// carries and `login_item::tests::the_plist_holds_the_label_the_program_and_how_to_run_it`
+/// pins (and `plutil_reads_the_plist_as_launchd_will` reads back); here the
+/// relaunched daemon is a fresh `bite daemon run --once`, as launchd starts
+/// it, after the daemon before it was SIGKILLed mid-crawl.
+///
+/// The crawl outlives the killed daemon (a process group of its own) and
+/// keeps its pidfile; the new daemon's tick starts no second crawl, keeps
+/// the start stamp the heartbeat left (the spacing goes on from it) and
+/// counts no silent failure for a crawl that is still running. When that
+/// crawl ends, a later tick ingests what it staged and starts nothing.
+#[test]
+fn a_relaunched_daemon_resumes_beside_the_live_crawl_it_left() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    // Thirty seconds: the first tick waits ten on it before its heartbeat,
+    // and the kill, the relaunch and its tick come well inside the rest.
+    let first = Daemon::start(home.daemon("sleep:30", &["--interval-secs", "60"]));
+    home.wait_for("the first tick to start a crawl", 90, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["crawl_started_ms"].is_u64())
+    });
+    let before = last_heartbeat(&home.data()).expect("the first tick's heartbeat");
+    assert_eq!(before["action"], "spawned", "beat: {before}");
+    assert_eq!(home.calls(), 1);
+    let crawl = home.crawl_pid().expect("the crawl's pidfile");
+    let started = before["crawl_started_ms"].as_u64().expect("a start stamp");
+    let silent = before["silent_failures"].as_u64().expect("a silent count");
+
+    // SIGKILL the daemon, not the crawl: a crash, no clean exit.
+    let mut killed = first.end();
+    // SAFETY: a signal to a process this test started.
+    unsafe {
+        libc::kill(killed.id() as i32, libc::SIGKILL);
+    }
+    assert!(!killed.wait().expect("reap the killed daemon").success());
+    assert!(
+        pid_alive(crawl),
+        "the crawl outlives the daemon that started it"
+    );
+    assert_eq!(home.crawl_pid(), Some(crawl), "and keeps its pidfile");
+
+    // The relaunched daemon's first tick: no second crawl beside the live
+    // one, and what the heartbeat held carries on.
+    let resumed = tick(&home, "sleep:30", "the relaunched daemon's first tick");
+    assert_eq!(resumed["action"], "waited", "tick: {resumed}");
+    assert_eq!(home.calls(), 1, "no second crawl beside the live one");
+    assert_eq!(home.crawl_pid(), Some(crawl));
+    assert_eq!(
+        resumed["crawl_started_ms"].as_u64(),
+        Some(started),
+        "the start stamp is inherited, not reset: {resumed}"
+    );
+    assert_eq!(
+        resumed["silent_failures"].as_u64(),
+        Some(silent),
+        "a crawl still running is no silent failure: {resumed}"
+    );
+
+    // The crawl ends on its own; a later tick ingests what it staged and
+    // goes on, starting nothing (its `done` is younger than the spacing).
+    home.wait_for("the crawl to end", 90, |_| !pid_alive(crawl));
+    let after = tick(&home, "sleep:30", "a tick after the crawl ended");
+    assert_eq!(after["action"], "ingested", "tick: {after}");
+    assert_eq!(home.calls(), 1, "nothing more was started: {after}");
+    assert_eq!(after["crawl_started_ms"].as_u64(), Some(started));
+    assert_eq!(after["silent_failures"].as_u64(), Some(silent));
+    let status = home.status();
+    assert_eq!(status["total"], 3, "status: {status}");
+    assert_eq!(status["pending_batches"], 0, "status: {status}");
+}
+
 /// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or SIGINT,
 /// also mid-tick, leaving no half-written heartbeat.
 #[test]

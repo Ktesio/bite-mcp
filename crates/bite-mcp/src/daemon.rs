@@ -541,13 +541,25 @@ pub fn read_access_granted(path: &std::path::Path) -> Option<u64> {
     stamp.get("at_ms").and_then(Value::as_u64)
 }
 
-/// The crawl-start stamp a daemon may inherit from `beat`. One the clock
-/// has left behind, from a clock that was ahead when the crawl started,
-/// would hold every later daemon off a crawl until the clock passed it:
-/// further than one interval ahead of now it counts as nothing recorded.
+/// The crawl-start stamp a daemon may inherit from `beat`, read on the
+/// clock as it is now (see `own_start_on_clock`).
 pub fn trusted_crawl_started(beat: &Heartbeat, now_ms: u64) -> Option<u64> {
-    beat.crawl_started_ms
+    own_start_on_clock(beat.crawl_started_ms, now_ms)
+}
+
+/// A daemon's own crawl-start stamp, read against the clock as it is now:
+/// the wrong-clock rule `crawl_due_at` applies to the other stamps
+/// (dec-cr94ew, dec-1gx129). A stamp further than one interval ahead of
+/// now was written by a clock that was ahead, and holding until the clock
+/// reached it could be forever: it counts as nothing recorded. A nearer
+/// one (the clock stepped back since the start) is read as now, so it
+/// holds one interval from here and no more, where the stamp itself would
+/// hold until the clock had caught up with it and an interval after that.
+/// A stamp at or behind now is what it says. Pure.
+pub fn own_start_on_clock(started_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    started_ms
         .filter(|started| *started <= now_ms.saturating_add(CRAWL_DUE_MS))
+        .map(|started| started.min(now_ms))
 }
 
 /// The one word for what a tick did, the heaviest first.
@@ -748,6 +760,53 @@ pub fn sleep_unstopped(ms: u64) -> bool {
         left -= slice;
     }
     stopped()
+}
+
+/// How many slices of `WAIT_SLICE_MS` make up `ms`: the most a
+/// `sleep_until` counts before it gives up on the clock.
+fn slices_in(ms: u64) -> u64 {
+    ms.div_ceil(WAIT_SLICE_MS)
+}
+
+/// Sleep until the wall clock reaches `deadline_ms`, in slices of at most
+/// `WAIT_SLICE_MS` (dec-1gx129, int-gmrvvh#ac2). Pure but for what it is
+/// given: `now` reads the wall clock, `sleep` sleeps a number of
+/// milliseconds, `stopped` says whether a stop was asked for.
+///
+/// It ends at whichever comes first:
+/// - the wall clock at or past the deadline (`Satisfied`). After a wake
+///   from sleep the clock has jumped past it during one slice, so the
+///   next tick runs at once: on macOS a sleeping thread's slices do not
+///   elapse while the Mac sleeps, and a sleep that only counted them
+///   would cost a whole interval after every wake;
+/// - `max_slices` slices counted (`TimedOut`), one interval's worth, so a
+///   clock stepped back never makes it wait longer than one interval;
+/// - a stop (`Stopped`), seen before each slice, so within one slice.
+///
+/// A deadline already behind the clock (a tick that took longer than the
+/// interval) sleeps not at all.
+fn sleep_until(
+    deadline_ms: u64,
+    now: &dyn Fn() -> u64,
+    sleep: &mut dyn FnMut(u64),
+    stopped: &dyn Fn() -> bool,
+    max_slices: u64,
+) -> WaitOutcome {
+    let mut slices = 0;
+    loop {
+        if stopped() {
+            return WaitOutcome::Stopped;
+        }
+        let now_ms = now();
+        if now_ms >= deadline_ms {
+            return WaitOutcome::Satisfied;
+        }
+        if slices >= max_slices {
+            return WaitOutcome::TimedOut;
+        }
+        sleep((deadline_ms - now_ms).min(WAIT_SLICE_MS));
+        slices += 1;
+    }
 }
 
 /// How a `wait_until` ended.
@@ -980,11 +1039,18 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
                 )),
             };
         }
-        // Ticks keep to the wall clock: the sleep is what is left of the
-        // interval after the tick, so a long tick does not drift.
-        if sleep_unstopped(
-            interval_ms.saturating_sub(crate::index::now_ms().saturating_sub(started_ms)),
-        ) {
+        // Ticks keep to the wall clock (dec-1gx129): the next one is due
+        // one interval after this one started, so a long tick does not
+        // drift, a wake from sleep ticks at once, and a clock stepped back
+        // waits at most one interval of slices.
+        let next_tick = sleep_until(
+            started_ms.saturating_add(interval_ms),
+            &crate::index::now_ms,
+            &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            &stopped,
+            slices_in(interval_ms),
+        );
+        if next_tick == WaitOutcome::Stopped {
             break;
         }
     }
@@ -1156,6 +1222,25 @@ fn forget_starts() {
     *SILENT_COUNTED_FOR.lock().unwrap() = None;
 }
 
+/// Put this process's own start stamp on the clock as it is now
+/// (`own_start_on_clock`), before a tick reads it for anything: the
+/// decision, the silent-failure accounting and the heartbeat all see the
+/// same stamp. Stored back, so a stamp from before a step back no longer
+/// outweighs the next start in `remember_start`'s `fetch_max`, and the
+/// start already counted as silent stays counted under its new stamp.
+fn settle_own_start(now_ms: u64) {
+    let stored = last_spawn_ms();
+    let settled = own_start_on_clock(stored, now_ms);
+    if settled == stored {
+        return;
+    }
+    LAST_SPAWN_MS.store(settled.unwrap_or(0), Ordering::SeqCst);
+    let mut counted = SILENT_COUNTED_FOR.lock().unwrap();
+    if *counted == stored {
+        *counted = settled;
+    }
+}
+
 /// A start remembered by this process or inherited from the heartbeat
 /// here on too, when it is later than what this process remembers.
 fn remember_start(started_ms: Option<u64>) {
@@ -1290,6 +1375,7 @@ fn silent_after(last: LastStart, silent: u64) -> u64 {
 fn tick() -> Tick {
     reap_finished_crawls();
     let now = crate::index::now_ms();
+    settle_own_start(now);
     let seen = read_crawl_state_from(&bite_core::config::data_dir());
     let crawler_alive = crate::index::crawl_running();
     let silent = silent_failures(&seen, crawler_alive);
@@ -1320,6 +1406,18 @@ fn tick() -> Tick {
     let mut error: Option<String> = None;
     let mut crawl_started_ms = last_spawn_ms();
 
+    // Two crawls side by side rest on process state, never on the clock
+    // (int-gmrvvh#ac2): `decide` never spawns beside a crawler the pidfile
+    // names and the process table shows alive, and `spawn_crawl` looks
+    // again under `.spawn.lock`, an flock one spawner holds at a time. A
+    // clock step moves only the gates that space crawls one after another.
+    //
+    // The one window left: a daemon killed between `spawn_crawl`'s
+    // `Command::spawn` and its write of `crawl.pid`. The worker runs on,
+    // in a process group of its own, but nothing names it; the kernel
+    // drops the spawn lock with the dead daemon, so the next daemon finds
+    // no pidfile and starts a second crawl beside it. Closing it needs the
+    // worker to hold a lock of its own (asm-hhcsx2).
     if plan.spawn {
         match crate::index::spawn_crawl(&json!({})) {
             Ok(started) if started["started"].as_bool() == Some(true) => {
@@ -3179,15 +3277,265 @@ mod tests {
             trusted_crawl_started(&b, 3 * CRAWL_DUE_MS),
             Some(2 * CRAWL_DUE_MS)
         );
-        // exactly one interval ahead: kept, the clock may have stepped
-        assert_eq!(
-            trusted_crawl_started(&b, CRAWL_DUE_MS),
-            Some(2 * CRAWL_DUE_MS)
-        );
+        // exactly one interval ahead: kept, the clock may have stepped, and
+        // read as now so it holds one interval from here (dec-1gx129)
+        assert_eq!(trusted_crawl_started(&b, CRAWL_DUE_MS), Some(CRAWL_DUE_MS));
         // further: written by a clock that was ahead
         assert_eq!(trusted_crawl_started(&b, CRAWL_DUE_MS - 1), None);
         b.crawl_started_ms = None;
         assert_eq!(trusted_crawl_started(&b, 3 * CRAWL_DUE_MS), None);
+    }
+
+    /// A fake wall clock for `sleep_until`: each sleep advances it by what
+    /// was asked, plus a jump after a given slice. Returns the outcome and
+    /// the sleeps asked for, counted, never timed.
+    fn sleep_on_a_fake_clock(
+        start_ms: u64,
+        deadline_ms: u64,
+        max_slices: u64,
+        jump: Option<(usize, i64)>,
+        stop_after: Option<usize>,
+    ) -> (WaitOutcome, Vec<u64>) {
+        let clock = std::cell::Cell::new(start_ms);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = sleep_until(
+            deadline_ms,
+            &|| clock.get(),
+            &mut |ms| {
+                asked.borrow_mut().push(ms);
+                let mut at = clock.get() + ms;
+                if let Some((slice, by)) = jump {
+                    if asked.borrow().len() == slice {
+                        at = at.saturating_add_signed(by);
+                    }
+                }
+                clock.set(at);
+            },
+            &|| stop_after.is_some_and(|after| asked.borrow().len() >= after),
+            max_slices,
+        );
+        (out, asked.into_inner())
+    }
+
+    /// int-gmrvvh#ac2: ticks are scheduled by wall-clock time, so after a
+    /// wake from sleep the next tick runs within one interval (here: at the
+    /// end of the slice the wake landed in), and a clock stepped back never
+    /// makes the wait longer than one interval of slices. A stop ends it
+    /// within one slice; a tick that overran its interval does not sleep.
+    #[test]
+    fn the_next_tick_keeps_to_the_wall_clock() {
+        let start = 1_000_000;
+        let interval = 1_000;
+        let slices = slices_in(interval);
+        assert_eq!(slices, 10);
+        assert_eq!(slices_in(250), 3, "a part slice is a slice");
+        let at_most_slices = |asked: &[u64]| asked.iter().all(|ms| *ms <= WAIT_SLICE_MS);
+
+        // normal: ten slices of 100 ms and the deadline is reached
+        let (out, asked) = sleep_on_a_fake_clock(start, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![100; 10]));
+        // what is left of the interval after a tick that took 950 ms: the
+        // last slice is cut to the deadline
+        let (out, asked) = sleep_on_a_fake_clock(start + 950, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![50]));
+
+        // a wake: the wall clock jumps an hour during the third slice, and
+        // the next tick runs at its end, not seven slices later
+        let (out, asked) =
+            sleep_on_a_fake_clock(start, start + interval, slices, Some((3, 3_600_000)), None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![100; 3]));
+
+        // a clock stepped back an hour during the second slice: the deadline
+        // is an hour away again, and the wait still ends after one
+        // interval's worth of slices
+        let (out, asked) =
+            sleep_on_a_fake_clock(start, start + interval, slices, Some((2, -3_600_000)), None);
+        assert_eq!(out, WaitOutcome::TimedOut);
+        assert_eq!(asked.len() as u64, slices);
+        assert!(at_most_slices(&asked));
+        assert!(asked.iter().sum::<u64>() <= interval);
+
+        // a stop raised during the fourth slice ends the wait at its end,
+        // and one asked for before the wait sleeps not at all
+        let (out, asked) = sleep_on_a_fake_clock(start, start + interval, slices, None, Some(4));
+        assert_eq!((out, asked), (WaitOutcome::Stopped, vec![100; 4]));
+        let (out, asked) = sleep_on_a_fake_clock(start, start + interval, slices, None, Some(0));
+        assert_eq!((out, asked), (WaitOutcome::Stopped, vec![]));
+
+        // a tick that took longer than the interval: the next one is due
+        let (out, asked) =
+            sleep_on_a_fake_clock(start + 5 * interval, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![]));
+        // the deadline exactly: due, no sleep
+        let (out, asked) =
+            sleep_on_a_fake_clock(start + interval, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![]));
+    }
+
+    /// int-gmrvvh#ac2: the daemon's own crawl-start stamp is read with the
+    /// wrong-clock rule of the other stamps. Further than one interval
+    /// ahead of now it counts as nothing recorded; nearer, it holds one
+    /// interval from now and no more; at or behind now it is what it says.
+    /// The hold `crawl_due_at` names follows, so a clock stepped back
+    /// stalls a crawl for one interval at most.
+    #[test]
+    fn an_own_start_ahead_of_the_clock_holds_at_most_one_interval() {
+        let now: u64 = 100_000_000;
+        let interval = CRAWL_DUE_MS;
+        // (stamp relative to now, what it reads as, relative to now)
+        for (stamp, read_as) in [
+            (None, None),
+            (Some(-(interval as i64) * 4), Some(-(interval as i64) * 4)),
+            (Some(-60_000), Some(-60_000)),
+            (Some(0), Some(0)),
+            (Some(1), Some(0)),
+            (Some(60_000), Some(0)),
+            (Some(interval as i64), Some(0)),
+            (Some(interval as i64 + 1), None),
+            (Some(3 * 3_600_000), None),
+        ] {
+            let on = |rel: i64| now.saturating_add_signed(rel);
+            assert_eq!(
+                own_start_on_clock(stamp.map(on), now),
+                read_as.map(on),
+                "stamp {stamp:?}"
+            );
+            // what holds a crawl that is otherwise due
+            let mut input = reading("done", Some(now - 2 * interval), None);
+            input.last_spawn_ms = own_start_on_clock(stamp.map(on), now);
+            let held_until = match crawl_due_at(&input) {
+                CrawlDue::Now => now,
+                CrawlDue::At { at_ms, gate } => {
+                    assert_eq!(gate, Gate::OwnStart, "stamp {stamp:?}");
+                    at_ms
+                }
+                CrawlDue::Never => panic!("a readable state is never Never"),
+            };
+            assert!(
+                held_until <= now + interval,
+                "stamp {stamp:?} holds until {held_until}, past one interval"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac2: a tick settles the in-process stamp on the clock
+    /// before anything reads it, and stores it back: a start from before a
+    /// step back reads as now, and a start already counted as silent stays
+    /// counted under its new stamp (or is forgotten with it).
+    #[test]
+    fn a_tick_settles_its_own_start_on_the_clock() {
+        struct Forgotten;
+        impl Drop for Forgotten {
+            fn drop(&mut self) {
+                forget_starts();
+            }
+        }
+        let _forgotten = Forgotten;
+        let now = 100_000_000;
+
+        forget_starts();
+        remember_start(Some(now + 60_000));
+        *SILENT_COUNTED_FOR.lock().unwrap() = Some(now + 60_000);
+        settle_own_start(now);
+        assert_eq!(last_spawn_ms(), Some(now));
+        assert_eq!(*SILENT_COUNTED_FOR.lock().unwrap(), Some(now));
+        // the next start is no longer outweighed by the stamp from before
+        remember_start(Some(now + 1_000));
+        assert_eq!(last_spawn_ms(), Some(now + 1_000));
+
+        // further than one interval ahead: forgotten, and so is its count
+        forget_starts();
+        remember_start(Some(now + 2 * CRAWL_DUE_MS));
+        *SILENT_COUNTED_FOR.lock().unwrap() = Some(now + 2 * CRAWL_DUE_MS);
+        settle_own_start(now);
+        assert_eq!(last_spawn_ms(), None);
+        assert_eq!(*SILENT_COUNTED_FOR.lock().unwrap(), None);
+
+        // behind the clock: untouched, and so is a count for another start
+        forget_starts();
+        remember_start(Some(now - 60_000));
+        *SILENT_COUNTED_FOR.lock().unwrap() = Some(now - 120_000);
+        settle_own_start(now);
+        assert_eq!(last_spawn_ms(), Some(now - 60_000));
+        assert_eq!(*SILENT_COUNTED_FOR.lock().unwrap(), Some(now - 120_000));
+    }
+
+    /// int-gmrvvh#ac2: a clock step in either direction never starts two
+    /// crawls. Tick one starts a crawl at `t`; before tick two the clock
+    /// steps by `shift` (back or forward, small or days), and every stamp
+    /// the first crawl left is where it was. While the pidfile names a
+    /// live crawler, tick two starts nothing, whatever the clock says:
+    /// that gate is process state (the pidfile, the process table and
+    /// `.spawn.lock`, an flock in `spawn_crawl`), and no stamp enters it.
+    /// `spawn_crawl` has no clock seam to test it at, so `decide` is
+    /// tested: it is where the clock could get in. Once the crawl has
+    /// ended, a step back holds the next start no longer than its gate
+    /// would past the stamps it left (`own_start_on_clock`,
+    /// `sane_updated_at`), and a step forward lets the next one start: one
+    /// after another, never two side by side.
+    #[test]
+    fn a_clock_step_never_starts_a_second_crawl() {
+        let t: u64 = 1_000_000_000_000;
+        let interval = CRAWL_DUE_MS as i64;
+        let hour = 3_600_000_i64;
+        let shifts = [
+            -3 * 24 * hour,
+            -25 * hour,
+            -2 * hour,
+            -2 * interval,
+            -interval - 1,
+            -interval,
+            -60_000,
+            -1,
+            0,
+            1,
+            60_000,
+            interval,
+            2 * hour,
+            3 * 24 * hour,
+        ];
+        for state in [
+            "running",
+            "done",
+            "failed",
+            "cancelled",
+            "blocked",
+            "never_run",
+        ] {
+            for failures in [0, MAX_EAGER_FAILURES + 3] {
+                for shift in shifts {
+                    let now = t.saturating_add_signed(shift);
+                    let input = |alive: bool| TickInput {
+                        crawl_state: state,
+                        bulk_job: false,
+                        crawler_alive: alive,
+                        last_completed_ms: Some(t - 2 * CRAWL_DUE_MS),
+                        updated_at_ms: (state != "never_run").then_some(t),
+                        now_ms: now,
+                        failures,
+                        failure_backoff_ms: 24 * 3_600_000,
+                        staged: 0,
+                        last_spawn_ms: own_start_on_clock(Some(t), now),
+                        blocked_reason: None,
+                        access_granted_ms: Some(t),
+                    };
+                    let case = format!("{state} failures {failures} shift {shift}");
+                    assert!(
+                        !decide(&input(true)).spawn,
+                        "{case}: a second crawl beside a live one"
+                    );
+                    // the crawl has ended: a step back holds the next start
+                    // no longer than its gate would past the stamps it left
+                    // (one interval, or the backoff of a failing crawl)
+                    if shift <= 0 {
+                        if let CrawlDue::At { at_ms, .. } = crawl_due_at(&input(false)) {
+                            let longest = backoff_ms(failures, 24 * 3_600_000).max(CRAWL_DUE_MS);
+                            assert!(at_ms <= t.max(now) + longest, "{case}: held until {at_ms}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// int-ahed10#ac4: `indexer` in `bite index status` carries the
