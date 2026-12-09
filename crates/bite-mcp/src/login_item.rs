@@ -1454,6 +1454,8 @@ mod tests {
             silent_failures: 0,
             detail: serde_json::Value::Null,
             by_launchd: Some(true),
+            install_failures: 0,
+            install_last_ms: None,
         };
         let plist = Some("/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string());
         let status = |installed, age, beat: Option<&Heartbeat>, alive| {
@@ -1549,6 +1551,8 @@ mod tests {
             silent_failures: 0,
             detail: serde_json::Value::Null,
             by_launchd: Some(by_launchd),
+            install_failures: 0,
+            install_last_ms: None,
         };
         let status = |installed, by_launchd| {
             agent_status_from(

@@ -788,10 +788,13 @@ fn tick_input<'a>(
         last_completed_ms: seen.last_completed_ms,
         updated_at_ms: seen.updated_at_ms,
         now_ms: parts.now_ms,
-        // The state's counter, with the attempts only the heartbeat heard of.
+        // The state's counter, with the attempts only the heartbeat heard
+        // of: silent endings and failed installs of the worker.
         failures: seen
             .failures
-            .saturating_add(parts.beat.as_ref().map_or(0, |beat| beat.silent_failures)),
+            .saturating_add(parts.beat.as_ref().map_or(0, |beat| {
+                beat.silent_failures.saturating_add(beat.install_failures)
+            })),
         failure_backoff_ms: parts.failure_backoff_ms,
         staged: parts.staged,
         last_spawn_ms: parts
@@ -1055,21 +1058,48 @@ fn indexer_status_json(parts: &StatusParts<'_>, input: &crate::daemon::TickInput
         let error = scrub(error, 240);
         indexer["detail"]["error"] = json!(error);
     }
+    // The crawl worker's install (dec-2bv5fr), a word only: anything else a
+    // heartbeat holds there reads `unknown`.
+    let install = install_word(beat);
+    if let Some(word) = install {
+        indexer["detail"]["install"] = json!(word);
+    }
     indexer["installed"] = json!(agent.installed);
     indexer["by_hand"] = json!(crate::login_item::run_by_hand(agent.alive, beat));
+    // An install that failed is a block: no crawl starts until a worker
+    // this bite builds is in place, which `bite install-helper` says how.
+    let install_failed = install == Some("failed");
     indexer["state"] = match agent.state {
         State::Unavailable => json!("unavailable"),
         State::NotInstalled => json!("not_installed"),
         State::Starting => json!("starting"),
         State::NotRunning => json!("not_running"),
-        State::Running => json!(crate::daemon::daemon_state(input, tick_failed)),
+        State::Running => json!(crate::daemon::daemon_state(
+            input,
+            tick_failed || install_failed
+        )),
     };
-    indexer["next"] = if agent.alive {
+    // While the worker is being installed, or could not be, no crawl is
+    // scheduled: the next one waits for the worker. `installing` is that
+    // wait, not a block (the state reads as the gates say, `idle` when a
+    // crawl is due), and `detail.install` names it.
+    indexer["next"] = if agent.alive && install.is_none() {
         crate::daemon::next_json(input, parts.now_ms)
     } else {
         crate::daemon::nothing_scheduled()
     };
     indexer
+}
+
+/// `detail.install` of the heartbeat: `installing`, `failed`, or `unknown`
+/// for any other value; None when the heartbeat has none.
+fn install_word(beat: Option<&crate::daemon::Heartbeat>) -> Option<&'static str> {
+    match beat?.detail.get("install")? {
+        Value::Null => None,
+        Value::String(word) if word == "installing" => Some("installing"),
+        Value::String(word) if word == "failed" => Some("failed"),
+        _ => Some("unknown"),
+    }
 }
 
 /// Text from a worker, a store or an OS error, made fit for every client
@@ -1152,6 +1182,16 @@ fn status_hint(
             );
         }
         State::Running => {}
+    }
+    // The crawl worker cannot be installed (dec-2bv5fr): no crawl starts
+    // until it is, and a person can see why from the install's own output.
+    if agent.alive && install_word(parts.beat.as_ref()) == Some("failed") {
+        return Some(
+            "the crawl worker cannot be installed, so no crawl starts: run `bite install-helper \
+             --force` and read its output; the indexer tries again by itself, waiting longer \
+             after each failure"
+                .to_string(),
+        );
     }
     // What a source is missing. Mail's own waits and refusals have their
     // own words below, so it is not named here.
@@ -1508,7 +1548,7 @@ fn parent_is_bite(pid: i32) -> Option<bool> {
 
 /// Was the pidfile written inside the last `window_ms`? A missing or
 /// unreadable stamp is not "just written".
-fn pidfile_is_starting(written_at_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
+pub(crate) fn pidfile_is_starting(written_at_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
     match written_at_ms {
         // A stamp ahead of now is the clock's doing, not a fresh write.
         Some(written) if written <= now_ms => now_ms - written < window_ms,
@@ -4480,6 +4520,8 @@ mod tests {
                 silent_failures: 0,
                 detail: json!({}),
                 by_launchd: Some(by_launchd),
+                install_failures: 0,
+                install_last_ms: None,
             }
         }
 
@@ -5557,6 +5599,61 @@ mod tests {
             s.beat = None;
             s.file = None;
             assert!(s.status().get("hint").is_none(), "{}", s.status());
+        }
+
+        /// int-gmrvvh#ac3: an install of the crawl worker that failed is in
+        /// the heartbeat and shown in status: the indexer reads `blocked`,
+        /// the hint names `bite install-helper` (after a daemon run by hand,
+        /// before what a source is missing), and no crawl is scheduled. An
+        /// install that is running is a wait, not a block.
+        #[test]
+        fn a_failed_install_of_the_worker_blocks_and_names_install_helper() {
+            let mut s = Situation::new(Some(done(NOW - 20 * MINUTE)));
+            s.agent = agent(State::Running, true, 4242);
+            let mut failed = beat(NOW - MINUTE, true);
+            failed.detail = json!({ "install": "failed" });
+            failed.install_failures = 1;
+            failed.install_last_ms = Some(NOW - MINUTE);
+            s.beat = Some(failed);
+            let v = s.status();
+            assert_eq!(v["indexer"]["state"], "blocked", "{v}");
+            assert_eq!(v["indexer"]["detail"]["install"], "failed", "{v}");
+            assert_eq!(v["indexer"]["next"]["action"], "wait", "{v}");
+            let hint = v["hint"].as_str().expect("a hint");
+            assert!(hint.contains("`bite install-helper --force`"), "{hint}");
+            assert!(!hint.contains('/'), "no path: {hint}");
+
+            // It comes before what a source is missing.
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[(
+                    "calendar",
+                    entry(false, Some("needs_permission")),
+                )])),
+            ));
+            let hint = s.status()["hint"].as_str().unwrap().to_string();
+            assert!(hint.contains("bite install-helper"), "{hint}");
+            // And after a daemon run by hand.
+            s.beat.as_mut().unwrap().by_launchd = Some(false);
+            let hint = s.status()["hint"].as_str().unwrap().to_string();
+            assert!(hint.contains("started by hand"), "{hint}");
+
+            // Installing: a wait, not a block.
+            let mut s = Situation::new(Some(done(NOW - 20 * MINUTE)));
+            s.agent = agent(State::Running, true, 4242);
+            let mut installing = beat(NOW - MINUTE, true);
+            installing.detail = json!({ "install": "installing" });
+            s.beat = Some(installing);
+            let v = s.status();
+            assert_eq!(v["indexer"]["state"], "idle", "{v}");
+            assert_eq!(v["indexer"]["detail"]["install"], "installing", "{v}");
+            assert_eq!(v["indexer"]["next"]["action"], "wait", "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+
+            // Any other word is no word of ours.
+            s.beat.as_mut().unwrap().detail = json!({ "install": "/Users/x/bin" });
+            let v = s.status();
+            assert_eq!(v["indexer"]["detail"]["install"], "unknown", "{v}");
         }
 
         /// `last_errors` surfaces exactly when non-empty; the rest of the

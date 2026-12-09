@@ -52,7 +52,21 @@ impl Drop for Home {
         if let Some(pid) = self.crawl_pid() {
             kill(pid);
         }
+        // And whatever install of the worker they started, known by its
+        // command line, never by its pid alone.
+        if let Some(pid) = self.install_pid().filter(|pid| is_install_helper(*pid)) {
+            kill(pid);
+        }
     }
+}
+
+/// Is `pid` a `bite install-helper`, by its command line?
+fn is_install_helper(pid: i32) -> bool {
+    Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("install-helper"))
+        .unwrap_or(false)
 }
 
 impl Home {
@@ -60,12 +74,7 @@ impl Home {
         let home = Home {
             dir: tempfile::tempdir().expect("temp HOME"),
         };
-        std::fs::create_dir_all(home.data().join("bin")).expect("bin dir");
-        std::fs::copy(
-            fake_helper_path(),
-            home.data().join("bin").join("bite-crawl"),
-        )
-        .expect("install the stand-in crawl worker");
+        common::install_worker(&home.data(), &fake_helper_path());
         home
     }
 
@@ -82,13 +91,15 @@ impl Home {
     }
 
     /// `bite` against this HOME. The fake helper stands in for the real one,
-    /// so no verb compiles or starts it.
+    /// so no verb compiles or starts it, and an install of the worker a
+    /// tick starts finds no toolchain: no test runs a real Swift build.
     fn bite(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
         cmd.env("HOME", self.path())
             .env("BITE_HELPER_BIN", fake_helper_path())
             .env_remove("BITE_FAKE_SCENARIO")
             .stdin(Stdio::null());
+        common::no_toolchain(&mut cmd);
         cmd
     }
 
@@ -117,6 +128,7 @@ impl Home {
             .arg("daemon")
             .arg("run")
             .args(args);
+        common::no_toolchain(&mut cmd);
         cmd
     }
 
@@ -140,6 +152,16 @@ impl Home {
     /// be read.
     fn first_crawl_pid(&self) -> Option<i32> {
         first_crawl_pid_in(&self.data())
+    }
+
+    /// The pid of the install of the worker a tick started, while its
+    /// pidfile is there.
+    fn install_pid(&self) -> Option<i32> {
+        std::fs::read_to_string(self.data().join("install.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     fn crawl_pid(&self) -> Option<i32> {
@@ -641,13 +663,15 @@ fn the_lock_is_released_when_the_holder_dies() {
     );
 }
 
-/// A tick that cannot do what it decided says so and exits 1: with no crawl
-/// worker installed there is nothing to start.
+/// A tick that cannot do what it decided says so and exits 1: the crawl
+/// worker in place is this bite's, by its stamp, but cannot be started. (A
+/// worker that is missing is installed instead: see
+/// `a_missing_or_stale_worker_is_installed_before_any_crawl`.)
 #[test]
 fn a_tick_that_cannot_crawl_reports_it() {
     let home = Home::new();
     home.seed_done(Duration::from_secs(20 * 60));
-    std::fs::remove_file(home.data().join("bin").join("bite-crawl")).expect("no worker");
+    break_worker(&home.data());
 
     let out = home
         .daemon("done", &["--once", "--json"])
@@ -659,8 +683,8 @@ fn a_tick_that_cannot_crawl_reports_it() {
     assert!(
         beat["detail"]["error"]
             .as_str()
-            .is_some_and(|e| e.contains("bite-crawl")),
-        "the error names what is missing: {beat}"
+            .is_some_and(|e| e.contains("crawler")),
+        "the error names what could not start: {beat}"
     );
     let status = home.status();
     assert_eq!(
@@ -674,7 +698,7 @@ fn a_tick_that_cannot_crawl_reports_it() {
     // first tick above recorded does not space this one's first tick.
     let looped = Home::new();
     looped.seed_done(Duration::from_secs(20 * 60));
-    std::fs::remove_file(looped.data().join("bin").join("bite-crawl")).expect("no worker");
+    break_worker(&looped.data());
     let child = Daemon::start(looped.daemon("done", &["--interval-secs", "1"]));
     looped.wait_for("the failed tick on disk", 90, |data| {
         last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(child.id())))
@@ -688,6 +712,19 @@ fn a_tick_that_cannot_crawl_reports_it() {
         stop(child, 2).success(),
         "a stop exits 0 whatever the ticks ran into"
     );
+}
+
+/// Make the crawl worker in `data` one that cannot start (its interpreter
+/// does not exist), still stamped as this bite's.
+fn break_worker(data: &Path) {
+    let worker = data.join("bin").join("bite-crawl");
+    std::fs::remove_file(&worker).expect("the worker");
+    std::fs::write(&worker, "#!/nonexistent/bite-test-interpreter\n").expect("a broken worker");
+    std::fs::set_permissions(
+        &worker,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("runnable");
 }
 
 /// A crawl that finishes while the daemon lives is let go: it must not
@@ -1350,4 +1387,216 @@ fn a_forgotten_chat_or_folder_stays_out_of_later_crawls() {
         ],
         "nothing of chat-a or Private came back"
     );
+}
+
+// ── installing the crawl worker (dec-2bv5fr) ──
+
+impl Home {
+    /// A stand-in for what `swift build` leaves: a folder with the helper
+    /// and the crawl worker beside it, which `BITE_HELPER_BUILT` names.
+    fn stand_in_build(&self) -> PathBuf {
+        let built = self.path().join("built");
+        std::fs::create_dir_all(&built).expect("the stand-in build");
+        for name in ["bite-helper", "bite-crawl"] {
+            std::fs::copy(fake_helper_path(), built.join(name)).expect("a stand-in binary");
+        }
+        built.join("bite-helper")
+    }
+
+    /// One tick, with `BITE_HELPER_BUILT` naming `built` when given: what an
+    /// install the tick starts installs from.
+    fn tick_with(&self, built: Option<&Path>, what: &str) -> Value {
+        let mut cmd = self.daemon("done", &["--once", "--json"]);
+        if let Some(built) = built {
+            cmd.env("BITE_HELPER_BUILT", built);
+        }
+        json_of(&cmd.output().expect("run one tick"), what)
+    }
+
+    /// Wait until the install a tick started has ended, and its pidfile is
+    /// still there for the next tick to judge.
+    fn wait_for_the_install(&self) {
+        let pid = self.install_pid().expect("the install's pidfile");
+        self.wait_for("the install to end", 120, |_| !pid_alive(pid));
+    }
+
+    /// The version the crawl worker's stamp names.
+    fn worker_stamp(&self) -> Option<String> {
+        let stamp: Value = serde_json::from_slice(
+            &std::fs::read(self.data().join("bin").join("bite-crawl.stamp")).ok()?,
+        )
+        .ok()?;
+        stamp["bite_version"].as_str().map(str::to_string)
+    }
+
+    /// Move the last failed install back, as if `ago` had passed since.
+    fn age_install(&self, ago: Duration) {
+        let path = self.heartbeat();
+        let mut beat: Value = serde_json::from_slice(&std::fs::read(&path).expect("heartbeat"))
+            .expect("heartbeat JSON");
+        beat["install_last_ms"] = json!(now_ms() - ago.as_millis() as u64);
+        std::fs::write(&path, serde_json::to_vec(&beat).expect("heartbeat JSON"))
+            .expect("heartbeat");
+    }
+
+    /// Register the indexer as launchd would find it: the agent's plist in
+    /// this HOME. Nothing asks launchd.
+    fn register_agent(&self) {
+        let agents = self.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).expect("LaunchAgents");
+        std::fs::write(
+            agents.join(format!("{}.plist", common::LABEL)),
+            "<plist version=\"1.0\"><dict></dict></plist>\n",
+        )
+        .expect("the agent's plist");
+    }
+}
+
+/// int-gmrvvh#ac3: a crawl worker another bite installed (its stamp names
+/// another version) is installed before any crawl: the tick that finds it
+/// starts `bite install-helper --force` and no crawl, and the tick after
+/// the install sees the worker ready and starts exactly one crawl.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_missing_or_stale_worker_is_installed_before_any_crawl() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    common::stamp_worker(&home.data(), "0.0.1-another-bite");
+    let built = home.stand_in_build();
+
+    let beat = home.tick_with(Some(&built), "the tick that finds another bite's worker");
+    assert_eq!(beat["action"], "none", "no crawl: {beat}");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    assert!(home.crawl_pid().is_none(), "no crawl was started: {beat}");
+    assert_eq!(home.calls(), 0);
+    home.wait_for_the_install();
+    assert_eq!(
+        home.worker_stamp().as_deref(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "the install stamped the worker as this bite's"
+    );
+
+    let beat = home.tick_with(Some(&built), "the tick after the install");
+    assert_eq!(beat["action"], "spawned", "the worker is ready: {beat}");
+    assert!(beat["detail"].get("install").is_none(), "{beat}");
+    assert!(beat.get("install_failures").is_none(), "{beat}");
+    assert!(
+        !home.data().join("install.pid").exists(),
+        "the ended install was judged"
+    );
+    home.wait_for("the crawl's record", 30, |_| home.calls() == 1);
+    let beat = home.tick_with(Some(&built), "a tick after the crawl");
+    assert_ne!(beat["action"], "spawned", "{beat}");
+    assert_eq!(home.calls(), 1, "exactly one crawl");
+    assert!(
+        std::fs::read_to_string(home.data().join("install-helper.log")).is_ok(),
+        "the install's output is kept in the data dir"
+    );
+}
+
+/// int-gmrvvh#ac3, int-gmrvvh#ac5: an install that cannot succeed (no
+/// worker to copy, no toolchain) is written to the heartbeat
+/// (`detail.install` `failed`, `install_failures` 1) and shown in
+/// `bite index status` (`blocked`, a hint naming `bite install-helper`). It
+/// goes on the failure ladder: no second install inside its hold, another
+/// after it (the count climbs to 2), and one success resets it.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_impossible_install_is_shown_and_climbs_the_ladder_until_one_succeeds() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    std::fs::remove_file(home.data().join("bin").join("bite-crawl")).expect("no worker");
+    std::fs::remove_file(home.data().join("bin").join("bite-crawl.stamp")).expect("no stamp");
+
+    let beat = home.tick_with(None, "the tick that finds no worker");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    assert_eq!(beat["action"], "none", "{beat}");
+    home.wait_for_the_install();
+    let beat = home.tick_with(None, "the tick after the failed install");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+    assert_eq!(beat["install_failures"], 1, "{beat}");
+    assert!(beat["install_last_ms"].is_u64(), "{beat}");
+    assert!(
+        !home.data().join("install.pid").exists(),
+        "a judged install leaves no pidfile"
+    );
+    assert_eq!(home.calls(), 0, "no crawl without a worker");
+
+    // Inside the hold: no second install. The spawner truncates the log
+    // and writes the pidfile before it answers, so neither may change.
+    let log = home.data().join("install-helper.log");
+    let logged = std::fs::metadata(&log)
+        .expect("the install log")
+        .modified()
+        .ok();
+    let beat = home.tick_with(None, "a tick inside the hold");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+    assert_eq!(beat["install_failures"], 1, "{beat}");
+    assert!(
+        !home.data().join("install.pid").exists(),
+        "no install started"
+    );
+    assert_eq!(
+        std::fs::metadata(&log)
+            .expect("the install log")
+            .modified()
+            .ok(),
+        logged,
+        "no install started"
+    );
+
+    // Shown in status, with a registered agent and a daemon launchd started.
+    home.register_agent();
+    let mut cmd = home.daemon("done", &["--interval-secs", "1"]);
+    cmd.env("XPC_SERVICE_NAME", common::LABEL);
+    let child = Daemon::start(cmd);
+    home.wait_for("the daemon's first tick", 60, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(child.id())))
+    });
+    let status = home.status();
+    let indexer = &status["indexer"];
+    assert_eq!(indexer["state"], "blocked", "status: {status}");
+    assert_eq!(indexer["detail"]["install"], "failed", "status: {status}");
+    assert_eq!(indexer["next"]["action"], "wait", "status: {status}");
+    let hint = status["hint"].as_str().expect("a hint");
+    assert!(hint.contains("`bite install-helper --force`"), "{hint}");
+    assert!(
+        !status
+            .to_string()
+            .contains(&home.path().display().to_string()),
+        "no local path: {status}"
+    );
+    assert_eq!(
+        last_heartbeat(&home.data()).expect("heartbeat")["install_failures"],
+        1,
+        "a restarted daemon keeps the count and its hold"
+    );
+    assert!(stop(child, 5).success());
+
+    // After the hold, it tries again, and the count climbs.
+    home.age_install(Duration::from_secs(16 * 60));
+    let beat = home.tick_with(None, "a tick after the hold");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    home.wait_for_the_install();
+    let beat = home.tick_with(None, "the tick after the second failure");
+    assert_eq!(beat["install_failures"], 2, "{beat}");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+
+    // A second failure holds 30 minutes, and one success resets it all.
+    let built = home.stand_in_build();
+    home.age_install(Duration::from_secs(20 * 60));
+    let beat = home.tick_with(Some(&built), "a tick inside the longer hold");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+    home.age_install(Duration::from_secs(31 * 60));
+    let beat = home.tick_with(Some(&built), "a tick after the longer hold");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    home.wait_for_the_install();
+    let beat = home.tick_with(Some(&built), "the tick after a good install");
+    assert!(
+        beat.get("install_failures").is_none(),
+        "one success resets it: {beat}"
+    );
+    assert!(beat.get("install_last_ms").is_none(), "{beat}");
+    assert!(beat["detail"].get("install").is_none(), "{beat}");
+    assert_eq!(beat["action"], "spawned", "and the crawl starts: {beat}");
 }

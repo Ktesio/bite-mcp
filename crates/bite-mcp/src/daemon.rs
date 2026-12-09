@@ -373,6 +373,22 @@ pub struct Heartbeat {
     /// uninstall a healthy install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_launchd: Option<bool>,
+    /// Installs of the crawl worker in a row that ended with no worker this
+    /// bite builds (dec-2bv5fr). They count on the failure ladder and space
+    /// the next install; one that succeeds resets it. Missing in a
+    /// heartbeat written before the field: none. Left out when none, so a
+    /// healthy heartbeat reads as it did before the field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub install_failures: u64,
+    /// When the last of those failures was seen, which the next install
+    /// attempt waits out its hold from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_last_ms: Option<u64>,
+}
+
+/// Leave a count of nothing out of the heartbeat.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// Whether launchd started this daemon, read once when it starts (see
@@ -987,6 +1003,13 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
         if previous.silent_failures > 0 {
             *SILENT_COUNTED_FOR.lock().unwrap() = started;
         }
+        // Failed installs of the crawl worker stay on the ladder across a
+        // restart, or a missing toolchain would be tried at every start.
+        InstallBook {
+            failures: previous.install_failures,
+            last_ms: previous.install_last_ms,
+        }
+        .store();
     }
 
     // How many daemons in a row stepped aside before any of them ticked,
@@ -1370,16 +1393,297 @@ fn silent_after(last: LastStart, silent: u64) -> u64 {
     }
 }
 
+// ── installing the crawl worker (dec-2bv5fr, int-gmrvvh#ac3) ──
+
+/// Installs of the crawl worker in a row that failed, as this daemon knows
+/// them: its own, or what the heartbeat before it said.
+static INSTALL_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// When the last of those failures was seen; 0 when none is recorded.
+static INSTALL_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How the installs of the crawl worker stand: the failures in a row, and
+/// when the last was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallBook {
+    pub failures: u64,
+    pub last_ms: Option<u64>,
+}
+
+impl InstallBook {
+    fn load() -> Self {
+        InstallBook {
+            failures: INSTALL_FAILURES.load(Ordering::SeqCst),
+            last_ms: match INSTALL_LAST_MS.load(Ordering::SeqCst) {
+                0 => None,
+                at => Some(at),
+            },
+        }
+    }
+
+    fn store(self) {
+        INSTALL_FAILURES.store(self.failures, Ordering::SeqCst);
+        INSTALL_LAST_MS.store(self.last_ms.unwrap_or(0), Ordering::SeqCst);
+    }
+}
+
+/// How long the next install waits after `failures` failed installs in a
+/// row: the failure ladder's own steps from its first rung, 15 minutes,
+/// then 30, 60 and on, doubling up to `cap_ms`. A missing Swift toolchain
+/// is not tried again every minute.
+pub fn install_hold_ms(failures: u64, cap_ms: u64) -> u64 {
+    backoff_ms(
+        failures.saturating_add(MAX_EAGER_FAILURES.saturating_sub(1)),
+        cap_ms,
+    )
+}
+
+/// Does a tick start an install of the crawl worker? Never while it is the
+/// one this bite builds or an install is alive; at once when no install
+/// failed; after the ladder's hold from the last failure otherwise. A
+/// failure stamped further ahead than the cap was written by a wrong clock
+/// and holds nothing; a nearer one keeps holding. Pure.
+pub fn install_due(
+    state: crate::helper::WorkerState,
+    alive: bool,
+    failures: u64,
+    last_ms: Option<u64>,
+    now_ms: u64,
+    cap_ms: u64,
+) -> bool {
+    if state == crate::helper::WorkerState::Ready || alive {
+        return false;
+    }
+    if failures == 0 {
+        return true;
+    }
+    let last = last_ms.filter(|at| *at <= now_ms.saturating_add(cap_ms));
+    elapsed(now_ms, last, install_hold_ms(failures, cap_ms))
+}
+
+/// What a tick does about the crawl worker, from what it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallStep {
+    /// The book after this tick.
+    pub book: InstallBook,
+    /// Start an install now.
+    pub start: bool,
+    /// `detail.install`: `installing` while one is alive or starts now,
+    /// `failed` while the worker is not the one this bite builds and the
+    /// last install failed, absent otherwise.
+    pub word: Option<&'static str>,
+}
+
+/// The install rule of one tick. `state` is the worker's; `alive`, an
+/// install is running; `ended`, an install was started and is no longer
+/// running (its pidfile is there and its process is not); `crawl_due`, the
+/// tick would start a crawl. An install that ended without a worker this
+/// bite builds is one failure more, stamped now; a worker that is ready
+/// resets the book. Pure.
+pub fn install_step(
+    state: crate::helper::WorkerState,
+    alive: bool,
+    ended: bool,
+    crawl_due: bool,
+    book: InstallBook,
+    now_ms: u64,
+    cap_ms: u64,
+) -> InstallStep {
+    if state == crate::helper::WorkerState::Ready {
+        return InstallStep {
+            book: InstallBook {
+                failures: 0,
+                last_ms: None,
+            },
+            start: false,
+            word: None,
+        };
+    }
+    if alive {
+        return InstallStep {
+            book,
+            start: false,
+            word: Some("installing"),
+        };
+    }
+    let book = if ended {
+        InstallBook {
+            failures: book.failures.saturating_add(1),
+            last_ms: Some(now_ms),
+        }
+    } else {
+        book
+    };
+    let start = crawl_due && install_due(state, false, book.failures, book.last_ms, now_ms, cap_ms);
+    let word = if start {
+        Some("installing")
+    } else if book.failures > 0 {
+        Some("failed")
+    } else {
+        None
+    };
+    InstallStep { book, start, word }
+}
+
+/// The pid of the install a daemon started, in the data dir.
+fn install_pid_path(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("install.pid")
+}
+
+/// Where an install's output goes, private, in the data dir.
+fn install_log_path(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("install-helper.log")
+}
+
+/// Is this `ps -o stat= -o comm=` line and `ps -o args=` line a live
+/// `bite install-helper`? A zombie has exited and only waits to be reaped.
+pub fn is_install_process(stat_comm_line: &str, args_line: &str) -> bool {
+    let mut columns = stat_comm_line.trim().splitn(2, char::is_whitespace);
+    let state = columns.next().unwrap_or("");
+    let comm = columns.next().unwrap_or("");
+    !state.is_empty()
+        && !state.starts_with('Z')
+        && executable_is_bite(comm)
+        && args_line
+            .split_whitespace()
+            .any(|arg| arg == "install-helper")
+}
+
+/// The install a daemon started, as its pidfile says: whether there is one
+/// recorded (`pending`), and whether it is alive. Alive is a live
+/// `bite install-helper` at that pid, or a pid that is up behind a pidfile
+/// written moments ago (until its exec completes it shows the spawner's
+/// arguments). When no `ps` could run, a pid that is up is alive: the safe
+/// way round, since an install beside an install is the worse mistake.
+fn install_child(data: &std::path::Path) -> (bool, bool) {
+    let path = install_pid_path(data);
+    let Ok(text) = read_state_file(&path) else {
+        return (false, false);
+    };
+    let pid = String::from_utf8_lossy(&text)
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0);
+    let Some(pid) = pid else {
+        // A pidfile that names no process: an install nobody can see.
+        return (true, false);
+    };
+    if !crate::index::pid_alive(pid) {
+        return (true, false);
+    }
+    let written_ms = std::fs::symlink_metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64);
+    if crate::index::pidfile_is_starting(
+        written_ms,
+        crate::index::now_ms(),
+        crate::index::CRAWL_STARTING_MS,
+    ) {
+        return (true, true);
+    }
+    let read = |ps: &str, columns: &[&str]| {
+        let mut cmd = std::process::Command::new(ps);
+        for column in columns {
+            cmd.args(["-o", column]);
+        }
+        cmd.args(["-p", &pid.to_string()])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    for ps in PS_CANDIDATES {
+        let (Some(stat_comm), Some(args)) = (read(ps, &["stat=", "comm="]), read(ps, &["args="]))
+        else {
+            continue;
+        };
+        return (true, is_install_process(&stat_comm, &args));
+    }
+    (true, true)
+}
+
+/// Start `bite install-helper --force` as a child of this daemon: the
+/// current executable, fixed arguments, nothing on stdin, its output into
+/// the private `install-helper.log`, in a process group of its own like a
+/// crawl, so it outlives the daemon. Never waited for: a Swift build takes
+/// minutes. Its pid goes into `install.pid`.
+fn start_install(data: &std::path::Path) -> Result<u32, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().map_err(|e| format!("cannot name this bite: {e}"))?;
+    let log_path = install_log_path(data);
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&log_path)
+        .map_err(|e| format!("cannot open the install log: {e}"))?;
+    let _ = bite_core::fsops::tighten_file(&log_path);
+    let err = log
+        .try_clone()
+        .map_err(|e| format!("cannot open the install log: {e}"))?;
+    let child = std::process::Command::new(exe)
+        .args(["install-helper", "--force"])
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot start the crawl worker's install: {e}"))?;
+    let pid = child.id();
+    // The handle is not kept: `reap_finished_crawls` collects its exit.
+    drop(child);
+    if let Err(e) =
+        bite_core::fsops::write_private(&install_pid_path(data), pid.to_string().as_bytes())
+    {
+        // An install nobody can see would be started again beside itself.
+        // SAFETY: a plain SIGTERM to the child this daemon just started.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        return Err(format!("cannot record the install: {e}"));
+    }
+    Ok(pid)
+}
+
 /// One tick: read, decide, start a crawl when one is due, ingest what is
 /// staged, and say what happened.
 fn tick() -> Tick {
     reap_finished_crawls();
     let now = crate::index::now_ms();
     settle_own_start(now);
-    let seen = read_crawl_state_from(&bite_core::config::data_dir());
+    let data = bite_core::config::data_dir();
+    let seen = read_crawl_state_from(&data);
     let crawler_alive = crate::index::crawl_running();
     let silent = silent_failures(&seen, crawler_alive);
-    let failures = seen.failures.saturating_add(silent);
+    let cap_ms = backoff_cap_ms();
+    // The crawl worker first (dec-2bv5fr): an install that ended is judged
+    // now, so the failure count the gates read below includes it.
+    let worker = crate::helper::crawl_worker_state(&data);
+    let (install_pending, install_alive) = install_child(&data);
+    let install_ended = install_pending && !install_alive;
+    let settled = install_step(
+        worker,
+        install_alive,
+        install_ended,
+        false,
+        InstallBook::load(),
+        now,
+        cap_ms,
+    );
+    settled.book.store();
+    if install_ended {
+        let _ = std::fs::remove_file(install_pid_path(&data));
+    }
+    let failures = seen
+        .failures
+        .saturating_add(silent)
+        .saturating_add(settled.book.failures);
     let input = TickInput {
         crawl_state: &seen.state,
         bulk_job: seen.bulk,
@@ -1388,7 +1692,7 @@ fn tick() -> Tick {
         updated_at_ms: seen.updated_at_ms,
         now_ms: now,
         failures,
-        failure_backoff_ms: backoff_cap_ms(),
+        failure_backoff_ms: cap_ms,
         staged: crate::index::staged_batches(),
         last_spawn_ms: last_spawn_ms(),
         blocked_reason: seen.reason.as_deref(),
@@ -1418,7 +1722,35 @@ fn tick() -> Tick {
     // drops the spawn lock with the dead daemon, so the next daemon finds
     // no pidfile and starts a second crawl beside it. Closing it needs the
     // worker to hold a lock of its own (asm-hhcsx2).
-    if plan.spawn {
+    //
+    // The worker a crawl runs must be the one this bite builds: when it is
+    // missing or another bite's, the tick starts `bite install-helper
+    // --force` instead (when the ladder lets it), and no crawl until a
+    // later tick finds the worker ready.
+    let mut install = install_step(
+        worker,
+        install_alive,
+        false,
+        plan.spawn,
+        settled.book,
+        now,
+        cap_ms,
+    );
+    if install.start {
+        if let Err(e) = start_install(&data) {
+            install.book = InstallBook {
+                failures: install.book.failures.saturating_add(1),
+                last_ms: Some(now),
+            };
+            install.word = Some("failed");
+            error = Some(e);
+        }
+    }
+    install.book.store();
+    if let Some(word) = install.word {
+        detail.insert("install".into(), json!(word));
+    }
+    if plan.spawn && worker == crate::helper::WorkerState::Ready {
         match crate::index::spawn_crawl(&json!({})) {
             Ok(started) if started["started"].as_bool() == Some(true) => {
                 let pid = started["pid"].as_u64().unwrap_or(0) as u32;
@@ -1507,6 +1839,8 @@ fn tick() -> Tick {
             silent_failures: silent,
             detail: Value::Object(detail),
             by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
+            install_failures: install.book.failures,
+            install_last_ms: install.book.last_ms,
         },
         clean: error.is_none(),
         stopped_early,
@@ -1648,6 +1982,8 @@ fn step_aside(path: &std::path::Path, count: u64) -> Value {
             },
         }),
         by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
+        install_failures: InstallBook::load().failures,
+        install_last_ms: InstallBook::load().last_ms,
     };
     if let Err(e) = write_heartbeat(&beat) {
         // The reason to go stands whatever this says.
@@ -3169,6 +3505,8 @@ mod tests {
             silent_failures: 0,
             detail,
             by_launchd: Some(false),
+            install_failures: 0,
+            install_last_ms: None,
         }
     }
 
@@ -3824,6 +4162,8 @@ mod tests {
             silent_failures: 2,
             detail: serde_json::json!({ "crawl_pid": 11 }),
             by_launchd: Some(true),
+            install_failures: 0,
+            install_last_ms: None,
         };
         let text = serde_json::to_string(&beat).unwrap();
         assert_eq!(
@@ -3844,6 +4184,19 @@ mod tests {
         assert!(!serde_json::to_string(&older)
             .unwrap()
             .contains("by_launchd"));
+        // failed installs of the worker are written only while there are
+        // some, and read back as written
+        let failing = Heartbeat {
+            install_failures: 2,
+            install_last_ms: Some(6),
+            ..beat
+        };
+        let text = serde_json::to_string(&failing).unwrap();
+        assert!(
+            text.ends_with(",\"install_failures\":2,\"install_last_ms\":6}"),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Heartbeat>(&text).unwrap(), failing);
     }
 
     /// int-ahed10#ac2: with no crawler alive and the last completed crawl
@@ -4005,5 +4358,269 @@ mod tests {
             account_last_start(&older, false, Some(start), false),
             LastStart::Silent
         );
+    }
+
+    /// int-gmrvvh#ac5: a failed install of the crawl worker climbs the
+    /// failure ladder from its first rung, 15 minutes, doubling up to the
+    /// cap, so a missing toolchain is not tried every minute.
+    #[test]
+    fn install_hold_climbs_the_failure_ladder() {
+        const MIN_MS: u64 = 60_000;
+        for (failures, want) in [
+            (1, 15 * MIN_MS),
+            (2, 30 * MIN_MS),
+            (3, 60 * MIN_MS),
+            (4, 2 * 3_600_000),
+            (6, 8 * 3_600_000),
+            (8, DAY_MS),
+            (60, DAY_MS),
+        ] {
+            assert_eq!(
+                install_hold_ms(failures, DAY_MS),
+                want,
+                "failures {failures}"
+            );
+        }
+        assert_eq!(install_hold_ms(3, 20 * MIN_MS), 20 * MIN_MS, "the cap wins");
+    }
+
+    /// int-gmrvvh#ac3, int-gmrvvh#ac5: when a tick starts an install of the
+    /// crawl worker.
+    #[test]
+    fn install_due_waits_for_the_ladder_and_never_runs_two() {
+        use crate::helper::WorkerState::{Missing, Ready, Stale};
+        const MIN_MS: u64 = 60_000;
+        let now = 1_000 * DAY_MS;
+        let cap = DAY_MS;
+        for (state, alive, failures, last, want, why) in [
+            (Ready, false, 0, None, false, "the worker is this bite's"),
+            (
+                Ready,
+                false,
+                3,
+                Some(now - DAY_MS),
+                false,
+                "ready wins over the book",
+            ),
+            (Missing, true, 0, None, false, "an install is alive"),
+            (
+                Stale,
+                true,
+                2,
+                Some(now - DAY_MS),
+                false,
+                "an install is alive",
+            ),
+            (Missing, false, 0, None, true, "no failure yet: at once"),
+            (
+                Stale,
+                false,
+                0,
+                None,
+                true,
+                "another bite's worker: at once",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now - 14 * MIN_MS),
+                false,
+                "inside 15 min",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now - 15 * MIN_MS),
+                true,
+                "15 min passed",
+            ),
+            (
+                Missing,
+                false,
+                2,
+                Some(now - 29 * MIN_MS),
+                false,
+                "inside 30 min",
+            ),
+            (
+                Missing,
+                false,
+                2,
+                Some(now - 30 * MIN_MS),
+                true,
+                "30 min passed",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                None,
+                true,
+                "a failure with no time holds nothing",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now + 5 * MIN_MS),
+                false,
+                "a step back holds",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now + 2 * DAY_MS),
+                true,
+                "a wrong clock holds nothing",
+            ),
+        ] {
+            assert_eq!(
+                install_due(state, alive, failures, last, now, cap),
+                want,
+                "{why}: {state:?} alive {alive} failures {failures} last {last:?}"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac3, int-gmrvvh#ac5: one tick's install rule: an install
+    /// that ended with no worker is a failure on the ladder, `failed` stays
+    /// on the heartbeat until the worker is ready, and a ready worker
+    /// resets it.
+    #[test]
+    fn install_step_books_failures_and_resets_on_success() {
+        use crate::helper::WorkerState::{Missing, Ready, Stale};
+        const MIN_MS: u64 = 60_000;
+        let now = 1_000 * DAY_MS;
+        let cap = DAY_MS;
+        let clean = InstallBook {
+            failures: 0,
+            last_ms: None,
+        };
+        let one = InstallBook {
+            failures: 1,
+            last_ms: Some(now - MIN_MS),
+        };
+        let old_one = InstallBook {
+            failures: 1,
+            last_ms: Some(now - 20 * MIN_MS),
+        };
+        // (state, alive, ended, crawl due, book) → (book, start, word)
+        let cases = [
+            (
+                Missing,
+                false,
+                false,
+                true,
+                clean,
+                clean,
+                true,
+                Some("installing"),
+            ),
+            (Missing, false, false, false, clean, clean, false, None),
+            (
+                Stale,
+                true,
+                false,
+                true,
+                clean,
+                clean,
+                false,
+                Some("installing"),
+            ),
+            (
+                Missing,
+                false,
+                true,
+                true,
+                clean,
+                InstallBook {
+                    failures: 1,
+                    last_ms: Some(now),
+                },
+                false,
+                Some("failed"),
+            ),
+            (Missing, false, false, true, one, one, false, Some("failed")),
+            (
+                Missing,
+                false,
+                false,
+                false,
+                one,
+                one,
+                false,
+                Some("failed"),
+            ),
+            (
+                Missing,
+                false,
+                false,
+                true,
+                old_one,
+                old_one,
+                true,
+                Some("installing"),
+            ),
+            (Ready, false, true, true, one, clean, false, None),
+            (Ready, true, false, true, old_one, clean, false, None),
+        ];
+        for (state, alive, ended, due, book, want_book, want_start, want_word) in cases {
+            let step = install_step(state, alive, ended, due, book, now, cap);
+            assert_eq!(
+                step,
+                InstallStep {
+                    book: want_book,
+                    start: want_start,
+                    word: want_word,
+                },
+                "{state:?} alive {alive} ended {ended} due {due} {book:?}"
+            );
+        }
+    }
+
+    /// The install a daemon started is known by its `ps` lines: the bite
+    /// binary with `install-helper` among its arguments, and not a zombie.
+    #[test]
+    fn an_install_process_is_bite_install_helper_and_not_a_zombie() {
+        let args = "/opt/bite/bin/bite install-helper --force";
+        assert!(is_install_process("S    /opt/bite/bin/bite", args));
+        assert!(is_install_process("R+ /Applications/My Tools/bite", args));
+        assert!(
+            !is_install_process("Z    /opt/bite/bin/bite", args),
+            "exited"
+        );
+        assert!(!is_install_process(
+            "S /opt/bite/bin/bite",
+            "/opt/bite/bin/bite daemon run"
+        ));
+        assert!(!is_install_process(
+            "S /usr/bin/swift",
+            "swift build install-helper"
+        ));
+        assert!(!is_install_process("", args), "no process");
+    }
+
+    /// The heartbeat before this field reads as no failed install, and one
+    /// with none recorded leaves its time out.
+    #[test]
+    fn a_heartbeat_without_install_fields_reads_as_none() {
+        let old: Heartbeat = serde_json::from_value(json!({
+            "last_tick_ms": 1, "action": "none", "pid": 2, "version": "0.5.0",
+            "crawl_started_ms": null,
+        }))
+        .unwrap();
+        assert_eq!(old.install_failures, 0);
+        assert_eq!(old.install_last_ms, None);
+        let written = serde_json::to_value(&old).unwrap();
+        assert!(written.get("install_last_ms").is_none(), "{written}");
+        let back: Heartbeat = serde_json::from_value(json!({
+            "last_tick_ms": 1, "action": "none", "pid": 2, "version": "0.6.0",
+            "crawl_started_ms": null, "install_failures": 2, "install_last_ms": 9,
+        }))
+        .unwrap();
+        assert_eq!((back.install_failures, back.install_last_ms), (2, Some(9)));
     }
 }

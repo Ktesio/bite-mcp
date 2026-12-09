@@ -81,27 +81,104 @@ fn install_from(src: &PathBuf, stable: &PathBuf) -> Result<PathBuf, BridgeError>
             .map_err(|e| BridgeError::spawn(e.to_string()))?;
     }
     // preserve the binary (and its TCC identity) when content is unchanged
-    if path_exists_with_same_content(src, stable) {
-        return Ok(stable.clone());
+    if !path_exists_with_same_content(src, stable) {
+        std::fs::copy(src, stable).map_err(|e| BridgeError::spawn(format!("copy helper: {e}")))?;
+        set_exec(stable);
+        adhoc_sign(stable);
+        // sign is the LAST metadata/bytes mutation — remember the final
+        // pair so the next compare can short-circuit on the marker
+        write_install_marker(src, stable);
     }
-    std::fs::copy(src, stable).map_err(|e| BridgeError::spawn(format!("copy helper: {e}")))?;
-    set_exec(stable);
-    adhoc_sign(stable);
-    // sign is the LAST metadata/bytes mutation — remember the final pair so
-    // the next compare can short-circuit on the marker
-    write_install_marker(src, stable);
-    // the crawler binary ships alongside the helper
+    // The crawler binary ships alongside the helper, and is looked at on
+    // its own: a changed worker beside an unchanged helper is installed
+    // too (dec-2bv5fr), or the daemon would run another bite's worker.
     if let Some(crawl_src) = src.parent().map(|d| d.join("bite-crawl")) {
         if crawl_src.exists() {
-            let crawl_dst = stable.with_file_name("bite-crawl");
-            std::fs::copy(&crawl_src, &crawl_dst)
-                .map_err(|e| BridgeError::spawn(format!("copy crawl binary: {e}")))?;
-            set_exec(&crawl_dst);
-            adhoc_sign(&crawl_dst);
-            write_install_marker(&crawl_src, &crawl_dst);
+            install_worker(&crawl_src, &stable.with_file_name("bite-crawl"))?;
         }
     }
     Ok(stable.clone())
+}
+
+/// Install the crawl worker at `dst` when it differs from `src`, and stamp
+/// it with this bite's version (`bite-crawl.stamp`), whether it was copied
+/// or already the same: the stamp is what a daemon's tick reads to know the
+/// worker is the one this bite builds (`crawl_worker_state`).
+fn install_worker(src: &PathBuf, dst: &PathBuf) -> Result<(), BridgeError> {
+    if !path_exists_with_same_content(src, dst) {
+        std::fs::copy(src, dst)
+            .map_err(|e| BridgeError::spawn(format!("copy crawl binary: {e}")))?;
+        set_exec(dst);
+        adhoc_sign(dst);
+        write_install_marker(src, dst);
+    }
+    write_worker_stamp(&worker_stamp_path(dst))
+        .map_err(|e| BridgeError::spawn(format!("stamp the crawl binary: {e}")))
+}
+
+/// The file name of the worker's stamp, beside it in `bin/`.
+pub const WORKER_STAMP: &str = "bite-crawl.stamp";
+
+/// The stamp beside the worker at `worker`.
+fn worker_stamp_path(worker: &std::path::Path) -> PathBuf {
+    worker.with_file_name(WORKER_STAMP)
+}
+
+/// `{"bite_version": "<this bite's version>"}`, 0600 through the private
+/// writer, after the worker is in place.
+fn write_worker_stamp(path: &std::path::Path) -> std::io::Result<()> {
+    let stamp = serde_json::json!({ "bite_version": env!("CARGO_PKG_VERSION") });
+    bite_core::fsops::write_private(path, &serde_json::to_vec(&stamp)?)
+}
+
+/// Is the crawl worker in the data dir the one this bite builds?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState {
+    /// It is there, executable, and stamped with this bite's version.
+    Ready,
+    /// There is no worker.
+    Missing,
+    /// There is one, but it is not executable, or its stamp is absent,
+    /// unreadable or names another version: another bite installed it.
+    Stale,
+}
+
+/// The crawl worker's state in `data_dir` (`bin/bite-crawl` and its stamp).
+/// The stamp is read as a plain file of a sane size, never through a link.
+pub fn crawl_worker_state(data_dir: &std::path::Path) -> WorkerState {
+    use std::os::unix::fs::PermissionsExt;
+    let worker = data_dir.join("bin").join("bite-crawl");
+    let meta = match std::fs::metadata(&worker) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return WorkerState::Missing,
+        Err(_) => return WorkerState::Stale,
+    };
+    let executable = meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+    let stamp = crate::daemon::read_state_file(&worker_stamp_path(&worker))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    worker_state_of(true, executable, stamp.as_ref(), env!("CARGO_PKG_VERSION"))
+}
+
+/// The rule itself, on what was read. Pure.
+pub fn worker_state_of(
+    present: bool,
+    executable: bool,
+    stamp: Option<&serde_json::Value>,
+    version: &str,
+) -> WorkerState {
+    if !present {
+        return WorkerState::Missing;
+    }
+    let stamped = stamp
+        .and_then(|stamp| stamp.get("bite_version"))
+        .and_then(serde_json::Value::as_str)
+        == Some(version);
+    if executable && stamped {
+        WorkerState::Ready
+    } else {
+        WorkerState::Stale
+    }
 }
 
 fn compile_on_demand(stable: &PathBuf) -> Result<PathBuf, BridgeError> {
@@ -530,6 +607,111 @@ mod tests {
             .map(|s| s.success())
             .unwrap_or(false);
         assert!(ok, "touch -t failed for {}", path.display());
+    }
+
+    /// int-gmrvvh#ac3: the worker is the one this bite builds only when it
+    /// is there, runnable, and stamped with this bite's version.
+    #[test]
+    fn worker_state_reads_presence_mode_and_stamp() {
+        let ours = serde_json::json!({ "bite_version": "1.2.3" });
+        let other = serde_json::json!({ "bite_version": "1.2.2" });
+        let no_version = serde_json::json!({ "version": "1.2.3" });
+        let cases: [(bool, bool, Option<&serde_json::Value>, WorkerState); 7] = [
+            (false, false, None, WorkerState::Missing),
+            (false, true, Some(&ours), WorkerState::Missing),
+            (true, true, Some(&ours), WorkerState::Ready),
+            (true, false, Some(&ours), WorkerState::Stale),
+            (true, true, None, WorkerState::Stale),
+            (true, true, Some(&other), WorkerState::Stale),
+            (true, true, Some(&no_version), WorkerState::Stale),
+        ];
+        for (present, executable, stamp, want) in cases {
+            assert_eq!(
+                worker_state_of(present, executable, stamp, "1.2.3"),
+                want,
+                "present {present}, executable {executable}, stamp {stamp:?}"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac3: the state as read from a data dir: a stamp that is
+    /// a link or unreadable is no stamp.
+    #[test]
+    fn crawl_worker_state_reads_the_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::Builder::new()
+            .prefix("bite-worker-state-")
+            .tempdir()
+            .unwrap();
+        let bin = data.path().join("bin");
+        assert_eq!(crawl_worker_state(data.path()), WorkerState::Missing);
+        std::fs::create_dir_all(&bin).unwrap();
+        let worker = bin.join("bite-crawl");
+        std::fs::write(&worker, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            crawl_worker_state(data.path()),
+            WorkerState::Stale,
+            "no stamp"
+        );
+        write_worker_stamp(&bin.join(WORKER_STAMP)).unwrap();
+        assert_eq!(crawl_worker_state(data.path()), WorkerState::Ready);
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            crawl_worker_state(data.path()),
+            WorkerState::Stale,
+            "not runnable"
+        );
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A stamp through a link is not read.
+        let real = data.path().join("elsewhere.stamp");
+        std::fs::rename(bin.join(WORKER_STAMP), &real).unwrap();
+        std::os::unix::fs::symlink(&real, bin.join(WORKER_STAMP)).unwrap();
+        assert_eq!(
+            crawl_worker_state(data.path()),
+            WorkerState::Stale,
+            "a link"
+        );
+        std::fs::remove_file(bin.join(WORKER_STAMP)).unwrap();
+        std::fs::write(bin.join(WORKER_STAMP), b"{not json").unwrap();
+        assert_eq!(
+            crawl_worker_state(data.path()),
+            WorkerState::Stale,
+            "garbage"
+        );
+    }
+
+    /// int-gmrvvh#ac3: a changed worker beside an unchanged helper is
+    /// installed, and stamped; an unchanged one is stamped again.
+    #[test]
+    fn install_from_installs_a_changed_worker_beside_an_unchanged_helper() {
+        let dir = tempfile::Builder::new()
+            .prefix("bite-install-worker-")
+            .tempdir()
+            .unwrap();
+        let built = dir.path().join("built");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join("bite-helper"), b"helper v1").unwrap();
+        std::fs::write(built.join("bite-crawl"), b"worker v1").unwrap();
+        let (src, stable) = (built.join("bite-helper"), bin.join("bite-helper"));
+
+        install_from(&src, &stable).unwrap();
+        assert_eq!(std::fs::read(bin.join("bite-crawl")).unwrap(), b"worker v1");
+        let stamp: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(bin.join(WORKER_STAMP)).unwrap()).unwrap();
+        assert_eq!(stamp["bite_version"], env!("CARGO_PKG_VERSION"));
+
+        // The helper is the same; the worker changed.
+        std::fs::write(built.join("bite-crawl"), b"worker v2, longer").unwrap();
+        std::fs::remove_file(bin.join(WORKER_STAMP)).unwrap();
+        install_from(&src, &stable).unwrap();
+        assert_eq!(
+            std::fs::read(bin.join("bite-crawl")).unwrap(),
+            b"worker v2, longer",
+            "a changed worker is installed though the helper is unchanged"
+        );
+        assert!(bin.join(WORKER_STAMP).exists(), "and stamped again");
     }
 
     #[test]
