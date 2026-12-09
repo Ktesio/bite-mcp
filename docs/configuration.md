@@ -192,7 +192,8 @@ tick did, and what it ran into, is in the heartbeat that
   "by_hand": false,
   "state": "running",
   "label": "dev.ktesio.bite.indexer",
-  "plist": "/Users/you/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
+  "plist": "/Users/you/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+  "program": "/Users/you/.cargo/bin/bite"
 }
 ```
 
@@ -201,7 +202,12 @@ with none. `by_hand` is true when that daemon was run with
 `bite daemon run` rather than started by launchd; with an agent
 registered launchd's own copy then gives way to it every few seconds, so
 `bite doctor` counts it as a problem: stop it, or run
-`bite daemon uninstall`. `state` is one of:
+`bite daemon uninstall`. `program` is the absolute path of the `bite`
+the registered agent runs, read from its plist, and `null` with no agent
+registered or a plist that cannot be read: it is the program to add
+under Full Disk Access for Messages, since the crawl worker runs under
+it. `bite index status` does not repeat it, as nothing it prints names a
+local path. `state` is one of:
 
 | State | Meaning |
 |---|---|

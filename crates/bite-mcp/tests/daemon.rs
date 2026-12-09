@@ -1166,6 +1166,43 @@ fn a_mirror_that_cannot_read_names_its_reason_beside_the_sources_that_synced() {
         "{status}"
     );
     assert_eq!(status["coverage"]["complete"], false, "{status}");
+
+    // The hint's first word is the indexer until one is registered: a
+    // plist just written reads as starting (where there is launchd), and
+    // then the hint speaks of the sources. A refusal comes first, since
+    // `bite doctor --fix` has a dialog for it ...
+    let agents = home.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).expect("LaunchAgents");
+    std::fs::write(agents.join("dev.ktesio.bite.indexer.plist"), "").expect("the plist");
+    let hint = home.status()["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        hint.starts_with("Notes did not sync in the last pass"),
+        "{hint}"
+    );
+    assert!(hint.contains("`bite doctor --fix`"), "{hint}");
+    // ... and with Notes granted, the hint names the Full Disk Access fix:
+    // the `bite` `bite daemon status` names, never its path.
+    home.seed_mirrors(&[("messages", "full_disk_access")]);
+    let hint = home.status()["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        hint.starts_with("Messages needs Full Disk Access, which nothing can ask for"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("the `bite` that `bite daemon status` names under `program`"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("System Settings > Privacy & Security > Full Disk Access"),
+        "{hint}"
+    );
+    assert!(!hint.contains(&home.path().display().to_string()), "{hint}");
 }
 
 /// int-zaz9hs#ac4: `bite index forget` of one Messages chat removes its

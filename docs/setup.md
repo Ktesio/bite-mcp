@@ -212,9 +212,9 @@ The first real call per app family raises macOS's own prompt once:
   (`bite doctor --fix` raises it as the indexer; a closed Notes reads
   `app_not_running`, and bite never opens it). Messages history is read
   from `~/Library/Messages/chat.db`, which only a program with **Full
-  Disk Access** can open: macOS cannot ask for it, so add the indexer's
-  program (`bite daemon status` names it) under System Settings > Privacy
-  & Security > Full Disk Access; `bite doctor --fix` opens that pane and
+  Disk Access** can open: macOS cannot ask for it, so add the `bite` that
+  `bite daemon status` names under `program` (the crawl worker runs under
+  it) in System Settings > Privacy & Security > Full Disk Access; `bite doctor --fix` opens that pane and
   `bite index status` says `full_disk_access` until it is added.
 
 Approve the first four from a real terminal when they appear (prompts

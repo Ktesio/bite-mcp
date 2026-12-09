@@ -528,7 +528,8 @@ impl Asks {
     }
 
     /// The dialogs to expect, by app name: "Mail", "Mail and Calendar",
-    /// "Calendar, Reminders and Contacts".
+    /// "Calendar, Reminders and Contacts". Notes' dialog comes only while
+    /// Notes is open (a closed Notes answers -600), so its item says so.
     fn dialogs(&self) -> String {
         let mut names: Vec<&str> = Vec::new();
         if self.mail {
@@ -538,7 +539,7 @@ impl Asks {
             names.push(match *source {
                 "calendar" => "Calendar",
                 "reminders" => "Reminders",
-                "notes" => "Notes",
+                "notes" => NOTES_DIALOG,
                 _ => "Contacts",
             });
         }
@@ -556,9 +557,10 @@ impl Asks {
     /// the dialogs to expect.
     fn to_answer(&self) -> String {
         if self.mirrors.is_empty() {
-            "the dialog for Mail, and those for any of Calendar, Reminders, Contacts and \
-             Notes not yet decided; the indexer picks them up on its own"
-                .to_string()
+            format!(
+                "the dialog for Mail, and those for any of Calendar, Reminders, Contacts and \
+                 {NOTES_DIALOG} not yet decided; the indexer picks them up on its own"
+            )
         } else {
             let many = self.count() > 1;
             format!(
@@ -570,6 +572,10 @@ impl Asks {
         }
     }
 }
+
+/// Notes in the list of dialogs to answer: the probe's Apple Event only
+/// raises Notes' dialog while Notes is open.
+const NOTES_DIALOG: &str = "Notes (with Notes open)";
 
 /// Pure: what `--fix` asks for, from the block and the mirrors that need
 /// a permission.
@@ -655,10 +661,13 @@ fn panes_to_open(apps: &[AppStatus], asks: &Asks, full_disk_access: bool) -> Vec
 }
 
 /// What `--fix` says when a mirror needs Full Disk Access. No path: the
-/// program is the one `bite daemon status` names.
+/// program is the one `bite daemon status` names under `program`. The
+/// grant goes to that `bite`, which the crawl worker runs under, not to
+/// `bite-crawl`.
 const FULL_DISK_ACCESS_NOTE: &str = "Messages needs Full Disk Access, which nothing can ask for: \
-     add the indexer's program (`bite daemon status` names it) by hand in the Full Disk Access \
-     pane that opened; the indexer reads Messages at its next pass";
+     add the `bite` that `bite daemon status` names under `program` (the crawl worker runs \
+     under it, so the grant goes to that `bite`, not to `bite-crawl`) by hand in the Full Disk \
+     Access pane that opened; the indexer reads Messages at its next pass";
 
 /// Where `open` is: `/usr/bin/open`, or `BITE_OPEN` when that is an
 /// absolute path to a file, which is how the tests stand in for it. Never
@@ -1464,6 +1473,7 @@ mod tests {
             label: (state != State::Unavailable).then_some(crate::login_item::LABEL),
             plist: (state != State::Unavailable)
                 .then(|| "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string()),
+            program: registered.then(|| "/x/.cargo/bin/bite".to_string()),
             tick_age_ms: None,
         }
     }
@@ -2102,7 +2112,7 @@ mod tests {
         assert_eq!(
             asks_from(Some(&block("needs_permission")), vec![]).to_answer(),
             "the dialog for Mail, and those for any of Calendar, Reminders, Contacts and \
-             Notes not yet decided; the indexer picks them up on its own"
+             Notes (with Notes open) not yet decided; the indexer picks them up on its own"
         );
         assert_eq!(
             calendar.to_answer(),
@@ -2244,10 +2254,16 @@ mod tests {
             block_fix(&notes, &indexer_in(State::Running)),
             BlockFix::AskAsIndexer
         );
-        assert_eq!(notes.dialogs(), "Notes");
+        // Notes asks only while it is open: a closed Notes answers -600.
+        assert_eq!(notes.dialogs(), "Notes (with Notes open)");
         assert_eq!(
             notes.to_answer(),
-            "the dialog for Notes; the indexer picks it up on its own"
+            "the dialog for Notes (with Notes open); the indexer picks it up on its own"
+        );
+        assert_eq!(
+            asks_from(Some(&block("needs_permission")), vec!["calendar", "notes"]).to_answer(),
+            "the dialogs for Mail, Calendar and Notes (with Notes open); the indexer picks \
+             them up on its own"
         );
         assert_eq!(
             panes_to_open(&[], &notes, false),
@@ -2311,7 +2327,8 @@ mod tests {
         assert!(!needs_full_disk_access(None));
         // What --fix says names no path and says it cannot be asked for.
         assert!(FULL_DISK_ACCESS_NOTE.contains("nothing can ask for"));
-        assert!(FULL_DISK_ACCESS_NOTE.contains("`bite daemon status` names it"));
+        assert!(FULL_DISK_ACCESS_NOTE.contains("`bite daemon status` names under `program`"));
+        assert!(FULL_DISK_ACCESS_NOTE.contains("not to `bite-crawl`"));
         assert!(!FULL_DISK_ACCESS_NOTE.contains('/'));
     }
 

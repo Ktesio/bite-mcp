@@ -209,7 +209,8 @@ fn wait_until(what: &str, secs: u64, mut ready: impl FnMut() -> bool) {
 ///
 /// int-wnwg1w#ac3: `bite daemon uninstall` boots the agent out and removes
 /// the plist; `bite daemon status` prints JSON with `installed`, `alive`,
-/// `pid` and `version`.
+/// `pid` and `version`, and `program`, the `bite` the registered agent
+/// runs, read back from its plist.
 #[cfg(target_os = "macos")]
 #[test]
 fn install_bootstraps_once_and_uninstall_boots_out() {
@@ -233,6 +234,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
             "state": "not_installed",
             "label": LABEL,
             "plist": plist_text,
+            "program": null,
         })
     );
     assert!(home.calls().is_empty(), "status asks nothing of launchd");
@@ -338,6 +340,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
             "state": "starting",
             "label": LABEL,
             "plist": plist_text,
+            "program": exe,
         })
     );
 
@@ -353,6 +356,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
     let status = ok(&home.daemon("status"), "bite daemon status");
     assert_eq!(status["installed"], false);
     assert_eq!(status["state"], "not_installed");
+    assert_eq!(status["program"], Value::Null, "no agent, no program");
 
     // With nothing left to remove it still ends well, and says so.
     let report = ok(&home.daemon("uninstall"), "bite daemon uninstall again");
@@ -610,6 +614,13 @@ fn status_names_the_daemon_that_is_alive() {
         "bite index status",
     );
     assert_eq!(index["indexer"]["by_hand"], true, "status: {index}");
+    // The program is `bite daemon status`'s alone: what reaches a client
+    // names no local path (dec-8rh1vh).
+    assert_eq!(status["program"], json!(env!("CARGO_BIN_EXE_bite")));
+    assert!(
+        !index.to_string().contains(env!("CARGO_BIN_EXE_bite")),
+        "status: {index}"
+    );
     // With an agent registered and a daemon alive, `state` is the
     // daemon's own word, not the login item's.
     assert!(
@@ -686,6 +697,7 @@ fn where_there_is_no_launchd_the_commands_say_so() {
             "state": "unavailable",
             "label": null,
             "plist": null,
+            "program": null,
         })
     );
     for verb in ["install", "uninstall"] {
@@ -1363,7 +1375,8 @@ fn mirror_entry(synced: bool, reason: Value) -> Value {
 /// int-zaz9hs#ac3, dec-b3hffa: a Messages mirror that may not open chat.db
 /// says `full_disk_access`, which nothing can ask for: `bite doctor --fix`
 /// opens only the Full Disk Access pane, says the grant is added by hand
-/// to the program `bite daemon status` names, and asks launchd nothing.
+/// to the `bite` `bite daemon status` names under `program`, and asks
+/// launchd nothing.
 /// It is coverage, not a problem: exit 0.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1406,7 +1419,16 @@ fn doctor_fix_opens_full_disk_access_for_messages_and_asks_nothing() {
         stderr.contains("Messages needs Full Disk Access, which nothing can ask for"),
         "{stderr}"
     );
-    assert!(stderr.contains("`bite daemon status` names it"), "{stderr}");
+    assert!(
+        stderr.contains("the `bite` that `bite daemon status` names under `program`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not to `bite-crawl`"), "{stderr}");
+    assert_eq!(
+        report["indexer"]["program"],
+        json!(env!("CARGO_BIN_EXE_bite")),
+        "the program the grant goes to"
+    );
     assert!(!stderr.contains("asked launchd"), "{stderr}");
 }
 
@@ -1455,7 +1477,8 @@ fn doctor_fix_asks_for_notes_as_the_indexer_through_the_automation_pane() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains(
-            "asked launchd to run the probe as the indexer: answer the dialog for Notes;"
+            "asked launchd to run the probe as the indexer: answer the dialog for Notes \
+             (with Notes open);"
         ),
         "{stderr}"
     );

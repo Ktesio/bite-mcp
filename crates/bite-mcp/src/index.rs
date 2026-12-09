@@ -1178,9 +1178,10 @@ fn status_hint(
     let no_disk_access = missing(&["full_disk_access"]);
     if !no_disk_access.is_empty() {
         return Some(format!(
-            "{} needs Full Disk Access, which nothing can ask for: add the indexer's program \
-             (`bite daemon status` names it) in System Settings > Privacy & Security > Full \
-             Disk Access, a pane `bite doctor --fix` opens",
+            "{} needs Full Disk Access, which nothing can ask for: add the `bite` that \
+             `bite daemon status` names under `program` (the crawl worker runs under it) in \
+             System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor \
+             --fix` opens",
             no_disk_access.join(", ")
         ));
     }
@@ -4463,6 +4464,8 @@ mod tests {
                 state,
                 label: Some(crate::login_item::LABEL),
                 plist: None,
+                // What `bite daemon status` names; never repeated here.
+                program: Some("/Users/x/.cargo/bin/bite".to_string()),
                 tick_age_ms: None,
             }
         }
@@ -5323,9 +5326,17 @@ mod tests {
             ));
             assert_eq!(
                 s.hint(),
-                "Messages needs Full Disk Access, which nothing can ask for: add the \
-                 indexer's program (`bite daemon status` names it) in System Settings > \
-                 Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens"
+                "Messages needs Full Disk Access, which nothing can ask for: add the `bite` \
+                 that `bite daemon status` names under `program` (the crawl worker runs \
+                 under it) in System Settings > Privacy & Security > Full Disk Access, a \
+                 pane `bite doctor --fix` opens"
+            );
+            // The hint names the program by the command that prints it; the
+            // path itself never reaches a client (dec-8rh1vh).
+            assert!(!s.hint().contains("/Users"), "{}", s.hint());
+            assert!(
+                !s.status().to_string().contains(".cargo/bin/bite"),
+                "the program is not repeated in `bite index status`"
             );
             // ... one that did not answer in time
             s.file = Some(passed(

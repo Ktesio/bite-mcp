@@ -65,8 +65,9 @@ needs **Full Disk Access** for the terminal/agent app. Without FDA,
   and for a Mail block, once) and names the dialogs to expect. When the
   record says Messages is `full_disk_access`, `--fix` opens the Full Disk
   Access pane (`Privacy_AllFiles`, once) and says that the grant is added
-  by hand: add the indexer's program, which `bite daemon status` names,
-  since nothing can ask for Full Disk Access. That alone runs no probe and
+  by hand: add the `bite` that `bite daemon status` names under `program`
+  (the crawl worker runs under it, so the grant goes to that `bite`, not
+  to `bite-crawl`), since nothing can ask for Full Disk Access. That alone runs no probe and
   asks launchd nothing. A Notes that is `app_not_running` has no pane:
   open Notes, which bite never opens. Such a mirror is not a problem on
   its own (`bite index status` shows it as coverage); only the block
@@ -115,7 +116,8 @@ as emitted:
     "by_hand": false,
     "state": "running",
     "label": "dev.ktesio.bite.indexer",
-    "plist": "/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
+    "plist": "/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+    "program": "/x/.cargo/bin/bite"
   },
   "storage": {
     "data_dir": "/x/bite",
@@ -150,7 +152,7 @@ as emitted:
 | `apps[]` | per-app TCC probe: `app`, raw `state`, workable `ok`, optional human `note`; empty when the helper is down — check `helper.ok` before reading meaning into it |
 | `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed. It runs as the terminal doctor runs in, never shows a dialog, and says nothing about the indexer's own access: with the indexer registered a denial here is a note and no problem (exit 0), because the crawls run as the indexer and its access shows as `crawl_block` |
 | `crawl_block` | the crawl waits for a person: the crawl state is `blocked` and no crawler is alive (a failure, exit 2). `reason` (`needs_permission` \| `mail_not_running`, another token, or `unknown`), `probe` (the check that failed and its code, e.g. `mail_automation:-1743`, or `null`), `age_ms` (since the worker wrote it, or `null`); tokens only. `null` when nothing is blocked |
-| `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist` |
+| `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist`, `program` (the absolute path of the `bite` the registered agent runs, read from its plist; `null` with no agent registered or a plist that cannot be read) |
 | `storage` | data-dir usage in raw bytes (scripts do their own units): `index`/`bin`/`batches_*` sizes and counts, scratch-sweep results, `$TMPDIR` litter counts |
 | `dev_target` | `null` for installed copies; build-tree `root` + `target_bytes` when the exe runs out of a cargo `target/` |
 | `clients[]` | per-client integration state: `key`, `display`, `detected` (binary or config found), `installed` (MCP server entry written) |

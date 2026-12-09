@@ -22,7 +22,8 @@ it can ship.
   `~/Library/Messages/chat.db` read-only, in pages, and needs Full Disk
   Access for the indexer's program: macOS offers no way to ask for it, so
   `bite doctor --fix` opens the pane and the status says what to add
-  (`full_disk_access`). Later passes read only what is newer than the
+  (`full_disk_access`), and `bite daemon status` now names that `bite`
+  under `program`. Later passes read only what is newer than the
   mirror's own watermark (messages also by ROWID, so rows an iCloud
   backfill adds with old dates are read), `bite index rebuild --full`
   reads everything, and a mirror that cannot read says why and never
