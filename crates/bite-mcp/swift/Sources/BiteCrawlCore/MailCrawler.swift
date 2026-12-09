@@ -96,6 +96,7 @@ public final class CrawlState {
     private var walkActive = false
     private var skippedMailboxes = 0
     private var mailboxFilterActive = false
+    private var jobWatermarkMs: Int64?
     private let cancelSem = DispatchSemaphore(value: 0)
 
     public init() {}
@@ -111,6 +112,20 @@ public final class CrawlState {
     public var isMailboxFiltered: Bool {
         lock.lock(); defer { lock.unlock() }
         return mailboxFilterActive
+    }
+
+    /// The watermark this job stamped itself (when its catch-up window
+    /// completed, or its terminal `done`): every later `done` write of the
+    /// job (the post-mirror one in main.swift) keeps it instead of stamping
+    /// the wall clock, which may be hours past what the walk covered.
+    public func setJobWatermark(_ ms: Int64?) {
+        lock.lock(); defer { lock.unlock() }
+        jobWatermarkMs = ms
+    }
+
+    public var jobWatermark: Int64? {
+        lock.lock(); defer { lock.unlock() }
+        return jobWatermarkMs
     }
 
     public func stop() {
@@ -332,9 +347,16 @@ public enum MailCrawler {
     /// `done` carries none. The one exception is a `blocked` write that
     /// names neither, the progress echo of a block, which keeps the tokens
     /// the block wrote.
+    ///
+    /// `watermarkMs` stamps `mail_completed_at` with that time (the job's
+    /// catch-up window completed, dec-0s3jhm) and `backfill` writes the
+    /// backfill cursor; both are ignored for a bulk job and a crawl filtered
+    /// to one mailbox (each covers a slice of the mail), and every write that
+    /// does not give them keeps what the file holds.
     public static func writeState(jobID: String, state: String, processed: Int, found: Int,
                                   window: String?, failures: Int? = nil, skipped: Int? = nil,
-                                  reason: String? = nil, probe: String? = nil) {
+                                  reason: String? = nil, probe: String? = nil,
+                                  watermarkMs: Int64? = nil, backfill: BackfillCursor? = nil) {
         // once cancellation is armed ONLY the terminal cancelled state may
         // be written: heartbeats must not clobber it, and a post-cancel
         // failure write must not undo a user cancel (auto-respawn treats
@@ -364,11 +386,26 @@ public enum MailCrawler {
         // arrived in the other mailboxes since that crawl is never
         // crawled). Preserved as-is on every other write (incl. the
         // post-mirror failed write, which reports a different failure).
-        if state == "done" && !jobID.hasPrefix("bulk-") && !CrawlState.shared.isMailboxFiltered {
-            dict["mail_completed_at"] = Int64(Date().timeIntervalSince1970 * 1000)
+        // A crawl stamps it itself as soon as its catch-up window (the delta
+        // or the lead) completes, with the time its plan was made: from
+        // then on the index is caught up to that moment whatever happens to
+        // the backfill windows after it (dec-0s3jhm). A `done` write keeps
+        // that stamp; one of a job that stamped nothing takes the clock.
+        let coversAllMail = !jobID.hasPrefix("bulk-") && !CrawlState.shared.isMailboxFiltered
+        if coversAllMail, let stamp = watermarkMs {
+            dict["mail_completed_at"] = stamp
+            CrawlState.shared.setJobWatermark(stamp)
+        } else if state == "done" && coversAllMail {
+            dict["mail_completed_at"] = CrawlState.shared.jobWatermark ?? Int64(Date().timeIntervalSince1970 * 1000)
         } else {
             dict["mail_completed_at"] = existingMailCompletedAtMs() ?? NSNull()
         }
+        // The backfill cursor (`backfill_edge_ms`, `backfill_complete`):
+        // written by the crawl that moves it, kept by every other write like
+        // the watermark (a heartbeat, a cancel, a bulk job, a filtered crawl).
+        let cursor = (coversAllMail ? backfill : nil) ?? existingBackfillCursor()
+        if let edge = cursor.edgeMs { dict["backfill_edge_ms"] = edge }
+        if cursor.edgeMs != nil || cursor.complete { dict["backfill_complete"] = cursor.complete }
         // How the mirrors of the pass went (see MirrorLog): every write
         // carries the record, so it survives the heartbeats written while
         // the Mail walk runs and the terminal writes after it. A job that
@@ -420,7 +457,8 @@ public enum MailCrawler {
     /// How old the last completed crawl may be for a delta to be honored —
     /// older than this and the mail older than the delta windows may have
     /// drifted too (mail moves between mailboxes, server-side deletes), so
-    /// the delta replays a 30-day window to re-establish coverage.
+    /// the catch-up is a lead window (30 days, or back to the watermark when
+    /// that is older) to re-establish coverage.
     public static let deltaCrawlMaxAgeDays: Int = 7
     /// Overlap margin added in front of the since-last-run edge so mail
     /// delivered while the previous crawl ran (or between its last window
@@ -440,40 +478,159 @@ public enum MailCrawler {
         }
     }
 
-    /// Build the crawl plan. A delta run replaces the whole 35-window
-    /// backfill schedule with ONE window reaching from the last completed
-    /// crawl's watermark (minus the overlap margin) to now — the difference
-    /// between minutes of Apple Events and a full-day crawl. Falls back to
-    /// the full plan whenever the watermark is missing, stale beyond
-    /// `deltaCrawlMaxAgeDays`, or `forceFull` is set; `windowDays` (the
-    /// legacy param, historically ignored by the worker) pins the lead
-    /// window width of a full plan when given.
-    public static func crawlPlan(nowMs: Int64, lastCompletedAtMs: Int64?, forceFull: Bool,
-                                 windowDays: Int) -> [PlannedWindow] {
-        let day: Int64 = 86_400_000
-        func clampToHorizon(_ from: Int64) -> Int64 { max(from, nowMs - Int64(fullCrawlHorizonDays) * day) }
-        func deltaPlan() -> [PlannedWindow] {
-            let from = clampToHorizon(lastCompletedAtMs! - Int64(deltaCrawlOverlapDays) * day)
-            return [PlannedWindow(window: CrawlWindow(fromMs: from, toMs: nowMs), kind: "delta")]
+    /// How far back the index reaches (dec-0s3jhm): `backfill_edge_ms` and
+    /// `backfill_complete` in crawl-state.json. `edgeMs` is the oldest
+    /// `fromMs` covered by an unbroken run of completed windows from the
+    /// watermark down; `complete` says it has reached the 365-day horizon.
+    /// A state with a watermark and no cursor at all was left by a worker
+    /// that predates the cursor, whose only `done` came at the end of a
+    /// whole 35-window plan: it reads as complete.
+    public struct BackfillCursor: Equatable {
+        public var edgeMs: Int64?
+        public var complete: Bool
+        public init(edgeMs: Int64?, complete: Bool) {
+            self.edgeMs = edgeMs
+            self.complete = complete
         }
-        func fullPlan() -> [PlannedWindow] {
-            let lead = windowDays > 0 ? Int64(windowDays) : Int64(fullCrawlLeadWindowDays)
-            var out = [PlannedWindow(window: CrawlWindow(fromMs: nowMs - lead * day, toMs: nowMs), kind: "lead")]
-            var edge = nowMs - lead * day
-            let backfill = Int64(fullCrawlBackfillWindowDays)
-            while edge > nowMs - Int64(fullCrawlHorizonDays) * day {
-                out.append(PlannedWindow(
-                    window: CrawlWindow(fromMs: max(edge - backfill * day, nowMs - Int64(fullCrawlHorizonDays) * day),
-                                        toMs: edge),
-                    kind: "backfill"))
-                edge -= backfill * day
+    }
+
+    static let dayMs: Int64 = 86_400_000
+
+    public static func horizonMs(nowMs: Int64) -> Int64 {
+        nowMs - Int64(fullCrawlHorizonDays) * dayMs
+    }
+
+    /// A watermark the plan may build on: present and not in the future
+    /// (clock skew must not fabricate a negative window).
+    static func usableWatermark(nowMs: Int64, _ ms: Int64?) -> Int64? {
+        guard let ms, ms <= nowMs else { return nil }
+        return ms
+    }
+
+    /// The cursor a crawl starts from, the one `crawlPlan` plans with.
+    /// `forceFull`, and a missing (or future) watermark, start over: the
+    /// edge at `nowMs` (nothing covered yet) and not complete, written by
+    /// the job before its first window. Without a watermark the index may
+    /// be empty (`index_wipe`, a rebuilt store), so an edge left in the
+    /// file cannot be trusted. Otherwise the cursor in the file, a legacy
+    /// one (no edge) read as complete.
+    public static func backfillStart(nowMs: Int64, lastCompletedAtMs: Int64?, forceFull: Bool,
+                                     existing: BackfillCursor) -> BackfillCursor {
+        guard !forceFull, usableWatermark(nowMs: nowMs, lastCompletedAtMs) != nil else {
+            return BackfillCursor(edgeMs: nowMs, complete: false)
+        }
+        guard existing.edgeMs != nil else { return BackfillCursor(edgeMs: nil, complete: true) }
+        return existing
+    }
+
+    /// Build the crawl plan (pure). Every plan starts with ONE catch-up
+    /// window ending now, then backfill windows of
+    /// `fullCrawlBackfillWindowDays` from the backfill edge down to the
+    /// 365-day horizon (the oldest clamped to it):
+    ///
+    /// - `forceFull`, or no usable watermark: the lead window (30 days, or
+    ///   `windowDays` when positive) and the backfill from its bottom: 35
+    ///   windows, the historic full schedule.
+    /// - a watermark within `deltaCrawlMaxAgeDays`: a delta from the
+    ///   watermark less `deltaCrawlOverlapDays` to now (clamped to the
+    ///   horizon) — the difference between minutes of Apple Events and a
+    ///   full-day crawl.
+    /// - an older watermark: a lead window, as before, reaching back to the
+    ///   watermark less the overlap when that is older than the lead, so no
+    ///   hole is ever left between the watermark and now; the edge stays.
+    ///
+    /// then, unless the backfill is complete (or the edge is at or past
+    /// the horizon), the backfill resumes from the edge (or from the
+    /// catch-up's bottom when that is older), so a crawl stopped in window
+    /// 20 is followed by one that walks window 20 onwards, not window 1.
+    public static func crawlPlan(nowMs: Int64, lastCompletedAtMs: Int64?, forceFull: Bool,
+                                 windowDays: Int, backfillEdgeMs: Int64? = nil,
+                                 backfillComplete: Bool = false) -> [PlannedWindow] {
+        let day = dayMs
+        let horizon = horizonMs(nowMs: nowMs)
+        let lead = windowDays > 0 ? Int64(windowDays) : Int64(fullCrawlLeadWindowDays)
+        let overlap = Int64(deltaCrawlOverlapDays) * day
+        func backfill(from top: Int64) -> [PlannedWindow] {
+            var out: [PlannedWindow] = []
+            var edge = top
+            let width = Int64(fullCrawlBackfillWindowDays) * day
+            while edge > horizon {
+                out.append(PlannedWindow(window: CrawlWindow(fromMs: max(edge - width, horizon), toMs: edge),
+                                         kind: "backfill"))
+                edge -= width
             }
             return out
         }
-        guard !forceFull, let lastCompletedAtMs else { return fullPlan() }
-        let ageMs = nowMs - lastCompletedAtMs
-        guard ageMs >= 0, ageMs <= Int64(deltaCrawlMaxAgeDays) * day else { return fullPlan() }
-        return deltaPlan()
+        let cursor = backfillStart(nowMs: nowMs, lastCompletedAtMs: lastCompletedAtMs, forceFull: forceFull,
+                                   existing: BackfillCursor(edgeMs: backfillEdgeMs, complete: backfillComplete))
+        let catchUp: PlannedWindow
+        if !forceFull, let watermark = usableWatermark(nowMs: nowMs, lastCompletedAtMs) {
+            if nowMs - watermark <= Int64(deltaCrawlMaxAgeDays) * day {
+                catchUp = PlannedWindow(window: CrawlWindow(fromMs: max(watermark - overlap, horizon), toMs: nowMs),
+                                        kind: "delta")
+            } else {
+                let from = max(min(nowMs - lead * day, watermark - overlap), horizon)
+                catchUp = PlannedWindow(window: CrawlWindow(fromMs: from, toMs: nowMs), kind: "lead")
+            }
+        } else {
+            catchUp = PlannedWindow(window: CrawlWindow(fromMs: nowMs - lead * day, toMs: nowMs), kind: "lead")
+        }
+        guard !cursor.complete, let edge = cursor.edgeMs else { return [catchUp] }
+        return [catchUp] + backfill(from: min(edge, catchUp.window.fromMs))
+    }
+
+    /// The window loop's bookkeeping (pure, so a multi-window run is
+    /// testable without Mail). Fed each window that ENDED COMPLETE, in plan
+    /// order: every target mailbox walked, none skipped, no transport error,
+    /// no cancel. A window that did not complete is simply not reported: a
+    /// transport error or a cancel ends the job with the cursor where it
+    /// was, and a skipped mailbox leaves the edge uncrossed, so the windows
+    /// after it in this job (whose `toMs` lies below the edge) cannot move
+    /// it either: the next crawl resumes at the skipped window.
+    public struct BackfillProgress {
+        public let nowMs: Int64
+        public let horizonMs: Int64
+        public private(set) var cursor: BackfillCursor
+        /// Set once the catch-up window completed: the plan's `nowMs`.
+        public private(set) var watermarkMs: Int64?
+
+        public init(nowMs: Int64, start: BackfillCursor) {
+            self.nowMs = nowMs
+            self.horizonMs = MailCrawler.horizonMs(nowMs: nowMs)
+            self.cursor = start
+        }
+
+        /// Record a completed window; true when the watermark or the
+        /// cursor moved (the caller writes the state).
+        @discardableResult
+        public mutating func windowCompleted(_ planned: PlannedWindow) -> Bool {
+            var moved = false
+            if planned.kind != "backfill" && watermarkMs == nil {
+                watermarkMs = nowMs
+                moved = true
+            }
+            // contiguous with what is covered: only then may the edge move
+            if !cursor.complete, let edge = cursor.edgeMs, planned.window.toMs >= edge {
+                let next = min(edge, planned.window.fromMs)
+                let complete = next <= horizonMs
+                if next != edge || complete {
+                    cursor = BackfillCursor(edgeMs: next, complete: complete)
+                    moved = true
+                }
+            }
+            return moved
+        }
+    }
+
+    /// The backfill cursor carried in crawl-state.json (additive keys;
+    /// absent or malformed reads as no edge, not complete).
+    public static func existingBackfillCursor() -> BackfillCursor {
+        guard let data = try? Data(contentsOf: statePath()),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return BackfillCursor(edgeMs: nil, complete: false)
+        }
+        return BackfillCursor(edgeMs: obj["backfill_edge_ms"] as? Int64,
+                              complete: obj["backfill_complete"] as? Bool ?? false)
     }
 
     /// The `mail_completed_at` watermark carried in crawl-state.json
@@ -495,6 +652,7 @@ public enum MailCrawler {
         // echo and the post-mirror writes alike — goes through writeState,
         // so the scope lives on the shared state rather than a parameter
         state.setMailboxFiltered(mailboxFilter != nil)
+        state.setJobWatermark(nil)
         // access first, before any script: a script against a Mail that
         // has not been asked would raise the automation dialog
         let accounts: [String]
@@ -504,17 +662,21 @@ public enum MailCrawler {
         }
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let plan = crawlPlan(nowMs: now, lastCompletedAtMs: existingMailCompletedAtMs(),
-                             forceFull: forceFull, windowDays: windowDays)
-        var windows: [CrawlWindow] = plan.map(\.window)
-        let planKind = plan.first?.kind ?? "lead"
-        let planLabel: String
-        if planKind == "delta" {
-            planLabel = "delta since \(plan[0].window.fromMs) (since last completed crawl)"
-        } else if plan.count > 1 {
-            planLabel = "full: \(plan.count) windows"
-        } else {
-            planLabel = planKind
+        let watermark = existingMailCompletedAtMs()
+        let fileCursor = existingBackfillCursor()
+        let plan = crawlPlan(nowMs: now, lastCompletedAtMs: watermark, forceFull: forceFull,
+                             windowDays: windowDays, backfillEdgeMs: fileCursor.edgeMs,
+                             backfillComplete: fileCursor.complete)
+        // the cursor this plan was made from: a fresh start (`--full`, no
+        // watermark) resets the file's edge before the first window, and a
+        // legacy state gets its implied `backfill_complete`
+        var backfill = BackfillProgress(
+            nowMs: now,
+            start: backfillStart(nowMs: now, lastCompletedAtMs: watermark, forceFull: forceFull,
+                                 existing: fileCursor))
+        if backfill.cursor != fileCursor {
+            writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil,
+                       backfill: backfill.cursor)
         }
 
         var targets: [(account: String, index: Int, name: String)] = []
@@ -546,14 +708,18 @@ public enum MailCrawler {
         // count attempts and go straight to blind pagination (memoized per
         // job — 2×360 s of failed counting per window adds up to hours).
         var blindMailboxes = Set<String>()
-        let windowLabel = { (w: CrawlWindow) -> String in
-            planKind == "delta" ? planLabel : "\(w.fromMs)-\(w.toMs)"
+        let windowLabel = { (p: PlannedWindow) -> String in
+            p.kind == "delta"
+                ? "delta since \(p.window.fromMs) (since last completed crawl)"
+                : "\(p.window.fromMs)-\(p.window.toMs)"
         }
 
-        for window in windows {
+        for planned in plan {
+            let window = planned.window
+            var windowSkipped = false
             for t in targets {
                 if state.isCancelled { break }
-                let label = windowLabel(window)
+                let label = windowLabel(planned)
                 writeState(jobID: jobID, state: "running", processed: processed, found: found, window: label)
                 progress("running", processed, found)
                 let r = crawlMailbox(jobID: jobID, account: t.account, mailboxAt: t.index, mailbox: t.name,
@@ -581,6 +747,7 @@ public enum MailCrawler {
                     // per-mailbox SKIP, not a job failure: the diagnostic
                     // lands in the state window label and the walk moves on
                     skippedMailboxes += 1
+                    windowSkipped = true
                     CrawlState.shared.addSkippedMailbox()
                     writeState(jobID: jobID, state: "running", processed: processed, found: found, window: skip)
                     progress("running", processed, found)
@@ -589,6 +756,13 @@ public enum MailCrawler {
                 progress("running", processed, found)
             }
             if state.isCancelled { break }
+            // a window every target walked through: the watermark after the
+            // catch-up window, the edge after a contiguous backfill window
+            if !windowSkipped && backfill.windowCompleted(planned) {
+                writeState(jobID: jobID, state: "running", processed: processed, found: found,
+                           window: windowLabel(planned), watermarkMs: backfill.watermarkMs,
+                           backfill: backfill.cursor)
+            }
         }
 
         let finalState = state.isCancelled ? "cancelled" : "done"
@@ -596,8 +770,14 @@ public enum MailCrawler {
                                         previousFailures: existingFailureCount(),
                                         previousSkipped: existingSkippedCount(),
                                         newSkips: skippedMailboxes)
+        // a done job whose catch-up window had a skipped mailbox still
+        // stamps (as every done crawl did): with the plan's time, never a
+        // later clock, so the next delta's overlap reaches what this one
+        // did not walk
         writeState(jobID: jobID, state: finalState, processed: processed, found: found, window: nil,
-                   failures: counters.failures, skipped: counters.skipped)
+                   failures: counters.failures, skipped: counters.skipped,
+                   watermarkMs: finalState == "done" ? (backfill.watermarkMs ?? now) : nil,
+                   backfill: backfill.cursor)
         progress(finalState, processed, found)
         return finalState
     }

@@ -999,10 +999,19 @@ final class MailOSATests: XCTestCase {
     func testCrawlPlanFallsBackWhenStale() {
         let now: Int64 = 1_800_000_000_000
         let day: Int64 = 86_400_000
-        // 8 days old > 7-day max age → full schedule again
+        // 8 days old > 7-day max age → the catch-up is a 30-day lead window;
+        // the backfill is complete (a watermark with no cursor is a legacy
+        // state, left only by a whole 35-window plan), so nothing more
         let plan = MailCrawler.crawlPlan(nowMs: now, lastCompletedAtMs: now - 8 * day, forceFull: false, windowDays: 30)
-        XCTAssertEqual(plan.count, 35)
+        XCTAssertEqual(plan.count, 1)
         XCTAssertEqual(plan[0].kind, "lead")
+        XCTAssertEqual(plan[0].window.fromMs, now - 30 * day)
+        XCTAssertEqual(plan[0].window.toMs, now)
+        // with a backfill edge partway, the backfill resumes after the lead
+        let resumed = MailCrawler.crawlPlan(nowMs: now, lastCompletedAtMs: now - 8 * day, forceFull: false,
+                                            windowDays: 30, backfillEdgeMs: now - 200 * day)
+        XCTAssertEqual(resumed[0].kind, "lead")
+        XCTAssertEqual(resumed[1].window.toMs, now - 200 * day)
     }
 
     func testCrawlPlanBoundaryIsInclusive() {

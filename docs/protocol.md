@@ -245,8 +245,12 @@ like `bulk-<unix time>`; a bulk job overwrites the previous job's terminal
 state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 `found`, `window` (diagnostic label), `updated_at` (ISO 8601), `failures`
 (consecutive failed crawl jobs — drives respawn backoff), `skipped`
-(cumulative skipped mailboxes), and on a `blocked` write only, `reason`
-and `probe`. States:
+(cumulative skipped mailboxes), `mail_completed_at` (the Mail watermark,
+ms), `backfill_edge_ms` and `backfill_complete` (the backfill cursor, see
+Coverage below), and on a `blocked` write only, `reason` and `probe`. The
+watermark and the cursor are written only by the crawl that moves them;
+every other write (heartbeats, `failed`, `cancelled`, bulk jobs, a crawl
+filtered to one mailbox) keeps what the file holds. States:
 
 | state | meaning |
 |-------|---------|
@@ -605,19 +609,44 @@ account that merge-insert can never match against the normalized "" —
 they persist alongside their re-ingested replacements until `index_wipe`
 (or a manual delete) removes them; no crawl rewrites them.
 
-Coverage: the first crawl runs the newest 30 days first, then 10-day
-backfill batches to a 365-day horizon (35 windows per job); each
+Coverage: the first crawl runs the newest 30 days first (the lead window),
+then 10-day backfill windows to a 365-day horizon (35 windows); each
 mailbox×window walk covers at most 20,000 messages and also stops at its
-window's date edge. Every later crawl whose predecessor completed within 7
-days runs as a DELTA instead: one window reaching from the previous
-completion watermark (crawl-state `mail_completed_at`, stamped only by a
-genuinely `done` Mail crawl) minus a 2-day overlap margin to now. Re-reads
-are free — ingest upserts by `(app, account, id)` — and a stale, failed or
-cancelled predecessor automatically falls back to the full schedule, so a
-partial crawl can never advance the delta baseline. `index_wipe` clears the
-watermark along with the index (a wiped index always re-runs the full
-schedule); `index_rebuild` with `full: true` (CLI `bite index rebuild
---full`, worker `--full`) forces the full replay explicitly.
+window's date edge. Every crawl begins with one catch-up window ending now:
+the lead window on a first crawl; a DELTA when the completion watermark
+(crawl-state `mail_completed_at`) is at most 7 days old, reaching from the
+watermark minus a 2-day overlap margin to now; and a lead window again when
+the watermark is older, reaching back to the watermark minus the margin when
+that is older than 30 days, so no span between the watermark and now is
+left out. Re-reads are free — ingest upserts by `(app, account, id)`.
+
+The watermark is stamped as soon as the catch-up window completes (every
+mailbox walked, none skipped, no transport error), with the time the crawl
+made its plan: from then on the index is caught up to that moment, whatever
+happens to the windows after it. A `done` crawl whose catch-up had a skipped
+mailbox stamps it too, at its end, with the same plan time; a crawl that
+fails or is cancelled before its catch-up completes leaves it as it was, and
+a crawl filtered to one mailbox (`--mailbox`) never moves it.
+
+How far back the index reaches is the backfill cursor: `backfill_edge_ms`,
+the oldest window edge covered by an unbroken run of completed windows down
+from the watermark, written after each window that moves it, and
+`backfill_complete`, `true` once the edge has reached the horizon. A crawl
+plans the catch-up and then the backfill windows from the edge down to the
+horizon, so a crawl that fails, is cancelled or is blocked in window 20
+leaves the watermark and the edge where they got to and the next crawl
+resumes at window 20: the backfill reaches the horizon one crawl after
+another, with no `--full`. Once `backfill_complete` is `true` a crawl plans
+the catch-up alone. A mailbox skipped in a window leaves that window's edge
+uncrossed (the windows after it in that crawl are walked but cannot move the
+edge), so the next crawl resumes at it; a transport error fails the crawl
+with the edge where it was. A state with a watermark and no cursor was left
+by a worker older than the cursor, whose watermark only a whole 35-window
+plan could stamp; it reads as complete. With no watermark (a first crawl,
+`index_wipe`, a rebuilt store) the crawl starts over whatever edge the file
+holds, and `index_rebuild` with `full: true` (CLI `bite index rebuild
+--full`, worker `--full`) forces the same: the edge is reset to the crawl's
+start (and `backfill_complete` to `false`) before its first window.
 `window_days` is accepted (tool param and `--window-days`) and pins the
 lead window width of a full plan; `no_body` (tool param, CLI
 `bite index rebuild --no-body`, worker `--no-body`) rebuilds with mail

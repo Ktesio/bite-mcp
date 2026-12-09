@@ -15,11 +15,13 @@ final class CrawlWatermarkTests: XCTestCase {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         MailCrawler.statePathOverride = scratch.appendingPathComponent("crawl-state.json")
         CrawlState.shared.setMailboxFiltered(false)
+        CrawlState.shared.setJobWatermark(nil)
     }
 
     override func tearDownWithError() throws {
         MailCrawler.statePathOverride = nil
         CrawlState.shared.setMailboxFiltered(false)
+        CrawlState.shared.setJobWatermark(nil)
         try FileManager.default.removeItem(at: scratch)
     }
 
