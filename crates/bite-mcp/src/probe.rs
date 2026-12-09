@@ -12,6 +12,11 @@
 //! fixed arguments and nothing else, under a deadline: the dialog waits on
 //! a person, and a person may be away. What it prints is tokens only, read
 //! the way the status reads a blocked crawl's (dec-39q2g1).
+//!
+//! With the same `--ask` the worker then asks for Calendar, Reminders and
+//! Contacts, each only when nobody has been asked yet, since the crawl's
+//! mirrors only read what macOS holds; their grants are passed on beside
+//! the Mail verdict, which they never change.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +50,36 @@ pub struct Verdict {
     /// (`mail_automation:-1743`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe: Option<String>,
+    /// Whether each mirror may now read its source, after the worker asked
+    /// for the ones nobody had been asked about (`Mirrors.askForAccess`).
+    /// Only when the worker printed exactly these three booleans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirrors: Option<MirrorGrants>,
+}
+
+/// The mirrors' grants as the worker printed them after asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MirrorGrants {
+    pub calendar: bool,
+    pub reminders: bool,
+    pub contacts: bool,
+}
+
+impl MirrorGrants {
+    /// `value` when it is an object of exactly `calendar`, `reminders`
+    /// and `contacts`, each a boolean; anything else is no answer. Pure.
+    fn from_value(value: Option<&Value>) -> Option<Self> {
+        let object = value?.as_object()?;
+        if object.len() != 3 {
+            return None;
+        }
+        let flag = |key: &str| object.get(key).and_then(Value::as_bool);
+        Some(MirrorGrants {
+            calendar: flag("calendar")?,
+            reminders: flag("reminders")?,
+            contacts: flag("contacts")?,
+        })
+    }
 }
 
 impl Verdict {
@@ -54,6 +89,7 @@ impl Verdict {
             mail_automation: word.to_string(),
             reason: None,
             probe: None,
+            mirrors: None,
         }
     }
 }
@@ -67,7 +103,8 @@ pub fn crawl_bin() -> PathBuf {
 /// The verdict in what `bite-crawl --probe-mail` printed. Pure. Only its
 /// own three words are taken as they are; anything else reads `unknown`,
 /// and `reason` and `probe` only as tokens, so no free text from the
-/// worker reaches whoever reads this.
+/// worker reaches whoever reads this. `mirrors` is passed on as three
+/// booleans, or not at all; it never changes the Mail verdict.
 pub fn verdict_from(stdout: &[u8]) -> Verdict {
     let text = String::from_utf8_lossy(stdout);
     let parsed = text
@@ -97,6 +134,7 @@ pub fn verdict_from(stdout: &[u8]) -> Verdict {
         mail_automation: word.to_string(),
         reason: token("reason", crate::index::is_reason_token),
         probe: token("probe", crate::daemon::is_probe_token),
+        mirrors: MirrorGrants::from_value(parsed.get("mirrors")),
     }
 }
 
@@ -267,6 +305,60 @@ mod tests {
         // A granted verdict carries no reason, whatever else was printed.
         let v = verdict_from(br#"{"mail_automation": "authorized", "reason": "needs_permission"}"#);
         assert_eq!(v.reason, None);
+    }
+
+    /// The mirrors the worker asked for are passed on as three booleans,
+    /// beside the Mail verdict and never in place of it; anything that is
+    /// not exactly those three booleans is left out.
+    #[test]
+    fn the_mirrors_are_passed_on_as_three_booleans_only() {
+        let v = verdict_from(
+            br#"{"mail_automation": "authorized", "accounts": 1, "asked": true, "mirrors": {"calendar": true, "reminders": false, "contacts": true}}"#,
+        );
+        assert_eq!(
+            serde_json::to_value(&v).unwrap(),
+            json!({
+                "granted": true,
+                "mail_automation": "authorized",
+                "mirrors": { "calendar": true, "reminders": false, "contacts": true },
+            })
+        );
+        // A refused Mail keeps its verdict; the mirrors ride along.
+        let v = verdict_from(
+            br#"{"mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": {"calendar": false, "reminders": false, "contacts": false}}"#,
+        );
+        assert!(!v.granted);
+        assert_eq!(v.reason.as_deref(), Some("needs_permission"));
+        assert_eq!(
+            v.mirrors,
+            Some(MirrorGrants {
+                calendar: false,
+                reminders: false,
+                contacts: false
+            })
+        );
+        for mirrors in [
+            r#""yes""#,
+            r#"[true, true, true]"#,
+            r#"{"calendar": true, "reminders": true}"#,
+            r#"{"calendar": true, "reminders": true, "contacts": "true"}"#,
+            r#"{"calendar": true, "reminders": true, "contacts": true, "notes": true}"#,
+            r#"{"calendar": true, "reminders": true, "photos": true}"#,
+            r#"null"#,
+        ] {
+            let printed = format!(r#"{{"mail_automation": "authorized", "mirrors": {mirrors}}}"#);
+            let v = verdict_from(printed.as_bytes());
+            assert_eq!(v.mirrors, None, "{mirrors}");
+            assert!(
+                serde_json::to_value(&v).unwrap().get("mirrors").is_none(),
+                "{mirrors}"
+            );
+        }
+        // Without the ask there is no `mirrors`.
+        assert_eq!(
+            verdict_from(br#"{"mail_automation": "authorized"}"#).mirrors,
+            None
+        );
     }
 
     fn script(dir: &Path, body: &str) -> PathBuf {
