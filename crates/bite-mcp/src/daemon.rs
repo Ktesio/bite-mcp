@@ -32,11 +32,36 @@ pub const CANCEL_HOLD_MS: u64 = CRAWL_DUE_MS;
 /// which retries a failed crawl below it and not at it.
 pub const MAX_EAGER_FAILURES: u64 = 5;
 
+/// How long a crawl blocked because Mail is closed waits before the next
+/// probe (dec-5012a0): Mail may be opened at any moment, and the probe asks
+/// nothing of it.
+pub const MAIL_NOT_RUNNING_HOLD_MS: u64 = 2 * 60_000;
+
+/// How long a crawl blocked on a missing permission waits before the next
+/// probe: a person is in Settings.
+pub const NEEDS_PERMISSION_HOLD_MS: u64 = 5 * 60_000;
+
+/// How long a crawl blocked for any other reason, or for none it names,
+/// waits before the next probe: the crawl interval.
+pub const BLOCKED_HOLD_MS: u64 = CRAWL_DUE_MS;
+
+/// The hold of a `blocked` crawl state by its `reason` (dec-5012a0): the
+/// spacing after the state's last word and after the daemon's own start.
+/// One pure function, so a tick, `indexer.next` and the lazy path cannot
+/// disagree.
+pub fn blocked_hold_ms(reason: Option<&str>) -> u64 {
+    match reason {
+        Some("mail_not_running") => MAIL_NOT_RUNNING_HOLD_MS,
+        Some("needs_permission") => NEEDS_PERMISSION_HOLD_MS,
+        _ => BLOCKED_HOLD_MS,
+    }
+}
+
 /// What one tick read before deciding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickInput<'a> {
     /// `state` of `crawl-state.json`: one of the worker's states (running,
-    /// done, failed, cancelled, waiting_mail), `never_run` when there is
+    /// done, failed, cancelled, waiting_mail, blocked), `never_run` when there is
     /// no crawl state, or `unknown` when the file cannot be read or
     /// parsed, or names no state. `unknown` never starts a crawl.
     pub crawl_state: &'a str,
@@ -65,6 +90,14 @@ pub struct TickInput<'a> {
     /// before writing any state leaves the crawl state untouched, so the
     /// attempt is remembered somewhere else than there.
     pub last_spawn_ms: Option<u64>,
+    /// The `reason` token of a `blocked` crawl state (`needs_permission`,
+    /// `mail_not_running`, ...); None for any other state, and for a block
+    /// that names no reason a token can carry.
+    pub blocked_reason: Option<&'a str>,
+    /// When a probe last found access granted (`access-granted` in the data
+    /// dir, written by `record_access_granted`). A stamp at or after a
+    /// block's last word lifts it: the next tick starts a normal crawl.
+    pub access_granted_ms: Option<u64>,
 }
 
 /// What the tick does about what it read.
@@ -76,9 +109,10 @@ pub struct TickPlan {
 
 /// The tick's decision. A live crawler is never spawned beside; whatever
 /// it stages is ingested while it runs. With no crawler alive, a crawl is
-/// started when one is due (see `crawl_due`). The `blocked` state the
-/// permission intent adds follows these same rules until it gets a branch
-/// of its own there.
+/// started when one is due (see `crawl_due`). A `blocked` crawl state is a
+/// wait for a person, not a failure: its crawl start is the re-probe, held
+/// by `blocked_hold_ms` for its reason, never by the failure backoff or the
+/// watermark, and lifted at once by an access granted after it.
 pub fn decide(input: &TickInput) -> TickPlan {
     let ingest = input.staged > 0;
     if input.crawler_alive {
@@ -134,6 +168,12 @@ fn crawl_due(input: &TickInput) -> bool {
 /// a failing crawl has waited out its backoff. Only then the watermark.
 /// The answer is the latest moment a gate that holds names, since a crawl
 /// starts only once every gate has let it.
+///
+/// A `blocked` crawl state waits for a person (dec-5012a0): the spacing
+/// and the own-start gate hold for `blocked_hold_ms` of its reason, and
+/// nothing else holds it, since a block is no failure and no fresh crawl.
+/// An access granted after the block's last word, and not yet tried by
+/// this process, lifts it: due now.
 pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     // A state that cannot be read is not "never run": leave Mail alone
     // until a person looks.
@@ -147,6 +187,16 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     let updated_at_ms = input
         .updated_at_ms
         .filter(|at| *at <= input.now_ms.saturating_add(input.failure_backoff_ms));
+    let blocked = input.crawl_state == "blocked";
+    if blocked && block_lifted(input, updated_at_ms) {
+        return CrawlDue::Now;
+    }
+    let (spacing_ms, own_start_ms) = if blocked {
+        let hold = blocked_hold_ms(input.blocked_reason);
+        (hold, hold)
+    } else {
+        (CANCEL_HOLD_MS, CRAWL_DUE_MS)
+    };
     // What holds the crawl, and until when: the latest so far.
     let mut held: Option<(u64, Gate)> = None;
     // A tie keeps the gate read first: both let go at that moment, and
@@ -163,16 +213,22 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     // Spacing: a crawl starts only once the crawl state is a whole
     // interval old, so a crawl that fails at once is not retried on every
     // tick, and a cancel holds for that interval whatever came before it.
-    if !elapsed(input.now_ms, updated_at_ms, CANCEL_HOLD_MS) {
-        hold(updated_at_ms.unwrap_or(0) + CANCEL_HOLD_MS, Gate::Spacing);
+    if !elapsed(input.now_ms, updated_at_ms, spacing_ms) {
+        hold(updated_at_ms.unwrap_or(0) + spacing_ms, Gate::Spacing);
     }
     // The lazy path's cooldown, from this process's own last start: a
     // worker that dies before writing any state leaves the crawl state as
     // it was, so only this gate spaces the next attempt.
     if let Some(started) = input.last_spawn_ms {
-        if !elapsed(input.now_ms, Some(started), CRAWL_DUE_MS) {
-            hold(started + CRAWL_DUE_MS, Gate::OwnStart);
+        if !elapsed(input.now_ms, Some(started), own_start_ms) {
+            hold(started + own_start_ms, Gate::OwnStart);
         }
+    }
+    // A block is a person's to fix, not a failing crawl: `failures` is
+    // left as it was, and neither the backoff nor the watermark holds the
+    // next probe.
+    if blocked {
+        return due(held);
     }
     // A cancel is never held for the failure backoff: the spacing above is
     // its whole hold.
@@ -200,6 +256,22 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
         hold(at_ms, Gate::Watermark);
     }
     due(held)
+}
+
+/// Has an access granted lifted the block? A probe stamp at or after the
+/// block's last word (or with no word to compare), from a clock no more
+/// than one interval ahead, and not yet tried: a start of this process's
+/// own after the stamp has spent it, so a crawl that dies before writing
+/// is spaced like any other block instead of started on every tick.
+fn block_lifted(input: &TickInput, updated_at_ms: Option<u64>) -> bool {
+    let Some(granted) = input
+        .access_granted_ms
+        .filter(|at| *at <= input.now_ms.saturating_add(CRAWL_DUE_MS))
+    else {
+        return false;
+    };
+    updated_at_ms.is_none_or(|at| granted >= at)
+        && input.last_spawn_ms.is_none_or(|started| started < granted)
 }
 
 /// The least time a failing crawl is left alone. Up to the eager bound
@@ -430,6 +502,37 @@ pub fn read_state_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// The heartbeat at `path`, when there is a readable one.
 pub fn read_heartbeat(path: &std::path::Path) -> Option<Heartbeat> {
     serde_json::from_slice(&read_state_file(path).ok()?).ok()
+}
+
+/// Where a probe that found access granted leaves its stamp: the data dir's
+/// `access-granted`. A tick reads it, and a stamp at or after a block's
+/// last word lifts the block (see `crawl_due_at`).
+pub fn access_granted_path() -> std::path::PathBuf {
+    bite_core::config::data_dir().join("access-granted")
+}
+
+/// Record that a probe found access granted, now: best effort, through the
+/// same private writer as the heartbeat. A stamp that cannot be written
+/// only costs the wait for the block's own hold.
+// Called by `bite daemon probe`, which lands in its own task.
+#[allow(dead_code)]
+pub fn record_access_granted() {
+    let _ = write_access_granted_to(&access_granted_path(), crate::index::now_ms());
+}
+
+/// The stamp itself, into any path, so the write is testable without the
+/// data dir: `{"at_ms": <epoch ms>}`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn write_access_granted_to(path: &std::path::Path, at_ms: u64) -> std::io::Result<()> {
+    bite_core::fsops::write_private(path, &serde_json::to_vec(&json!({ "at_ms": at_ms }))?)
+}
+
+/// When a probe last found access granted, read from `path` as a plain
+/// file of a sane size (never through a link); None when there is no
+/// readable stamp.
+pub fn read_access_granted(path: &std::path::Path) -> Option<u64> {
+    let stamp: Value = serde_json::from_slice(&read_state_file(path).ok()?).ok()?;
+    stamp.get("at_ms").and_then(Value::as_u64)
 }
 
 /// The crawl-start stamp a daemon may inherit from `beat`. One the clock
@@ -914,6 +1017,12 @@ pub(crate) struct Seen {
     pub(crate) last_completed_ms: Option<u64>,
     pub(crate) updated_at_ms: Option<u64>,
     pub(crate) failures: u64,
+    /// A `blocked` state's `reason`, when it is a token (`[a-z_]{1,32}`);
+    /// None for any other state.
+    pub(crate) reason: Option<String>,
+    /// A `blocked` state's `probe`, when it is a token
+    /// (`[a-z_]{1,32}:(-?[0-9]{1,6}|none)`); None for any other state.
+    pub(crate) probe: Option<String>,
 }
 
 impl Seen {
@@ -925,8 +1034,41 @@ impl Seen {
             last_completed_ms: None,
             updated_at_ms: None,
             failures: 0,
+            reason: None,
+            probe: None,
         }
     }
+}
+
+/// A `probe` the status and the daemon may read:
+/// `[a-z_]{1,32}:(-?[0-9]{1,6}|none)`, the shape the worker writes.
+pub(crate) fn is_probe_token(probe: &str) -> bool {
+    let Some((name, code)) = probe.split_once(':') else {
+        return false;
+    };
+    let digits = code.strip_prefix('-').unwrap_or(code);
+    crate::index::is_reason_token(name)
+        && (code == "none"
+            || ((1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// The `reason` and `probe` of a `blocked` crawl state, each only when it
+/// is a token (dec-39q2g1); both None for any other state.
+fn block_tokens(state: &Value) -> (Option<String>, Option<String>) {
+    if state.get("state").and_then(Value::as_str) != Some("blocked") {
+        return (None, None);
+    }
+    let token = |key: &str, ok: fn(&str) -> bool| {
+        state
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| ok(text))
+            .map(str::to_string)
+    };
+    (
+        token("reason", crate::index::is_reason_token),
+        token("probe", is_probe_token),
+    )
 }
 
 /// Read `crawl-state.json` in `data`. No file is `never_run`; a file that
@@ -959,8 +1101,14 @@ pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
         Some(name) if !name.is_empty() => name,
         _ => return Seen::unknown(),
     };
+    let (reason, probe) = block_tokens(state);
     Seen {
-        terminal: matches!(state_name, "done" | "failed" | "cancelled"),
+        // A worker that wrote `blocked` has ended, as it does after any
+        // other terminal write: its start is no silent failure (a block is
+        // not a failure at all, dec-39q2g1).
+        terminal: matches!(state_name, "done" | "failed" | "cancelled" | "blocked"),
+        reason,
+        probe,
         state: state_name.to_string(),
         bulk: state
             .get("job_id")
@@ -1133,6 +1281,8 @@ fn tick() -> Tick {
         failure_backoff_ms: backoff_cap_ms(),
         staged: crate::index::staged_batches(),
         last_spawn_ms: last_spawn_ms(),
+        blocked_reason: seen.reason.as_deref(),
+        access_granted_ms: read_access_granted(&access_granted_path()),
     };
     let plan = decide(&input);
     if stopped() {
@@ -2211,6 +2361,8 @@ mod tests {
                 failure_backoff_ms: c.backoff_cap_ms,
                 staged: c.staged,
                 last_spawn_ms: c.started_ago.and_then(stamp),
+                blocked_reason: None,
+                access_granted_ms: None,
             };
             assert_eq!(
                 decide(&input),
@@ -2244,6 +2396,8 @@ mod tests {
             failure_backoff_ms: 24 * 3_600_000,
             staged: 0,
             last_spawn_ms: None,
+            blocked_reason: None,
+            access_granted_ms: None,
         }
     }
 
@@ -2461,6 +2615,316 @@ mod tests {
             (Gate::Watermark, "watermark"),
         ] {
             assert_eq!(serde_json::to_value(gate).unwrap(), word);
+        }
+    }
+
+    /// int-s3zjz1#ac3 (dec-5012a0): the re-probe cadence of a blocked crawl,
+    /// one row per reason. Mail closed is probed every 2 minutes, a missing
+    /// permission every 5, and any other reason, or none, at the crawl
+    /// interval.
+    #[test]
+    fn blocked_hold_ms_is_pinned_per_reason() {
+        for (reason, minutes) in [
+            (Some("mail_not_running"), 2),
+            (Some("needs_permission"), 5),
+            (Some("mail_unresponsive"), 15),
+            (Some("full_disk_access"), 15),
+            (Some("a_word_from_a_newer_worker"), 15),
+            (Some(""), 15),
+            (None, 15),
+        ] {
+            assert_eq!(blocked_hold_ms(reason), minutes * 60_000, "{reason:?}");
+        }
+        assert_eq!(MAIL_NOT_RUNNING_HOLD_MS, 2 * 60_000);
+        assert_eq!(NEEDS_PERMISSION_HOLD_MS, 5 * 60_000);
+        assert_eq!(BLOCKED_HOLD_MS, CRAWL_DUE_MS);
+    }
+
+    /// One reading of a `blocked` crawl state written `ago_ms` before now,
+    /// for `reason`.
+    fn blocked<'a>(reason: Option<&'a str>, ago_ms: u64) -> TickInput<'a> {
+        let mut input = reading("blocked", Some(100_000_000 - ago_ms), None);
+        input.blocked_reason = reason;
+        input
+    }
+
+    /// int-s3zjz1#ac3: a blocked crawl waits for a person. Its next probe is
+    /// held by the hold of its reason, from the state's last word and from
+    /// the daemon's own start; never by the failure backoff (a block is not
+    /// a failure) nor by the watermark (it is waiting, not fresh). An access
+    /// granted after the block lifts it at once, and the tick after that
+    /// starts a normal crawl.
+    #[test]
+    fn a_blocked_crawl_is_held_by_its_reason_and_lifted_by_a_grant() {
+        let now = 100_000_000;
+        use CrawlDue::{At, Now};
+        let at = |at_ms, gate| At { at_ms, gate };
+
+        // per reason: the spacing after the state's last word
+        for (reason, hold) in [
+            (Some("mail_not_running"), 2 * 60 * SECOND),
+            (Some("needs_permission"), 5 * 60 * SECOND),
+            (Some("something_new"), CRAWL_DUE_MS),
+            (None, CRAWL_DUE_MS),
+        ] {
+            let input = blocked(reason, 60 * SECOND);
+            assert_eq!(
+                crawl_due_at(&input),
+                at(now - 60 * SECOND + hold, Gate::Spacing),
+                "{reason:?}"
+            );
+            assert!(!decide(&input).spawn, "{reason:?}: inside the hold");
+            // the first tick after the hold starts the probe
+            let input = blocked(reason, hold);
+            assert_eq!(crawl_due_at(&input), Now, "{reason:?}");
+            assert!(decide(&input).spawn, "{reason:?}: the hold has passed");
+            let input = blocked(reason, hold - 1);
+            assert!(!decide(&input).spawn, "{reason:?}: a millisecond short");
+            // the daemon's own start is held as long, and no longer
+            let mut input = blocked(reason, 60 * 60 * SECOND);
+            input.last_spawn_ms = Some(now - 30 * SECOND);
+            assert_eq!(
+                crawl_due_at(&input),
+                at(now - 30 * SECOND + hold, Gate::OwnStart),
+                "{reason:?}"
+            );
+            input.last_spawn_ms = Some(now - hold);
+            assert_eq!(crawl_due_at(&input), Now, "{reason:?}");
+        }
+
+        // no failure backoff, however many failures the state carries: the
+        // worker leaves `failures` as it was, and a block is not one
+        let mut many = blocked(Some("needs_permission"), 5 * 60 * SECOND);
+        many.failures = 9;
+        assert_eq!(crawl_due_at(&many), Now);
+        assert!(decide(&many).spawn);
+        let mut failing = many;
+        failing.crawl_state = "failed";
+        failing.blocked_reason = None;
+        assert!(
+            matches!(
+                crawl_due_at(&failing),
+                At {
+                    gate: Gate::Backoff,
+                    ..
+                }
+            ),
+            "the same reading, failed, is in backoff"
+        );
+        // ... and the state still reads blocked, not backoff
+        assert_eq!(daemon_state(&many, false), DaemonState::Blocked);
+
+        // no watermark gate: a fresh watermark does not hold a probe
+        let mut fresh = blocked(Some("mail_not_running"), 2 * 60 * SECOND);
+        fresh.last_completed_ms = Some(now - 60 * SECOND);
+        assert_eq!(crawl_due_at(&fresh), Now);
+        let mut done = fresh;
+        done.crawl_state = "done";
+        done.blocked_reason = None;
+        done.updated_at_ms = Some(now - 30 * 60 * SECOND);
+        assert!(
+            matches!(
+                crawl_due_at(&done),
+                At {
+                    gate: Gate::Watermark,
+                    ..
+                }
+            ),
+            "the same watermark holds a done crawl"
+        );
+
+        // `indexer.next` reports the hold, and the state is blocked
+        let input = blocked(Some("needs_permission"), 60 * SECOND);
+        assert_eq!(daemon_state(&input, false), DaemonState::Blocked);
+        assert_eq!(
+            next_json(&input, now),
+            json!({
+                "action": "crawl",
+                "at_ms": now + 4 * 60 * SECOND,
+                "in_ms": 4 * 60 * SECOND,
+                "held_by": "spacing",
+            })
+        );
+
+        // a probe that found access granted after the block lifts it: due
+        // now, and the first tick after it spawns
+        let mut granted = blocked(Some("needs_permission"), 60 * SECOND);
+        granted.access_granted_ms = Some(now - 10 * SECOND);
+        assert_eq!(crawl_due_at(&granted), Now);
+        assert!(decide(&granted).spawn);
+        assert_eq!(next_json(&granted, now)["held_by"], Value::Null);
+        // ... at the very moment of the block's last word too
+        granted.access_granted_ms = Some(now - 60 * SECOND);
+        assert_eq!(crawl_due_at(&granted), Now);
+        // ... and over the daemon's own start before the grant
+        granted.last_spawn_ms = Some(now - 61 * SECOND);
+        assert_eq!(crawl_due_at(&granted), Now);
+        // a stamp older than the block does not: the block came after it
+        granted.last_spawn_ms = None;
+        granted.access_granted_ms = Some(now - 61 * SECOND);
+        assert_eq!(
+            crawl_due_at(&granted),
+            at(now + 4 * 60 * SECOND, Gate::Spacing)
+        );
+        assert!(!decide(&granted).spawn);
+        // a stamp from a clock more than an interval ahead counts as nothing
+        granted.access_granted_ms = Some(now + CRAWL_DUE_MS + 1);
+        assert_eq!(
+            crawl_due_at(&granted),
+            at(now + 4 * 60 * SECOND, Gate::Spacing)
+        );
+        // one a little ahead (a clock step) still lifts it
+        granted.access_granted_ms = Some(now + CRAWL_DUE_MS);
+        assert_eq!(crawl_due_at(&granted), Now);
+        // a start after the grant has spent it: that crawl died before
+        // writing, and the next one waits like any other block
+        granted.access_granted_ms = Some(now - 10 * SECOND);
+        granted.last_spawn_ms = Some(now - 5 * SECOND);
+        assert_eq!(
+            crawl_due_at(&granted),
+            at(now - 5 * SECOND + 5 * 60 * SECOND, Gate::OwnStart)
+        );
+        // a block with no last word at all is lifted by any grant
+        let mut bare = reading("blocked", None, None);
+        bare.access_granted_ms = Some(now - 10 * SECOND);
+        bare.last_spawn_ms = Some(now - 20 * SECOND);
+        assert_eq!(crawl_due_at(&bare), Now);
+        // a grant changes nothing for a state that is not blocked
+        let mut not_blocked = reading("done", Some(now - 60 * SECOND), None);
+        not_blocked.access_granted_ms = Some(now - 10 * SECOND);
+        assert_eq!(
+            crawl_due_at(&not_blocked),
+            at(now - 60 * SECOND + CRAWL_DUE_MS, Gate::Spacing)
+        );
+        // a live crawler is watched, blocked or not
+        let mut alive = blocked(Some("mail_not_running"), 60 * 60 * SECOND);
+        alive.crawler_alive = true;
+        assert!(!decide(&alive).spawn);
+    }
+
+    /// int-s3zjz1#ac3 (dec-39q2g1): the crawl state's `reason` and `probe`
+    /// are read only for a `blocked` state, and only as tokens.
+    #[test]
+    fn a_blocked_state_carries_its_reason_and_probe_only_as_tokens() {
+        let seen = seen_from_state(Some(&json!({
+            "state": "blocked", "reason": "needs_permission",
+            "probe": "mail_automation:-1743", "failures": 3,
+        })));
+        assert_eq!(seen.state, "blocked");
+        assert_eq!(seen.reason.as_deref(), Some("needs_permission"));
+        assert_eq!(seen.probe.as_deref(), Some("mail_automation:-1743"));
+        assert_eq!(seen.failures, 3, "a block leaves the counter as it was");
+        assert!(seen.terminal, "the worker that wrote it has ended");
+        // not a token: read as nothing
+        let seen = seen_from_state(Some(&json!({
+            "state": "blocked", "reason": "Needs Permission /Users/me", "probe": 7,
+        })));
+        assert_eq!(seen.reason, None);
+        assert_eq!(seen.probe, None);
+        // any other state carries neither, whatever the file holds
+        let seen = seen_from_state(Some(&json!({
+            "state": "failed", "reason": "needs_permission", "probe": "mail_accounts:-600",
+        })));
+        assert_eq!(seen.reason, None);
+        assert_eq!(seen.probe, None);
+        assert_eq!(seen_from_state(None).reason, None);
+
+        for (probe, ok) in [
+            ("mail_automation:-1743", true),
+            ("mail_accounts:-600", true),
+            ("mail_accounts:0", true),
+            ("mail_accounts:none", true),
+            ("mail_accounts:999999", true),
+            ("mail_accounts:-999999", true),
+            ("mail_accounts:1234567", false),
+            ("mail_accounts:-", false),
+            ("mail_accounts:", false),
+            ("mail_accounts:-none", false),
+            ("mail_accounts:12a", false),
+            ("mail_accounts", false),
+            (":-1743", false),
+            ("Mail:-1743", false),
+            ("mail:-1743:x", false),
+            (&format!("{}:1", "a".repeat(33)), false),
+            (&format!("{}:1", "a".repeat(32)), true),
+        ] {
+            assert_eq!(is_probe_token(probe), ok, "{probe}");
+        }
+    }
+
+    /// int-s3zjz1#ac3: the probe stamp is written private and read back
+    /// only from a plain file of a sane size, never through a link.
+    #[test]
+    fn the_access_granted_stamp_round_trips_and_is_read_only_from_a_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access-granted");
+        assert_eq!(read_access_granted(&path), None, "no stamp yet");
+        write_access_granted_to(&path, 1_800_000_000_123).unwrap();
+        assert_eq!(read_access_granted(&path), Some(1_800_000_000_123));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // through a link: not read
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read_access_granted(&link), None);
+        // not what a probe writes: nothing
+        std::fs::write(&path, b"{\"at_ms\":\"soon\"}").unwrap();
+        assert_eq!(read_access_granted(&path), None);
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(read_access_granted(&path), None);
+        assert_eq!(access_granted_path().file_name().unwrap(), "access-granted");
+    }
+
+    /// int-s3zjz1#ac4: neither the daemon nor the status and lazy path can
+    /// show a permission dialog. Their non-test text names no call that
+    /// can, and no argument that asks for one; the crawls they start pass
+    /// no arguments at all. The banned words are built from pieces so this
+    /// test, which lies past the cut, is the only place they appear whole.
+    #[test]
+    fn neither_the_daemon_nor_the_lazy_path_can_raise_a_permission_dialog() {
+        let banned = [
+            ["ask", "UserIfNeeded"].concat(),
+            ["request", "Access"].concat(),
+            ["osa", "script"].concat(),
+            ["AEDetermine", "Permission"].concat(),
+            ["-", "-ask"].concat(),
+        ];
+        for (name, src) in [
+            ("daemon.rs", include_str!("daemon.rs")),
+            ("index.rs", include_str!("index.rs")),
+        ] {
+            let prod = &src[..src.find("\n#[cfg(test)]").expect("test module marker")];
+            assert!(prod.len() > 10_000, "{name}: the cut is off-target");
+            for word in &banned {
+                assert!(
+                    !prod.contains(word.as_str()),
+                    "{name} must not name `{word}` outside its tests"
+                );
+            }
+        }
+        // the crawls the daemon's tick and the lazy path start take no
+        // arguments of theirs
+        let daemon = include_str!("daemon.rs");
+        let index = include_str!("index.rs");
+        let body = |src: &'static str, marker: &str| {
+            let start = src.find(marker).expect("tripwire anchor lost");
+            let rest = &src[start..];
+            &rest[..rest.find("\n}\n").expect("end of the function")]
+        };
+        for (name, slice) in [
+            ("tick", body(daemon, "\nfn tick() -> Tick {")),
+            (
+                "auto_refresh_if_stale",
+                body(index, "\nfn auto_refresh_if_stale() {"),
+            ),
+        ] {
+            assert!(
+                slice.contains("spawn_crawl(&json!({}))"),
+                "{name} starts a crawl with no arguments"
+            );
         }
     }
 
@@ -3057,6 +3521,8 @@ mod tests {
             last_completed_ms: None,
             updated_at_ms,
             failures: 0,
+            reason: None,
+            probe: None,
         };
         // failed 200 ms after the start, in the same second: its own
         // counter has it
