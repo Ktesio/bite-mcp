@@ -8,9 +8,9 @@
 //! --fix` submits it as a job of its own (dec-83tkc1), so the grant lands
 //! on the program launchd runs, the identity the indexer's crawls have.
 //!
-//! It runs `bite-crawl --probe-mail --ask` from the data dir, with those
-//! fixed arguments and nothing else, under a deadline: the dialog waits on
-//! a person, and a person may be away. What it prints is tokens only, read
+//! It runs `bite-crawl --probe-mail --ask` with the data dir as its working
+//! directory, with those fixed arguments and nothing else, under a deadline:
+//! the dialogs wait on a person, and a person may be away. What it prints is tokens only, read
 //! the way the status reads a blocked crawl's (dec-39q2g1).
 //!
 //! With the same `--ask` the worker then asks for Calendar, Reminders and
@@ -21,13 +21,29 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
 
-/// How long the dialog may wait for a person before the probe gives up.
-pub const DEADLINE: Duration = Duration::from_secs(5 * 60);
+/// How long the worker may wait for a person before the probe gives up.
+/// The worker asks up to four times in a row (Mail, then each of Calendar,
+/// Reminders and Contacts not yet decided), and each ask may wait five
+/// minutes for its answer, so the deadline covers the whole sequence (4 x
+/// 5 minutes) with five minutes of slack: a Mail grant given after three
+/// minutes must not end as `timed_out`, with no stamp, because a mirror's
+/// dialog was still open when a shorter deadline ran out.
+pub const DEADLINE: Duration = Duration::from_secs(25 * 60);
+
+/// How long the worker's output may still be read once it has exited. A
+/// grandchild it left holding the pipe would otherwise keep the read, and
+/// so the probe, from ever ending; past this, what was read is what counts.
+const READ_GRACE: Duration = Duration::from_secs(3);
+
+/// At most this much of the worker's output is kept: it prints one line.
+const READ_LIMIT: usize = 64 * 1024;
 
 /// The arguments `bite-crawl` is given: the probe, and the one flag that
 /// lets it ask.
@@ -147,22 +163,38 @@ enum Unanswered {
     Failed(std::io::Error),
 }
 
-/// Run `crawl` with the probe's fixed arguments and return what it
-/// printed, ending it when it outlasts `deadline`.
-fn ask(crawl: &Path, deadline: Duration) -> Result<Vec<u8>, Unanswered> {
+/// Run `crawl` with the probe's fixed arguments, in `cwd`, and return what
+/// it printed, ending it when it outlasts `deadline`.
+fn ask(crawl: &Path, cwd: &Path, deadline: Duration) -> Result<Vec<u8>, Unanswered> {
     let mut child = Command::new(crawl)
         .args(ASK)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(Unanswered::Failed)?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        // At most a page: the worker prints one line.
-        let _ = (&mut stdout).take(64 * 1024).read_to_end(&mut out);
-        out
+    // The reader hands over what it reads as it reads it, so a pipe held
+    // open past the worker's exit costs at most READ_GRACE, never the
+    // output already read. It ends with the pipe; it is never joined.
+    let (chunks, read) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut total = 0;
+        while total < READ_LIMIT {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if chunks.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
     });
     let until = Instant::now() + deadline;
     loop {
@@ -171,26 +203,40 @@ fn ask(crawl: &Path, deadline: Duration) -> Result<Vec<u8>, Unanswered> {
             Ok(None) if Instant::now() >= until => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // The reader ends with the pipe; it is not waited for, in
-                // case something the worker started still holds it.
                 return Err(Unanswered::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(Unanswered::Failed(e));
             }
         }
     }
-    reader
-        .join()
-        .map_err(|_| Unanswered::Failed(std::io::Error::other("the reader panicked")))
+    Ok(collect(&read, READ_GRACE))
+}
+
+/// What the reader hands over until the pipe closes or `grace` runs out,
+/// whichever is first, cut to READ_LIMIT.
+fn collect(read: &mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let until = Instant::now() + grace;
+    let mut out = Vec::new();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match read.recv_timeout(left) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out.truncate(READ_LIMIT);
+    out
 }
 
 /// `bite daemon probe`: the exit code (0 granted, 2 not) and the verdict.
 /// A grant is stamped for the indexer (`access-granted`), whose next tick
 /// lifts a blocked crawl at once.
 pub fn run() -> (i32, Value) {
+    let data = bite_core::config::data_dir();
     let crawl = crawl_bin();
     let verdict = if !crawl.is_file() {
         eprintln!(
@@ -198,11 +244,12 @@ pub fn run() -> (i32, Value) {
         );
         Verdict::not_granted("not_installed")
     } else {
-        match ask(&crawl, DEADLINE) {
+        // The worker is installed, so the data dir it lives in is there.
+        match ask(&crawl, &data, DEADLINE) {
             Ok(stdout) => verdict_from(&stdout),
             Err(Unanswered::TimedOut) => {
                 eprintln!(
-                    "bite daemon probe: nobody answered the Mail dialog within {} minutes; run it again when you are at the Mac",
+                    "bite daemon probe: nobody answered macOS's dialogs within {} minutes; run it again when you are at the Mac",
                     DEADLINE.as_secs() / 60
                 );
                 Verdict::not_granted("timed_out")
@@ -220,20 +267,55 @@ pub fn run() -> (i32, Value) {
     (code, serde_json::to_value(&verdict).unwrap_or(Value::Null))
 }
 
+/// Whether this process has already asked launchd to remove its job.
+static LEFT: AtomicBool = AtomicBool::new(false);
+
 /// After the verdict is printed: a probe launchd started is a job
 /// `launchctl submit` keeps alive, which launchd would start again ten
-/// seconds after every exit, so it removes itself. launchd ends this
-/// process as it does, which is why nothing may come after this. A
-/// probe a person runs from a shell has that shell for a parent, and
-/// asks nothing of launchd.
+/// seconds after every exit, so it removes itself, on every way out of
+/// `bite daemon probe` (see `LeaveOnDrop`). launchd ends this process as
+/// it does, which is why nothing may come after this. A probe a person
+/// runs from a shell has that shell for a parent, and asks nothing of
+/// launchd. It runs at most once per process, panics on nothing, and every
+/// failure in it is ignored: it may run while a panic unwinds.
 pub fn leave_launchd() {
-    if !crate::login_item::available() || !crate::daemon::started_by_launchd() {
-        return;
-    }
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    if let Ok(launchctl) = crate::login_item::launchctl_path() {
+    once(&LEFT, || {
+        if !crate::login_item::available() || !crate::daemon::started_by_launchd() {
+            return;
+        }
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // An override that is refused still leaves the job to remove: the
+        // system launchctl is the one launchd submitted it through.
+        let launchctl = crate::login_item::launchctl_path()
+            .unwrap_or_else(|_| PathBuf::from(crate::login_item::LAUNCHCTL));
         crate::login_item::clear_probe_job(&launchctl);
+    });
+}
+
+/// `act`, unless `flag` says it already ran in this process.
+fn once(flag: &AtomicBool, act: impl FnOnce()) {
+    if !flag.swap(true, Ordering::SeqCst) {
+        act();
+    }
+}
+
+/// Runs its action when dropped: `bite daemon probe` holds one around
+/// everything it does, so an error return or a panic still removes the
+/// probe's launchd job (`LeaveOnDrop::launchd()`), which would otherwise
+/// be started again ten seconds later, and again after that.
+pub struct LeaveOnDrop(fn());
+
+impl LeaveOnDrop {
+    /// The guard that calls `leave_launchd`.
+    pub fn launchd() -> Self {
+        LeaveOnDrop(leave_launchd)
+    }
+}
+
+impl Drop for LeaveOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -378,9 +460,100 @@ mod tests {
             dir.path(),
             r#"printf '{"mail_automation": "authorized", "args": "%s"}\n' "$*""#,
         );
-        let out = ask(&crawl, Duration::from_secs(30)).expect("an answer");
+        let out = ask(&crawl, dir.path(), Duration::from_secs(30)).expect("an answer");
         let printed: Value = serde_json::from_slice(&out).expect("JSON");
         assert_eq!(printed["args"], "--probe-mail --ask");
+    }
+
+    /// The worker runs with the directory it is given (the data dir, in
+    /// `run`) as its working directory.
+    #[test]
+    fn the_worker_runs_in_the_given_directory() {
+        let bin = tempfile::tempdir().expect("temp dir");
+        let cwd = tempfile::tempdir().expect("temp dir");
+        let crawl = script(
+            bin.path(),
+            r#"printf '{"mail_automation": "authorized", "cwd": "%s"}\n' "$(pwd -P)""#,
+        );
+        let out = ask(&crawl, cwd.path(), Duration::from_secs(30)).expect("an answer");
+        let printed: Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            Path::new(printed["cwd"].as_str().expect("a path")),
+            cwd.path().canonicalize().expect("the dir").as_path()
+        );
+    }
+
+    /// A grandchild the worker left holding its stdout does not hold the
+    /// probe: what the worker printed before it exited is read, and the
+    /// probe moves on within the grace.
+    #[test]
+    fn a_pipe_held_past_the_workers_exit_does_not_hold_the_probe() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let crawl = script(
+            dir.path(),
+            r#"sleep 20 &
+printf '{"mail_automation": "authorized"}\n'
+exit 0"#,
+        );
+        let started = Instant::now();
+        let out = ask(&crawl, dir.path(), Duration::from_secs(30)).expect("an answer");
+        assert!(
+            started.elapsed() < READ_GRACE + Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            verdict_from(&out).granted,
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// The deadline covers the worker asking four times in a row, five
+    /// minutes each.
+    #[test]
+    fn the_deadline_covers_four_dialogs_in_a_row() {
+        assert!(DEADLINE >= 4 * Duration::from_secs(5 * 60));
+    }
+
+    fn leave_on_drop_count() -> usize {
+        LEAVES.load(Ordering::SeqCst)
+    }
+
+    static LEAVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn count_leave() {
+        LEAVES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The probe's job is left on every way out: an error return through
+    /// `?` and a panic both drop the guard, which calls its action.
+    #[test]
+    fn the_guard_leaves_on_an_error_return_and_on_a_panic() {
+        fn probe_that_fails() -> Result<i32, String> {
+            let _job = LeaveOnDrop(count_leave);
+            Err("stdout is closed".to_string())?;
+            Ok(0)
+        }
+        let before = leave_on_drop_count();
+        assert!(probe_that_fails().is_err());
+        assert_eq!(leave_on_drop_count(), before + 1);
+        let unwound = std::panic::catch_unwind(|| {
+            let _job = LeaveOnDrop(count_leave);
+            panic!("the verdict could not be built");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(leave_on_drop_count(), before + 2);
+    }
+
+    /// Leaving launchd runs once per process, however many ways out reach it.
+    #[test]
+    fn leaving_runs_once() {
+        let flag = AtomicBool::new(false);
+        let mut ran = 0;
+        once(&flag, || ran += 1);
+        once(&flag, || ran += 1);
+        assert_eq!(ran, 1);
     }
 
     /// A dialog nobody answers does not hold the command for good.
@@ -389,7 +562,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let crawl = script(dir.path(), "exec sleep 30");
         let started = Instant::now();
-        let out = ask(&crawl, Duration::from_millis(300));
+        let out = ask(&crawl, dir.path(), Duration::from_millis(300));
         assert!(matches!(out, Err(Unanswered::TimedOut)), "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }

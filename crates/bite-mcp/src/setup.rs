@@ -58,7 +58,7 @@ pub fn run(all_clients: bool, yes: bool) -> Result<i32, bite_core::BiteError> {
             // as blocked, and the one command that asks as the indexer is
             // named here, so the person knows where the dialog comes from.
             if report.bootstrapped {
-                println!("  the indexer asks for no permission by itself: if `bite doctor` names a blocked crawl, `bite doctor --fix` has it ask macOS for Mail once.");
+                println!("  if the first crawl stops as `blocked`, `bite doctor` names why and `bite doctor --fix` has the indexer ask macOS for Mail, Calendar, Reminders and Contacts.");
             }
         }
         Err(e) if e.code() == "daemon_unavailable" => println!("skipped: {}", e.0.message),
