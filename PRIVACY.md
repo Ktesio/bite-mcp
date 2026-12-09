@@ -66,6 +66,12 @@ with your data. bite itself adds no network hop; choose agents you trust.
 - **The local index, and how to purge it.** The LanceDB entity index lives
   in the same 0700 data dir and holds full-text copies of indexed Calendar,
   Reminders, Mail, Notes, Contacts and Messages data for fast local search.
+  The indexer copies Notes and Messages in on its own once macOS lets it:
+  your notes through Apple Events (their text, folder and dates), and your
+  message history from `~/Library/Messages/chat.db` (text, chat, sender
+  handle and date), which macOS lets only a program with Full Disk Access
+  read. Nothing about either leaves the machine; `index_forget` scoped to
+  app `notes` or `messages` (and a folder or chat) removes them.
   `index_forget` (MCP, scoped to one app and/or container — mailbox,
   calendar, list, folder or chat) drops those rows after a
   `would_delete` preview; `bite index wipe` (CLI) removes the entire index

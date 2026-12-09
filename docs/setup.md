@@ -206,6 +206,16 @@ The first real call per app family raises macOS's own prompt once:
   control Mail" dialog asks for the indexer's program. Approve it once;
   the indexer resumes within minutes. A plain `bite doctor` checks the
   terminal's own Mail access, not the indexer's.
+- **Notes and Messages indexing** — the same indexer copies your notes
+  and your message history into the local index, so search finds them
+  without a live call. Notes asks for the same Automation dialog as Mail
+  (`bite doctor --fix` raises it as the indexer; a closed Notes reads
+  `app_not_running`, and bite never opens it). Messages history is read
+  from `~/Library/Messages/chat.db`, which only a program with **Full
+  Disk Access** can open: macOS cannot ask for it, so add the `bite` that
+  `bite daemon status` names under `program` (the crawl worker runs under
+  it) in System Settings > Privacy & Security > Full Disk Access; `bite doctor --fix` opens that pane and
+  `bite index status` says `full_disk_access` until it is added.
 
 Approve the first four from a real terminal when they appear (prompts
 raised from deep inside an agent session can be awkward to attribute —

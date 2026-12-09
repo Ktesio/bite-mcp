@@ -209,7 +209,8 @@ fn wait_until(what: &str, secs: u64, mut ready: impl FnMut() -> bool) {
 ///
 /// int-wnwg1w#ac3: `bite daemon uninstall` boots the agent out and removes
 /// the plist; `bite daemon status` prints JSON with `installed`, `alive`,
-/// `pid` and `version`.
+/// `pid` and `version`, and `program`, the `bite` the registered agent
+/// runs, read back from its plist.
 #[cfg(target_os = "macos")]
 #[test]
 fn install_bootstraps_once_and_uninstall_boots_out() {
@@ -233,6 +234,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
             "state": "not_installed",
             "label": LABEL,
             "plist": plist_text,
+            "program": null,
         })
     );
     assert!(home.calls().is_empty(), "status asks nothing of launchd");
@@ -338,6 +340,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
             "state": "starting",
             "label": LABEL,
             "plist": plist_text,
+            "program": exe,
         })
     );
 
@@ -353,6 +356,7 @@ fn install_bootstraps_once_and_uninstall_boots_out() {
     let status = ok(&home.daemon("status"), "bite daemon status");
     assert_eq!(status["installed"], false);
     assert_eq!(status["state"], "not_installed");
+    assert_eq!(status["program"], Value::Null, "no agent, no program");
 
     // With nothing left to remove it still ends well, and says so.
     let report = ok(&home.daemon("uninstall"), "bite daemon uninstall again");
@@ -610,6 +614,13 @@ fn status_names_the_daemon_that_is_alive() {
         "bite index status",
     );
     assert_eq!(index["indexer"]["by_hand"], true, "status: {index}");
+    // The program is `bite daemon status`'s alone: what reaches a client
+    // names no local path (dec-8rh1vh).
+    assert_eq!(status["program"], json!(env!("CARGO_BIN_EXE_bite")));
+    assert!(
+        !index.to_string().contains(env!("CARGO_BIN_EXE_bite")),
+        "status: {index}"
+    );
     // With an agent registered and a daemon alive, `state` is the
     // daemon's own word, not the login item's.
     assert!(
@@ -686,6 +697,7 @@ fn where_there_is_no_launchd_the_commands_say_so() {
             "state": "unavailable",
             "label": null,
             "plist": null,
+            "program": null,
         })
     );
     for verb in ["install", "uninstall"] {
@@ -1347,6 +1359,130 @@ fn doctor_fix_asks_for_a_mirror_that_needs_permission_as_the_indexer() {
     ok(&out, "bite doctor --json");
     assert_eq!(home.calls().len(), calls, "doctor asks nothing of launchd");
     assert_eq!(opened(&home).len(), 1, "and opens nothing more");
+}
+
+/// A mirror's entry in the crawl state's `mirrors` record.
+fn mirror_entry(synced: bool, reason: Value) -> Value {
+    json!({
+        "synced": synced,
+        "reason": reason,
+        "at_ms": 1,
+        "rows": if synced { json!(4) } else { Value::Null },
+        "watermark_ms": Value::Null,
+    })
+}
+
+/// int-zaz9hs#ac3, dec-b3hffa: a Messages mirror that may not open chat.db
+/// says `full_disk_access`, which nothing can ask for: `bite doctor --fix`
+/// opens only the Full Disk Access pane, says the grant is added by hand
+/// to the `bite` `bite daemon status` names under `program`, and asks
+/// launchd nothing.
+/// It is coverage, not a problem: exit 0.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_opens_full_disk_access_for_messages_and_asks_nothing() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    crawl_state(
+        &home,
+        json!({
+            "state": "done",
+            "failures": 0,
+            "mirrors": {
+                "job_id": "crawl-1",
+                "calendar": mirror_entry(true, Value::Null),
+                "reminders": mirror_entry(true, Value::Null),
+                "contacts": mirror_entry(true, Value::Null),
+                "notes": mirror_entry(true, Value::Null),
+                "messages": mirror_entry(false, json!("full_disk_access")),
+            },
+        }),
+    );
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    let report = ok(&out, "bite doctor --fix --json");
+    assert_eq!(report["problems"], 0, "a mirror is coverage, not a problem");
+    assert_eq!(
+        home.calls()[before..],
+        [] as [String; 0],
+        "no launchctl: the probe asks nothing about Full Disk Access"
+    );
+    assert_eq!(
+        opened(&home),
+        ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+        "only the Full Disk Access pane"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Messages needs Full Disk Access, which nothing can ask for"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the `bite` that `bite daemon status` names under `program`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not to `bite-crawl`"), "{stderr}");
+    assert_eq!(
+        report["indexer"]["program"],
+        json!(env!("CARGO_BIN_EXE_bite")),
+        "the program the grant goes to"
+    );
+    assert!(!stderr.contains("asked launchd"), "{stderr}");
+}
+
+/// int-zaz9hs#ac3: a Notes mirror whose automation was refused or never
+/// asked says `needs_permission`: `bite doctor --fix` has launchd run the
+/// probe as the indexer, which asks for Notes, and opens only the
+/// Automation pane. Exit 0: a mirror is coverage.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_asks_for_notes_as_the_indexer_through_the_automation_pane() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    crawl_state(
+        &home,
+        json!({
+            "state": "done",
+            "failures": 0,
+            "mirrors": {
+                "job_id": "crawl-1",
+                "calendar": mirror_entry(true, Value::Null),
+                "reminders": mirror_entry(true, Value::Null),
+                "contacts": mirror_entry(true, Value::Null),
+                "notes": mirror_entry(false, json!("needs_permission")),
+                "messages": mirror_entry(true, Value::Null),
+            },
+        }),
+    );
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    let report = ok(&out, "bite doctor --fix --json");
+    assert_eq!(report["problems"], 0, "a mirror is coverage, not a problem");
+    let label = format!("{LABEL}.probe");
+    assert_eq!(
+        home.calls()[before..],
+        [
+            format!("remove {label}"),
+            format!(
+                "submit -l {label} -- {} daemon probe",
+                env!("CARGO_BIN_EXE_bite")
+            ),
+        ]
+    );
+    assert_eq!(opened(&home), [AUTOMATION_PANE], "only the Automation pane");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "asked launchd to run the probe as the indexer: answer the dialog for Notes \
+             (with Notes open);"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Full Disk Access"), "{stderr}");
 }
 
 /// int-s3zjz1#ac5: `bite doctor` exits 2 while the crawl is blocked and 0

@@ -57,6 +57,9 @@ public struct AccessProbe: Equatable {
     public static let mailAutomation = "mail_automation"
     /// The account listing script, the crawl's first Apple Event.
     public static let mailAccounts = "mail_accounts"
+    /// The Notes automation permission check, the Notes mirror's own;
+    /// -600 when Notes is not running and so is not asked at all.
+    public static let notesAutomation = "notes_automation"
 
     public let name: String
     /// 0 is access granted; nil is no answer (a deadline passed).

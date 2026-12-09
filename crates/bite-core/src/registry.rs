@@ -484,7 +484,7 @@ pub static TOOLS: &[Tool] = &[
         "Cancel a running index crawl.",
         &[]),
     t("search", App::Index, "index.search",
-        "Unified full-text search across everything indexed by bite (Mail, Calendar, Reminders, Contacts, Notes). Served locally from the entity index — milliseconds, exact counts, no Apple Events.",
+        "Unified full-text search across everything indexed by bite (Mail, Calendar, Reminders, Contacts, Notes, Messages); each hit carries its app, container, title and a snippet. Served locally from the entity index — milliseconds, exact counts, no Apple Events.",
         ps![
             ParamSpec::req("query", ParamKind::Str, "full-text query"),
             ParamSpec::opt("app", ParamKind::Str, "scope to one app (mail/calendar/reminders/contacts/notes/messages)"),

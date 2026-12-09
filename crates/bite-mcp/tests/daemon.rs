@@ -884,3 +884,397 @@ fn a_daemon_waiting_for_its_next_crawl_says_when() {
     assert_eq!(home.calls(), 0, "nothing was due, so nothing started");
     assert!(stop(child, 2).success());
 }
+
+// ── Notes and Messages in the index ──
+
+/// One note as the Notes mirror stages it (`NotesMirror.swift`): the
+/// note's id, its account, the folder as `container`, the title, the body
+/// as plain text, created as `start_ms` and modified as `updated_ms`.
+fn note_record(id: &str, folder: &str, title: &str, body: &str, at_ms: u64) -> Value {
+    json!({
+        "app": "notes",
+        "id": id,
+        "account": "iCloud",
+        "container": folder,
+        "title": title,
+        "content": body,
+        "start_ms": at_ms - 86_400_000,
+        "updated_ms": at_ms,
+    })
+}
+
+/// One message as the Messages mirror stages it (`MessagesMirror.swift`):
+/// the guid as `id`, the chat identifier as `container`, the chat's name
+/// as `title`, the sender's handle as `participants`, the text, and the
+/// date as both `start_ms` and `updated_ms`.
+fn message_record(guid: &str, chat: &str, sender: &str, text: &str, at_ms: u64) -> Value {
+    json!({
+        "app": "messages",
+        "id": guid,
+        "container": chat,
+        "title": format!("Chat {chat}"),
+        "content": text,
+        "participants": sender,
+        "start_ms": at_ms,
+        "updated_ms": at_ms,
+        "props": "{\"is_from_me\":false,\"service\":\"iMessage\"}",
+    })
+}
+
+impl Home {
+    /// Stage `records` as the worker does: `batches/<jobID>-<seq>.jsonl`,
+    /// one record per line.
+    fn stage(&self, job_id: &str, seq: u32, records: &[Value]) {
+        let staging = self.data().join("batches");
+        std::fs::create_dir_all(&staging).expect("staging dir");
+        let mut lines = String::new();
+        for record in records {
+            lines.push_str(&record.to_string());
+            lines.push('\n');
+        }
+        std::fs::write(staging.join(format!("{job_id}-{seq}.jsonl")), lines).expect("batch");
+    }
+
+    /// A crawl that finished a minute ago, with every mirror's entry as
+    /// the worker writes it: synced, or the reason given here.
+    fn seed_mirrors(&self, reasons: &[(&str, &str)]) {
+        let at_ms = now_ms() - 60_000;
+        let mut mirrors = json!({ "job_id": "crawl-1" });
+        for source in ["calendar", "reminders", "contacts", "notes", "messages"] {
+            let reason = reasons
+                .iter()
+                .find(|(name, _)| *name == source)
+                .map(|(_, reason)| *reason);
+            mirrors[source] = json!({
+                "synced": reason.is_none(),
+                "reason": reason,
+                "at_ms": at_ms,
+                "rows": if reason.is_none() { json!(2) } else { Value::Null },
+                "watermark_ms": if reason.is_none() { json!(at_ms) } else { Value::Null },
+            });
+        }
+        std::fs::create_dir_all(self.data()).expect("data dir");
+        std::fs::write(
+            self.data().join("crawl-state.json"),
+            serde_json::to_vec(&json!({
+                "job_id": "crawl-1",
+                "state": "done",
+                "processed": 0,
+                "found": 0,
+                "window": "seed",
+                "skipped": 0,
+                "failures": 0,
+                "updated_at": rfc3339(at_ms),
+                "mail_completed_at": at_ms,
+                "mirrors": mirrors,
+            }))
+            .expect("crawl state"),
+        )
+        .expect("seed crawl state");
+    }
+
+    /// `bite search <query>` from the index, optionally scoped to one app.
+    fn search(&self, query: &str, app: Option<&str>) -> Value {
+        let mut cmd = self.bite();
+        cmd.args(["search", query, "--json"]);
+        if let Some(app) = app {
+            cmd.args(["--app", app]);
+        }
+        json_of(&cmd.output().expect("run bite search"), "bite search")
+    }
+
+    /// `bite index forget` of one scope, confirmed.
+    fn forget(&self, app: &str, container: &str) -> Value {
+        let out = self
+            .bite()
+            .args([
+                "index",
+                "forget",
+                "--app",
+                app,
+                "--container",
+                container,
+                "--yes",
+                "--json",
+            ])
+            .output()
+            .expect("run bite index forget");
+        json_of(&out, "bite index forget")
+    }
+}
+
+/// The rows `per_app` gives `app`, 0 when it is left out.
+fn per_app_rows(status: &Value, app: &str) -> u64 {
+    status["per_app"]
+        .as_array()
+        .expect("per_app")
+        .iter()
+        .find(|row| row["app"] == app)
+        .and_then(|row| row["rows"].as_u64())
+        .unwrap_or(0)
+}
+
+/// The hits of a search, as (app, id).
+fn hit_ids(result: &Value) -> Vec<(String, String)> {
+    result["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| {
+            (
+                hit["app"].as_str().unwrap_or_default().to_string(),
+                hit["id"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// int-zaz9hs#ac4: a staged batch of notes and messages, in the shape the
+/// Swift mirrors stage, is ingested: `bite index status` counts both apps
+/// under `per_app`, `coverage.notes` and `coverage.messages` show their rows
+/// as synced, and unified search, served from the index, returns a hit of
+/// each with its app, container, title and a snippet.
+#[test]
+fn notes_and_messages_rows_are_counted_covered_and_found() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[
+            note_record(
+                "x-coredata://N/ICNote/p1",
+                "Recipes",
+                "Pelican stew",
+                "Simmer the pelican stew for two hours.",
+                at,
+            ),
+            note_record(
+                "x-coredata://N/ICNote/p2",
+                "Work",
+                "Standup",
+                "Notes from the standup.",
+                at,
+            ),
+        ],
+    );
+    home.stage(
+        "crawl-1733700000",
+        1,
+        &[
+            message_record(
+                "G-1",
+                "chat-a",
+                "+15550100",
+                "Bring the saffron rice tonight",
+                at,
+            ),
+            message_record("G-2", "chat-b", "me", "On my way", at),
+            message_record("G-3", "chat-b", "friend@example.com", "See you", at),
+        ],
+    );
+
+    let status = home.status();
+    assert_eq!(status["pending_batches"], 0, "ingested: {status}");
+    assert_eq!(per_app_rows(&status, "notes"), 2, "{status}");
+    assert_eq!(per_app_rows(&status, "messages"), 3, "{status}");
+    assert_eq!(status["total"], 5, "{status}");
+    for (source, rows) in [("notes", 2), ("messages", 3)] {
+        assert_eq!(
+            status["coverage"][source],
+            json!({ "rows": rows, "synced": true, "reason": null }),
+            "{source}: {status}"
+        );
+    }
+
+    // Unified search, scoped to each app and across all of them.
+    let notes = home.search("pelican", Some("notes"));
+    let hit = &notes["hits"][0];
+    assert_eq!(hit["app"], "notes", "{notes}");
+    assert_eq!(hit["id"], "x-coredata://N/ICNote/p1", "{notes}");
+    assert_eq!(hit["container"], "Recipes", "{notes}");
+    assert_eq!(hit["title"], "Pelican stew", "{notes}");
+    assert_eq!(
+        hit["snippet"], "Simmer the pelican stew for two hours.",
+        "{notes}"
+    );
+    let messages = home.search("saffron", Some("messages"));
+    let hit = &messages["hits"][0];
+    assert_eq!(hit["app"], "messages", "{messages}");
+    assert_eq!(hit["id"], "G-1", "{messages}");
+    assert_eq!(hit["container"], "chat-a", "{messages}");
+    assert_eq!(hit["title"], "Chat chat-a", "{messages}");
+    assert_eq!(hit["participants"], "+15550100", "{messages}");
+    assert_eq!(
+        hit["snippet"], "Bring the saffron rice tonight",
+        "{messages}"
+    );
+    // Unscoped, each is found among everything indexed.
+    for (query, expected) in [
+        ("pelican", ("notes", "x-coredata://N/ICNote/p1")),
+        ("saffron", ("messages", "G-1")),
+    ] {
+        let everywhere = hit_ids(&home.search(query, None));
+        assert_eq!(
+            everywhere,
+            [(expected.0.to_string(), expected.1.to_string())],
+            "{query}"
+        );
+    }
+    // A scope to one app keeps the other out.
+    assert!(
+        hit_ids(&home.search("saffron", Some("notes"))).is_empty(),
+        "a messages hit under app notes"
+    );
+}
+
+/// int-zaz9hs#ac3: a crawl whose Messages mirror may not open chat.db and
+/// whose Notes mirror was refused still lands its other sources: the
+/// status shows both reasons in `coverage`, the rows of the sources that
+/// synced, and a hint that says what to do.
+#[test]
+fn a_mirror_that_cannot_read_names_its_reason_beside_the_sources_that_synced() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[
+        ("notes", "needs_permission"),
+        ("messages", "full_disk_access"),
+    ]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[json!({
+            "app": "calendar", "id": "E-1", "container": "Home", "title": "Dentist",
+            "start_ms": at, "end_ms": at + 1_800_000, "updated_ms": at,
+        })],
+    );
+    let status = home.status();
+    assert_eq!(
+        status["coverage"]["calendar"],
+        json!({ "rows": 1, "synced": true, "reason": null }),
+        "{status}"
+    );
+    assert_eq!(
+        status["coverage"]["notes"],
+        json!({ "rows": 0, "synced": false, "reason": "needs_permission" }),
+        "{status}"
+    );
+    assert_eq!(
+        status["coverage"]["messages"],
+        json!({ "rows": 0, "synced": false, "reason": "full_disk_access" }),
+        "{status}"
+    );
+    assert_eq!(status["coverage"]["complete"], false, "{status}");
+
+    // The hint's first word is the indexer until one is registered: a
+    // plist just written reads as starting (where there is launchd), and
+    // then the hint speaks of the sources. A refusal comes first, since
+    // `bite doctor --fix` has a dialog for it ...
+    let agents = home.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).expect("LaunchAgents");
+    std::fs::write(agents.join("dev.ktesio.bite.indexer.plist"), "").expect("the plist");
+    let hint = home.status()["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        hint.starts_with("Notes did not sync in the last pass"),
+        "{hint}"
+    );
+    assert!(hint.contains("`bite doctor --fix`"), "{hint}");
+    // ... and with Notes granted, the hint names the Full Disk Access fix:
+    // the `bite` `bite daemon status` names, never its path.
+    home.seed_mirrors(&[("messages", "full_disk_access")]);
+    let hint = home.status()["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        hint.starts_with("Messages needs Full Disk Access, which nothing can ask for"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("the `bite` that `bite daemon status` names under `program`"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("System Settings > Privacy & Security > Full Disk Access"),
+        "{hint}"
+    );
+    assert!(!hint.contains(&home.path().display().to_string()), "{hint}");
+}
+
+/// int-zaz9hs#ac4: `bite index forget` of one Messages chat removes its
+/// rows and records the scope, and a later crawl's batch that carries the
+/// chat again does not bring it back; the other chat and Notes stay. The
+/// same holds for a Notes folder.
+#[test]
+fn a_forgotten_chat_or_folder_stays_out_of_later_crawls() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[
+            message_record("G-1", "chat-a", "+15550100", "saffron at noon", at),
+            message_record("G-2", "chat-a", "me", "saffron again", at),
+            message_record("G-3", "chat-b", "friend@example.com", "saffron later", at),
+            note_record("N-1", "Private", "Diary", "saffron diary", at),
+            note_record("N-2", "Recipes", "Rice", "saffron rice", at),
+        ],
+    );
+    let status = home.status();
+    assert_eq!(per_app_rows(&status, "messages"), 3, "{status}");
+
+    let forgot = home.forget("messages", "chat-a");
+    assert_eq!(forgot["deleted"], 2, "{forgot}");
+    let forgot = home.forget("notes", "Private");
+    assert_eq!(forgot["deleted"], 1, "{forgot}");
+    let status = home.status();
+    assert_eq!(per_app_rows(&status, "messages"), 1, "{status}");
+    assert_eq!(per_app_rows(&status, "notes"), 1, "{status}");
+    let scopes = status["purge_scopes"].as_array().expect("purge_scopes");
+    assert!(
+        scopes
+            .iter()
+            .any(|s| s["app"] == "messages" && s["container"] == "chat-a"),
+        "{status}"
+    );
+
+    // A later crawl stages the chat and the folder again, and something new.
+    home.stage(
+        "crawl-1733800000",
+        0,
+        &[
+            message_record("G-1", "chat-a", "+15550100", "saffron at noon", at),
+            message_record("G-4", "chat-a", "+15550100", "saffron news", at + 1),
+            message_record(
+                "G-5",
+                "chat-b",
+                "friend@example.com",
+                "saffron soon",
+                at + 1,
+            ),
+            note_record("N-1", "Private", "Diary", "saffron diary", at),
+            note_record("N-3", "Recipes", "Paella", "saffron paella", at + 1),
+        ],
+    );
+    let status = home.status();
+    assert_eq!(status["pending_batches"], 0, "ingested: {status}");
+    assert_eq!(per_app_rows(&status, "messages"), 2, "{status}");
+    assert_eq!(per_app_rows(&status, "notes"), 2, "{status}");
+    let mut found = hit_ids(&home.search("saffron", None));
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("messages".to_string(), "G-3".to_string()),
+            ("messages".to_string(), "G-5".to_string()),
+            ("notes".to_string(), "N-2".to_string()),
+            ("notes".to_string(), "N-3".to_string()),
+        ],
+        "nothing of chat-a or Private came back"
+    );
+}

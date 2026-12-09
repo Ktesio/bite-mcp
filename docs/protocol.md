@@ -308,20 +308,119 @@ respawn-eligible).
 named, which the worker never writes. It equals the file's own `job_id`
 until a bulk job replaces that, so it is how a reader tells a record the
 bulk job carried forward from one that belongs to the file's pass. Each
-entry has the same four keys: `synced`; `reason`, null only
+entry has the same five keys: `synced`; `reason`, null only
 when synced; `at_ms`, when the entry was written (for `pending` the start
 of the pass, for `timeout` the deadline, since the mirror is not waited
-for past it); and `rows`, the records staged, set only when synced, so
-`null` is not a count and `0` is a mirror with nothing to stage.
+for past it); `rows`, the records staged by this pass, set only when
+synced, so `null` is not a count and `0` is a mirror with nothing to
+stage; and `watermark_ms`, the start of the last pass in which the mirror
+synced (null until it has). `watermark_ms` is written when the mirror
+ends synced and carried unchanged across the `pending` of a later pass and
+across any pass in which the mirror did not sync, so a failed pass skips
+nothing; a worker that begins a pass takes it from the record the state
+file holds. The Notes mirror reads only notes modified after it, and the
+Messages mirror only messages dated after it, each less a five-minute
+overlap (ingest upserts by id, so the overlap costs nothing); a first
+pass, with no watermark, reads every note and every message, and so does
+a pass whose watermark is ahead of the worker's clock (a pass run under a
+clock set wrong would otherwise leave every later pass reading nothing
+while saying synced). A full crawl (`bite-crawl --crawl-worker --full`,
+which `bite index rebuild --full` starts) reads every note and every
+message whatever the watermark. Calendar, Reminders
+and Contacts carry the key and still read in full. The Rust status reads
+the other four keys and ignores this one.
+
+The `messages` entry alone has a sixth key, `cursor`: the highest chat.db
+`ROWID` the mirror has read and staged through, null until a page was.
+It is carried like `watermark_ms`, but any pass that staged a whole page
+advances it, a pass that ended `timeout` included, so a long first read
+resumes after the last page it staged instead of starting again. A later
+pass reads the messages whose ROWID is above the cursor or whose date is
+after the watermark less the overlap: a message's date is when it was
+sent, not when it reached this Mac, so one that arrives late (iCloud
+backfill, a new Mac, an iPhone that was offline) has an old date and a new
+ROWID, and the cursor is what finds it. A pass with no cursor, and a full
+crawl, read every message; a cursor above the store's last ROWID (chat.db
+replaced) does too.
+
+The mirrors are `calendar`, `reminders`, `contacts`, `notes` and
+`messages`, run in that order. The Notes mirror reads every note of every folder of every
+account through ScriptingBridge, one record each: app `notes`, the note's
+id, the account, the folder as `container`, the title, the body as plain
+text (tags stripped, a quoted attribute value or a comment taken whole
+whatever `>` it holds, the content of `script`, `style`, `head` and
+`title` dropped, entities decoded, whitespace collapsed, cut at
+200,000 characters) as `content`, the creation date as `start_ms` and
+the modification date as `updated_ms`. It never opens Notes: a closed
+Notes is `app_not_running`, seen through the running applications before
+any Apple Event, and checked again before every note and right before
+every body is read, so a Notes that quits mid-read is not opened again by
+the next event; its automation permission is checked without a dialog
+(`AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false), and
+refused or never asked is `needs_permission`, no answer from the check
+`timeout`, and a read that stopped halfway (Notes quit, or the permission
+withdrawn, which is checked again after any failed event) `read_failed`. A
+single note whose own read failed while Notes still runs and still allows
+the read (a locked note, a body Notes would not hand over) is left out,
+counted on the worker's stderr as a number (never a title), and the rest
+sync. Only
+`bite-crawl --probe-mail --ask` asks for it, and only while Notes is open
+and the permission was never asked; its JSON line's `mirrors` then holds
+`notes` beside the other three.
+
+The Messages mirror reads `$HOME/Library/Messages/chat.db` (HOME as the
+worker's process has it) through the system libsqlite3 in the worker
+itself, never a `sqlite3` child process, opened read-only: it creates,
+writes and checkpoints nothing, and every value it passes to SQLite is a
+bound parameter. It reads in pages of 2,000 rows in ROWID order, and stages
+one record per message: app `messages`, the message's guid as `id`, the
+chat's identifier as `container` (the chat with the lowest id, for a
+message in several), the chat's display name (else its
+identifier) as `title`, the sender's handle as `participants` (`me` for a
+message sent from this Mac's accounts; none for a received message with no
+handle), the text as `content` (cut at
+20,000 characters; when `text` is empty, the plain text recovered from the
+`attributedBody` blob, best effort), the message's date as both `start_ms`
+and `updated_ms` (Apple's nanoseconds since 2001-01-01 converted to Unix
+milliseconds, or seconds on a database older macOS wrote; none when the
+row has no date), and `props`
+`{"is_from_me": …, "service": …}`. Tapbacks and other reactions
+(`associated_message_type` 2000 to 3007, the `Liked "…"` rows) and rows of
+another `item_type` with no text (a rename, a member who joined) are not
+messages and are not read. A message with no text to recover (an
+attachment alone) is skipped and counted on the worker's stderr, not
+failed. A message deleted or unsent in Messages after it was indexed
+stays in the index until `bite index forget --app messages` or a full
+rebuild from an empty index (`bite index wipe --yes`, then `bite index
+rebuild --full`; `rebuild --full` alone upserts and removes nothing);
+edits are not re-read: a delta read never removes a row. Its
+reasons are its own: `full_disk_access` only when chat.db's own `stat` or
+read-only `open` is refused with EPERM or EACCES (what macOS answers
+without Full Disk Access), checked before SQLite sees the path; no
+chat.db, and every SQLite error, is `read_failed`, CANTOPEN included (a
+WAL database with no `-wal` or `-shm` beside it says CANTOPEN to a
+read-only reader, which is tried once more after 200 ms first), and
+BUSY, LOCKED and IOERR are never read as a permission; `timeout` and
+`write_failed` are as for every mirror. It never writes `needs_permission`:
+Full Disk Access has no dialog, so nothing can ask for it, and `bite doctor
+--fix` only opens its Settings pane, where a person adds the indexer.
+`bite-crawl --probe-mail --ask` asks nothing for it; its `mirrors` holds
+`messages`, whether chat.db can be read at that moment.
 
 A crawl pass begins with every mirror `pending`, and a mirror overwrites
 its own entry when its run has ended: synced, or not synced with the
-reason. `needs_permission` is EventKit or Contacts refusing access;
-`timeout` is the mirror not answering within its 300 s deadline, which may
-be a permission dialog nobody answered or a slow read; `read_failed` is a
+reason. `needs_permission` is EventKit or Contacts refusing access, or
+Notes' automation refused or never asked; `app_not_running` is a closed
+Notes; `full_disk_access` is a chat.db the worker may not open;
+`timeout` is the mirror not answering within its deadline (300 s; 30
+minutes for Notes and Messages, whose first read of a large library or
+history is long), which may be a permission dialog nobody answered or a
+slow read; at the deadline the mirror is told to stop, and nothing it
+reads after that is staged; `read_failed` is a
 read that did not get through, which used to pass as an empty list; and
 `write_failed` is a batch that could not be written, which also fails the
-job. The state is written after every mirror, so the file says at once how
+job. Every other reason, `needs_permission`, `app_not_running` and
+`full_disk_access` included, leaves the job to finish `done` with the reason in the record. The state is written after every mirror, so the file says at once how
 it went. A pass that has not reached the mirrors (failed, cancelled, still
 waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
 job runs no mirrors and carries the record it found untouched. The record
@@ -339,12 +438,13 @@ skeleton, every conditional key present:
 
 ```json
 {
-  "total": 49461,
+  "total": 49752,
   "per_app": [
     { "app": "mail", "rows": 48210 },
     { "app": "calendar", "rows": 812 },
     { "app": "reminders", "rows": 37 },
-    { "app": "contacts", "rows": 402 }
+    { "app": "contacts", "rows": 402 },
+    { "app": "notes", "rows": 291 }
   ],
   "newest_updated_ms": 1733700380000,
   "fts_indexed": true,
@@ -375,8 +475,8 @@ skeleton, every conditional key present:
     "calendar": { "rows": 812, "synced": true, "reason": null },
     "reminders": { "rows": 37, "synced": false, "reason": "needs_permission" },
     "contacts": { "rows": 402, "synced": true, "reason": null },
-    "notes": { "rows": 0, "synced": false, "reason": "never_crawled" },
-    "messages": { "rows": 0, "synced": false, "reason": "never_crawled" }
+    "notes": { "rows": 291, "synced": true, "reason": null },
+    "messages": { "rows": 0, "synced": false, "reason": "full_disk_access" }
   },
   "indexer": {
     "state": "idle",
@@ -419,7 +519,7 @@ client.
 
 | Key | Meaning |
 |-----|---------|
-| `total`, `per_app[]` | rows in the index, and per app |
+| `total`, `per_app[]` | rows in the index, and per app in the order mail, calendar, reminders, contacts, notes, messages; an app with no rows is left out. Notes rows are notes and Messages rows are messages, from their mirrors |
 | `newest_updated_ms` | the newest `updated_ms` over every app |
 | `fts_indexed` | whether staged rows are folded into the full-text index |
 | `pending_batches` | staged and quarantined batch files, together |
@@ -430,44 +530,45 @@ client.
 | `indexer` | always there, one shape. The heartbeat's fields, null until a tick wrote one: `last_tick_ms`, `age_ms`, `action`, `pid`, `version`, `crawl_started_ms`, `silent_failures`, `detail`. Beside them `installed` (a login item is registered), `alive` (the daemon that wrote the heartbeat is a live `bite daemon run`), `by_hand` (it is alive and launchd did not start it), `state` and `next` |
 | `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; or the last tick could not do what it decided), or `backoff` (five crawls or more failed in a row) |
 | `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, or none may start until a person acts). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. A `blocked` crawl is probed again by a crawl start held by its reason instead of the interval: 2 minutes after the block for `mail_not_running`, 5 for `needs_permission`, 15 for any other reason or none, from the state's last word (`spacing`) and from the daemon's own start (`own_start`); the backoff and the watermark never hold it, and a probe stamp in `access-granted` at or after the block's last word makes it due now. The rules are the daemon's own, so the status and a tick cannot disagree |
-| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`), or did not answer in time (`bite doctor --fix`); an app is not running (open it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
+| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); a mirror was refused access or could not be read (`bite doctor --fix`); a mirror needs Full Disk Access (Messages), which nothing can ask for (add the `bite` that `bite daemon status` names under `program`, which the crawl worker runs under, in System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens); a mirror did not answer in time (`bite doctor --fix`); an app is not running (open it: bite never opens it, and the next pass reads it); the crawl state cannot be read (move `crawl-state.json` out of the data dir and run `bite index rebuild --full`); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; staged and quarantined batches |
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
 | `purge_scopes` | scopes `index_forget` recorded, so later crawls skip them; only when there are any |
 
 A source that is not synced names one reason. `never_crawled` (no crawl
-ever completed for it, or no mirror record exists, as for Notes and
-Messages until their mirrors land), `pending` (a crawl is alive and has not
+ever completed for it, or the mirrors record has no entry for it, as in
+a state file a worker without that mirror wrote), `pending` (a crawl is alive and has not
 reached the mirror), `not_reached` (the last pass ended before the mirror),
 `crawling` (Mail's first or catch-up crawl is alive and no watermark is
 fresh), `waiting_mail` (Mail is not answering the crawler), `crawl_failed`
 (the last crawl failed), `stale` (the last sync is older than the refresh
 interval and nothing is crawling), `mail_not_running` (Mail is closed: only
-Mail's own reason, from a blocked crawl; the Notes part's `app_not_running`
-is the same word for the other apps), and a mirror's own outcome in the last
-pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`. A crawl
+Mail's own reason, from a blocked crawl; `app_not_running` is the same word
+for Notes), and a mirror's own outcome in the last
+pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`,
+`app_not_running` and `full_disk_access`. A crawl
 left `blocked` gives Mail the block's own reason, `needs_permission` or
 `mail_not_running` (`unknown` when the state names no token), unless its
 watermark is still fresh; the pass ended before the mirrors, so theirs read
 `not_reached`. A reason
 this build does not know is passed through when it is a plain token
 (lowercase letters and underscores, at most 32) and reads `unknown`
-otherwise, since it reaches every client. `app_not_running` and
-`full_disk_access` are in the vocabulary and are written by the
-permissions part, not by the mirrors of this build. A mirror that synced
+otherwise, since it reaches every client. `app_not_running` is written by
+the Notes mirror for a closed Notes; `full_disk_access` by the Messages
+mirror for a chat.db it may not open. A mirror that synced
 more than the refresh interval ago, with no crawl alive, reads `stale`,
 as Mail does.
 
 ### Batch files
 
 `<data-dir>/batches/<jobID>-<seq>.jsonl` (job IDs look like
-`crawl-<unix time>`; the Calendar/Reminders/Contacts mirrors continue the
-same job's numbering). NDJSON, one `Record` per line matching
+`crawl-<unix time>`; the Calendar/Reminders/Contacts/Notes/Messages mirrors continue
+the same job's numbering). NDJSON, one `Record` per line matching
 `bite_index::store::Record` (`app`/`id` required; `account` optional —
 normalized to `""` at ingest, see below; `content` omitted entirely
 when the store-body posture is off / `--no-body`), written 0600 via unique
 tmp + atomic rename. Mail batches hold at most 50 records; the
-Calendar/Reminders/Contacts mirrors stage up to 500. Stale `*.tmp` files are
+Calendar/Reminders/Contacts/Notes/Messages mirrors stage up to 500. Stale `*.tmp` files are
 swept at job start (10 min age). Mail records carry `participants` as
 `"sender, to1, to2, …"` — the sender first, then to-recipient addresses
 fetched by a separate best-effort per-chunk read (a recipient-read failure
@@ -672,7 +773,9 @@ since `detail` reaches every client): the last heartbeat of a daemon whose
 one. It names the version that wrote it; the path of the replaced `bite`
 is printed by `bite daemon run` itself. Whether an agent is registered, and
 whether its daemon is alive, is `bite daemon status` — the object
-`bite doctor --json` shows as `indexer`, which is not this heartbeat.
+`bite doctor --json` shows as `indexer`, which is not this heartbeat. Its
+`program`, the path of the `bite` the registered agent runs, is printed
+there only, never in `bite index status`.
 
 `<data-dir>/access-granted` is the stamp a probe leaves when it finds
 access granted: `{"at_ms": <epoch ms>}`, written 0600 through the same

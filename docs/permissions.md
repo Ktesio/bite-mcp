@@ -58,15 +58,22 @@ needs **Full Disk Access** for the terminal/agent app. Without FDA,
   leftover probe job): the Mail dialog then asks for the program the
   indexer runs, so the grant lands on the process that crawls. Answer it;
   the indexer picks the grant up within minutes. The same probe asks for
-  Calendar, Reminders and Contacts: `--fix` also runs it when the crawl
-  state's `mirrors` record says a mirror's last run was
+  Calendar, Reminders, Contacts and Notes' automation: `--fix` also runs
+  it when the crawl state's `mirrors` record says a mirror's last run was
   `needs_permission`, opens that mirror's pane (`Privacy_Calendars`,
-  `Privacy_Reminders`, `Privacy_Contacts`; the Automation pane only for a
-  Mail block) and names the dialogs to expect. Such a mirror is not a
-  problem on its own (`bite index status` shows it as coverage); only the
-  block counts toward the exit code. With no indexer registered it asks
-  nothing and says to run `bite daemon install` first, since a dialog
-  asked from the terminal would grant the terminal.
+  `Privacy_Reminders`, `Privacy_Contacts`; the Automation pane for Notes
+  and for a Mail block, once) and names the dialogs to expect. When the
+  record says Messages is `full_disk_access`, `--fix` opens the Full Disk
+  Access pane (`Privacy_AllFiles`, once) and says that the grant is added
+  by hand: add the `bite` that `bite daemon status` names under `program`
+  (the crawl worker runs under it, so the grant goes to that `bite`, not
+  to `bite-crawl`), since nothing can ask for Full Disk Access. That alone runs no probe and
+  asks launchd nothing. A Notes that is `app_not_running` has no pane:
+  open Notes, which bite never opens. Such a mirror is not a problem on
+  its own (`bite index status` shows it as coverage); only the block
+  counts toward the exit code. With no indexer registered it asks nothing
+  and says to run `bite daemon install` first, since a dialog asked from
+  the terminal would grant the terminal.
 - `bite doctor --json` prints the same report as one compact JSON object
   (helper, per-app raw states, the indexer, storage, clients) for scripts
   and CI; the exit code (0 clean / 2 problems) is identical to the human
@@ -109,7 +116,8 @@ as emitted:
     "by_hand": false,
     "state": "running",
     "label": "dev.ktesio.bite.indexer",
-    "plist": "/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
+    "plist": "/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+    "program": "/x/.cargo/bin/bite"
   },
   "storage": {
     "data_dir": "/x/bite",
@@ -144,7 +152,7 @@ as emitted:
 | `apps[]` | per-app TCC probe: `app`, raw `state`, workable `ok`, optional human `note`; empty when the helper is down — check `helper.ok` before reading meaning into it |
 | `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed. It runs as the terminal doctor runs in, never shows a dialog, and says nothing about the indexer's own access: with the indexer registered a denial here is a note and no problem (exit 0), because the crawls run as the indexer and its access shows as `crawl_block` |
 | `crawl_block` | the crawl waits for a person: the crawl state is `blocked` and no crawler is alive (a failure, exit 2). `reason` (`needs_permission` \| `mail_not_running`, another token, or `unknown`), `probe` (the check that failed and its code, e.g. `mail_automation:-1743`, or `null`), `age_ms` (since the worker wrote it, or `null`); tokens only. `null` when nothing is blocked |
-| `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist` |
+| `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist`, `program` (the absolute path of the `bite` the registered agent runs, read from its plist; `null` with no agent registered or a plist that cannot be read) |
 | `storage` | data-dir usage in raw bytes (scripts do their own units): `index`/`bin`/`batches_*` sizes and counts, scratch-sweep results, `$TMPDIR` litter counts |
 | `dev_target` | `null` for installed copies; build-tree `root` + `target_bytes` when the exe runs out of a cargo `target/` |
 | `clients[]` | per-client integration state: `key`, `display`, `detected` (binary or config found), `installed` (MCP server entry written) |
@@ -156,13 +164,14 @@ dropped without updating this page (or the other way around) fails CI.
 ## `bite daemon probe`
 
 The one command that may show the Mail automation dialog, and the
-Calendar, Reminders and Contacts dialogs for the crawl's mirrors. It runs
-`bite-crawl --probe-mail --ask` from the data dir, with those fixed
-arguments, waits at most 25 minutes for the answers (up to four dialogs
-in a row, each of which may wait five), and prints one JSON object:
+Calendar, Reminders, Contacts and Notes automation dialogs for the crawl's
+mirrors. It runs `bite-crawl --probe-mail --ask` from the data dir, with
+those fixed arguments, waits at most 30 minutes for the answers (up to
+five dialogs in a row, each of which may wait five), and prints one JSON
+object:
 
 ```json
-{ "granted": false, "mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": { "calendar": true, "reminders": true, "contacts": false } }
+{ "granted": false, "mail_automation": "denied_or_empty", "reason": "needs_permission", "probe": "mail_automation:-1743", "mirrors": { "calendar": true, "reminders": true, "contacts": false, "notes": true, "messages": false } }
 ```
 
 `granted` is true for `authorized` and `no_accounts`; `mail_automation`
@@ -176,8 +185,10 @@ next tick lifts a blocked crawl at once. Exit 0 when granted, 2 when not.
 After Mail, the worker asks for each mirror's source that nobody has been
 asked about yet (a source already allowed or refused is only reported;
 macOS shows no dialog for it), each under its own five-minute deadline.
-`mirrors` says whether each mirror may now read its source; it is there
-only when the worker printed exactly those three booleans, and it never
+`mirrors` says whether each mirror may now read its source (`messages`:
+whether chat.db can be read, which is Full Disk Access and is never
+asked; Notes is asked only while it is open); it is there only when the
+worker printed exactly those five booleans, and it never
 changes `granted` or the exit code, which are Mail's. The next crawl
 reads what was granted. The crawl's mirrors never ask: they only read
 what macOS holds, and a source nobody was asked about reads as

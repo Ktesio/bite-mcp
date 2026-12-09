@@ -45,9 +45,10 @@ final class MirrorRecordTests: XCTestCase {
         try XCTUnwrap(try entry(source)["reason"] as? String)
     }
 
-    /// One entry has the same four keys whatever happened, and nothing else.
+    /// One entry has the same five keys whatever happened, and nothing else
+    /// (dec-agt5y6 added `watermark_ms` to the four).
     private func assertEntryKeys(_ entry: [String: Any], file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(Set(entry.keys), ["synced", "reason", "at_ms", "rows"], file: file, line: line)
+        XCTAssertEqual(Set(entry.keys), ["synced", "reason", "at_ms", "rows", "watermark_ms"], file: file, line: line)
     }
 
     // ── the entry ──
@@ -56,18 +57,24 @@ final class MirrorRecordTests: XCTestCase {
         func entry(_ outcome: MirrorOutcome) -> [String: Any] {
             MirrorLog.entry(atMs: 7, outcome: outcome)
         }
-        for outcome in [MirrorOutcome.pending, .denied, .timedOut, .writeFailed, .readFailed] {
+        for outcome in [MirrorOutcome.pending, .denied, .timedOut, .writeFailed, .readFailed, .appNotRunning,
+                        .fullDiskAccess] {
             let made = entry(outcome)
             assertEntryKeys(made)
             XCTAssertEqual(made["synced"] as? Bool, false)
             XCTAssertTrue(made["rows"] is NSNull, "\(outcome)")
             XCTAssertEqual(made["at_ms"] as? Int64, 7)
+            XCTAssertTrue(made["watermark_ms"] is NSNull, "\(outcome)")
         }
         XCTAssertEqual(entry(.pending)["reason"] as? String, "pending")
         XCTAssertEqual(entry(.denied)["reason"] as? String, "needs_permission")
         XCTAssertEqual(entry(.timedOut)["reason"] as? String, "timeout")
         XCTAssertEqual(entry(.writeFailed)["reason"] as? String, "write_failed")
         XCTAssertEqual(entry(.readFailed)["reason"] as? String, "read_failed")
+        XCTAssertEqual(entry(.appNotRunning)["reason"] as? String, "app_not_running")
+        XCTAssertEqual(entry(.fullDiskAccess)["reason"] as? String, "full_disk_access")
+        // the watermark is whatever the log hands the entry
+        XCTAssertEqual(MirrorLog.entry(atMs: 7, outcome: .readFailed, watermarkMs: 5)["watermark_ms"] as? Int64, 5)
 
         let synced = entry(.synced(rows: 40))
         assertEntryKeys(synced)
@@ -86,15 +93,22 @@ final class MirrorRecordTests: XCTestCase {
         let record = try record()
         XCTAssertEqual(record["job_id"] as? String, "crawl-1")
         let sources = Set(record.keys).subtracting(["job_id"])
-        XCTAssertEqual(sources, ["calendar", "reminders", "contacts"])
-        XCTAssertEqual(MirrorLog.sources, [.calendar, .reminders, .contacts])
+        XCTAssertEqual(sources, ["calendar", "reminders", "contacts", "notes", "messages"])
+        XCTAssertEqual(MirrorLog.sources, [.calendar, .reminders, .contacts, .notes, .messages])
         for source in MirrorLog.sources {
             let entry = try entry(source)
-            assertEntryKeys(entry)
+            if source == .messages {
+                // Messages alone carries its ROWID cursor beside the five keys
+                XCTAssertEqual(Set(entry.keys), ["synced", "reason", "at_ms", "rows", "watermark_ms", "cursor"])
+                XCTAssertTrue(entry["cursor"] is NSNull, "no page staged yet")
+            } else {
+                assertEntryKeys(entry)
+            }
             XCTAssertEqual(entry["synced"] as? Bool, false, "\(source)")
             XCTAssertEqual(entry["reason"] as? String, "pending", "\(source)")
             XCTAssertEqual(entry["at_ms"] as? Int64, 1_000, "\(source)")
             XCTAssertTrue(entry["rows"] is NSNull, "\(source)")
+            XCTAssertTrue(entry["watermark_ms"] is NSNull, "\(source): no pass synced yet")
         }
     }
 
@@ -196,6 +210,10 @@ final class MirrorRecordTests: XCTestCase {
             XCTAssertEqual(try reason(source), "pending", "\(source)")
             XCTAssertEqual(try entry(source)["at_ms"] as? Int64, 9_000, "\(source)")
         }
+        // dec-agt5y6: the calendar synced in the pass that began at 1 000,
+        // and its pending entry keeps that; the others never synced
+        XCTAssertEqual(try entry(.calendar)["watermark_ms"] as? Int64, 1_000)
+        XCTAssertTrue(try entry(.contacts)["watermark_ms"] is NSNull)
     }
 
     // ── the glue around a mirror ──

@@ -192,7 +192,8 @@ tick did, and what it ran into, is in the heartbeat that
   "by_hand": false,
   "state": "running",
   "label": "dev.ktesio.bite.indexer",
-  "plist": "/Users/you/Library/LaunchAgents/dev.ktesio.bite.indexer.plist"
+  "plist": "/Users/you/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+  "program": "/Users/you/.cargo/bin/bite"
 }
 ```
 
@@ -201,7 +202,12 @@ with none. `by_hand` is true when that daemon was run with
 `bite daemon run` rather than started by launchd; with an agent
 registered launchd's own copy then gives way to it every few seconds, so
 `bite doctor` counts it as a problem: stop it, or run
-`bite daemon uninstall`. `state` is one of:
+`bite daemon uninstall`. `program` is the absolute path of the `bite`
+the registered agent runs, read from its plist, and `null` with no agent
+registered or a plist that cannot be read: it is the program to add
+under Full Disk Access for Messages, since the crawl worker runs under
+it. `bite index status` does not repeat it, as nothing it prints names a
+local path. `state` is one of:
 
 | State | Meaning |
 |---|---|
@@ -249,6 +255,14 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
   the dialog and the next check carries on; `bite doctor` exits 2 until
   then. Full Disk Access cannot be asked for at all: it is added by hand
   in Settings.
+- **Messages are read as they arrive, not kept in step.** After the first
+  pass the Messages mirror reads only what is new (by ROWID, and by date).
+  A message deleted or unsent in Messages after it was indexed stays in
+  the index until `bite index forget --app messages` or a full rebuild
+  from an empty index (`bite index wipe --yes`, then `bite index rebuild
+  --full`); edits are not re-read. `bite index forget` also keeps later
+  crawls from reading Messages again until `bite index unforget --app
+  messages --yes`.
 - **`indexer`** says whether the indexer is installed and its daemon
   alive, what it is doing (`idle`, `running`, `blocked` or `backoff`; with
   no daemon, the login item's own word) and, under `next`, what it does

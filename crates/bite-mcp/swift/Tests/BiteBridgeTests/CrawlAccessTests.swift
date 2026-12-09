@@ -367,19 +367,26 @@ final class CrawlAccessTests: XCTestCase {
         let sources = try coreSources()
         let main = try mainSource()
         let all = sources.map(\.text).joined(separator: "\n") + "\n" + main
-        XCTAssertEqual(count("askUserIfNeeded: true", in: all), 1)
+        // one asking call for Mail and one for Notes, each in its own
+        // explicit ask
+        XCTAssertEqual(count("askUserIfNeeded: true", in: all), 2)
         let mailAE = try XCTUnwrap(sources.first { $0.name == "MailAE.swift" }?.text)
         let ask = try span(mailAE, from: "func automationAccessAskingUser", to: "\n    }\n")
         XCTAssertEqual(count("askUserIfNeeded: true", in: ask), 1, "only inside the explicit ask")
+        let notesAsk = try span(mailAE, from: "func notesAutomationAccessAskingUser", to: "\n    }\n")
+        XCTAssertEqual(count("askUserIfNeeded: true", in: notesAsk), 1, "only inside the explicit Notes ask")
         let check = try span(mailAE, from: "func automationAccess()", to: "\n    }\n")
         XCTAssertTrue(check.contains("askUserIfNeeded: false"))
+        let notesCheck = try span(mailAE, from: "func notesAutomationAccess()", to: "\n    }\n")
+        XCTAssertTrue(notesCheck.contains("askUserIfNeeded: false"))
         // main.swift reaches the ask only behind --ask
         let probe = try span(main, from: "if probeMail {", to: "exit(0)")
         XCTAssertTrue(probe.contains("askRequested ? MailAE.automationAccessAskingUser() : MailAE.automationAccess()"))
         XCTAssertEqual(count("AskingUser", in: code(main)), 1)
-        // the permission call has one definition and two wrappers, and its
-        // only other argument position is a literal in them
-        XCTAssertEqual(count("determinePermission(", in: code(all)), 3)
+        // the permission call has one definition and four wrappers (Mail's
+        // and Notes' check and ask), and its only other argument position
+        // is a literal in them
+        XCTAssertEqual(count("determinePermission(", in: code(all)), 5)
         XCTAssertEqual(count("AEDeterminePermissionToAutomateTarget", in: code(all)), 1)
     }
 
@@ -427,6 +434,9 @@ final class CrawlAccessTests: XCTestCase {
                     "requestAccess",
                 ], "the ask asks for the three sources, and nothing else")
                 XCTAssertEqual(count("func askForAccess", in: body), 1)
+                // Notes automation is asked here too, only when never asked
+                XCTAssertEqual(count("notesAutomationAccessAskingUser()", in: ask), 1)
+                XCTAssertTrue(ask.contains("MailAE.notesAutomationAccess().code == -1744"), ask)
                 body = body.replacingOccurrences(of: ask, with: "")
             }
             XCTAssertEqual(try requests(in: body), [], "\(name) asks for access outside askForAccess")
@@ -456,6 +466,31 @@ final class CrawlAccessTests: XCTestCase {
         for (name, text) in try coreSources() where name != "Mirrors.swift" {
             XCTAssertFalse(code(text).contains("askForAccess"), name)
         }
+    }
+
+    func testTheNotesMirrorHasNoAskPathOutsideAskForAccess() throws {
+        // dec-86v03a, dec-b3hffa: the Notes mirror reads the state macOS
+        // holds; the one place Notes automation is asked is askForAccess
+        let sources = try coreSources()
+        let notes = code(try XCTUnwrap(sources.first { $0.name == "NotesMirror.swift" }?.text,
+                                       "NotesMirror.swift not found"))
+        for banned in ["askUserIfNeeded", "AskingUser", "askForAccess", "AEDeterminePermissionToAutomateTarget",
+                       "determinePermission("] {
+            XCTAssertFalse(notes.contains(banned), banned)
+        }
+        XCTAssertEqual(try requests(in: notes), [])
+        XCTAssertTrue(notes.contains("MailAE.notesAutomationAccess()"), "the mirror's check is the non-asking one")
+        // the asking wrapper: defined once, called once, inside askForAccess
+        let all = code(sources.map(\.text).joined(separator: "\n") + "\n" + (try mainSource()))
+        XCTAssertEqual(count("notesAutomationAccessAskingUser()", in: all), 2)
+        let mirrors = code(try XCTUnwrap(sources.first { $0.name == "Mirrors.swift" }?.text))
+        let ask = try span(mirrors, from: "public static func askForAccess", to: "\n    }\n")
+        XCTAssertTrue(ask.contains("MailAE.notesAutomationAccessAskingUser()"))
+        // and the mirror's run reads nothing before Notes is known to run
+        let run = try span(notes, from: "static func notesOutcome", to: "let items: [NoteItem]")
+        let running = try XCTUnwrap(run.range(of: "source.isRunning()"))
+        let access = try XCTUnwrap(run.range(of: "source.accessCode()"))
+        XCTAssertLessThan(running.lowerBound, access.lowerBound)
     }
 
     func testBiteNeverLaunchesMail() throws {

@@ -337,11 +337,18 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         // and the probe, which asks for it as the indexer. Such a mirror
         // is coverage the status reports, not a problem: only the block
         // counts.
-        let mirrors = mirrors_needing_permission(read_crawl_state_json().as_ref());
+        // Full Disk Access (Messages) has no dialog: its pane opens, the
+        // person adds the program by hand, and the probe is not run for it.
+        let state = read_crawl_state_json();
+        let mirrors = mirrors_needing_permission(state.as_ref());
+        let full_disk_access = needs_full_disk_access(state.as_ref());
         let asks = asks_from(crawl_block.as_ref(), mirrors);
         let block_fix = block_fix(&asks, &indexer);
-        for pane in panes_to_open(&apps, &asks) {
+        for pane in panes_to_open(&apps, &asks, full_disk_access) {
             open_settings_pane(pane);
+        }
+        if full_disk_access {
+            eprintln!("        {YELLOW}→ {FULL_DISK_ACCESS_NOTE}{RESET}");
         }
         ask_as_indexer(block_fix, &asks);
     }
@@ -446,7 +453,14 @@ fn pane_for(app: &str) -> &'static str {
 }
 
 /// The crawl's mirrors, in the order a pass runs them.
-const MIRRORS: [&str; 3] = ["calendar", "reminders", "contacts"];
+const MIRRORS: [&str; 5] = ["calendar", "reminders", "contacts", "notes", "messages"];
+
+/// The mirrors whose source the probe asks for (`Mirrors.askForAccess`):
+/// every one but Messages, whose Full Disk Access has no dialog.
+const ASKED_MIRRORS: [&str; 4] = ["calendar", "reminders", "contacts", "notes"];
+
+/// The Settings pane of Full Disk Access, which nothing can ask for.
+const FULL_DISK_ACCESS_PANE: &str = "Privacy_AllFiles";
 
 /// The crawl state file as JSON, or None when it is missing or unreadable.
 fn read_crawl_state_json() -> Option<Value> {
@@ -455,28 +469,44 @@ fn read_crawl_state_json() -> Option<Value> {
     serde_json::from_slice(&text).ok()
 }
 
-/// The mirrors whose entry in the crawl state's `mirrors` record names
-/// `needs_permission`: the ones `--fix` asks for. A reason is read only
-/// as a token. Pure.
-fn mirrors_needing_permission(state: Option<&Value>) -> Vec<&'static str> {
+/// The mirrors among `sources` whose entry in the crawl state's `mirrors`
+/// record names `wanted`. A reason is read only as a token. Pure.
+fn mirrors_with_reason(
+    state: Option<&Value>,
+    sources: &[&'static str],
+    wanted: &str,
+) -> Vec<&'static str> {
     let Some(record) = state
         .and_then(|state| state.get("mirrors"))
         .and_then(Value::as_object)
     else {
         return Vec::new();
     };
-    MIRRORS
-        .into_iter()
+    sources
+        .iter()
+        .copied()
         .filter(|source| {
             record
                 .get(*source)
                 .and_then(|entry| entry.get("reason"))
                 .and_then(Value::as_str)
-                .is_some_and(|reason| {
-                    crate::index::is_reason_token(reason) && reason == "needs_permission"
-                })
+                .is_some_and(|reason| crate::index::is_reason_token(reason) && reason == wanted)
         })
         .collect()
+}
+
+/// The mirrors whose last run was `needs_permission`: the ones `--fix`
+/// asks for through the probe (Calendar, Reminders, Contacts and Notes'
+/// automation). Pure.
+fn mirrors_needing_permission(state: Option<&Value>) -> Vec<&'static str> {
+    mirrors_with_reason(state, &ASKED_MIRRORS, "needs_permission")
+}
+
+/// Whether a mirror's last run was `full_disk_access` (Messages): `--fix`
+/// opens the Full Disk Access pane for it and asks nothing, since macOS
+/// has no dialog for that grant. Pure.
+fn needs_full_disk_access(state: Option<&Value>) -> bool {
+    !mirrors_with_reason(state, &MIRRORS, "full_disk_access").is_empty()
 }
 
 /// What `--fix` asks macOS for through the probe: Mail when the crawl is
@@ -498,7 +528,8 @@ impl Asks {
     }
 
     /// The dialogs to expect, by app name: "Mail", "Mail and Calendar",
-    /// "Calendar, Reminders and Contacts".
+    /// "Calendar, Reminders and Contacts". Notes' dialog comes only while
+    /// Notes is open (a closed Notes answers -600), so its item says so.
     fn dialogs(&self) -> String {
         let mut names: Vec<&str> = Vec::new();
         if self.mail {
@@ -508,6 +539,7 @@ impl Asks {
             names.push(match *source {
                 "calendar" => "Calendar",
                 "reminders" => "Reminders",
+                "notes" => NOTES_DIALOG,
                 _ => "Contacts",
             });
         }
@@ -519,15 +551,16 @@ impl Asks {
     }
 
     /// What `--fix` tells a person to answer once launchd runs the probe.
-    /// The probe asks for Mail, then for each of Calendar, Reminders and
-    /// Contacts nobody has decided yet: with no mirror known to need a
-    /// permission, that is what it says; with some known, it names the
-    /// dialogs to expect.
+    /// The probe asks for Mail, then for each of Calendar, Reminders,
+    /// Contacts and Notes nobody has decided yet: with no mirror known to
+    /// need a permission, that is what it says; with some known, it names
+    /// the dialogs to expect.
     fn to_answer(&self) -> String {
         if self.mirrors.is_empty() {
-            "the dialog for Mail, and those for any of Calendar, Reminders and Contacts not \
-             yet decided; the indexer picks them up on its own"
-                .to_string()
+            format!(
+                "the dialog for Mail, and those for any of Calendar, Reminders, Contacts and \
+                 {NOTES_DIALOG} not yet decided; the indexer picks them up on its own"
+            )
         } else {
             let many = self.count() > 1;
             format!(
@@ -539,6 +572,10 @@ impl Asks {
         }
     }
 }
+
+/// Notes in the list of dialogs to answer: the probe's Apple Event only
+/// raises Notes' dialog while Notes is open.
+const NOTES_DIALOG: &str = "Notes (with Notes open)";
 
 /// Pure: what `--fix` asks for, from the block and the mirrors that need
 /// a permission.
@@ -604,15 +641,17 @@ fn block_fix(asks: &Asks, indexer: &AgentStatus) -> BlockFix {
 }
 
 /// Every pane `--fix` opens, each once: the apps' (`fix_panes`), the
-/// Automation pane for a crawl blocked for Mail automation, and the pane
-/// of each mirror that needs a permission. Pure.
-fn panes_to_open(apps: &[AppStatus], asks: &Asks) -> Vec<&'static str> {
+/// Automation pane for a crawl blocked for Mail automation, the pane of
+/// each mirror that needs a permission (Notes' is the Automation pane),
+/// and the Full Disk Access pane for a mirror that needs it. Pure.
+fn panes_to_open(apps: &[AppStatus], asks: &Asks, full_disk_access: bool) -> Vec<&'static str> {
     let mut panes = fix_panes(apps);
     let asked = asks
         .mail
         .then_some("Privacy_Automation")
         .into_iter()
-        .chain(asks.mirrors.iter().map(|source| pane_for(source)));
+        .chain(asks.mirrors.iter().map(|source| pane_for(source)))
+        .chain(full_disk_access.then_some(FULL_DISK_ACCESS_PANE));
     for pane in asked {
         if !panes.contains(&pane) {
             panes.push(pane);
@@ -620,6 +659,15 @@ fn panes_to_open(apps: &[AppStatus], asks: &Asks) -> Vec<&'static str> {
     }
     panes
 }
+
+/// What `--fix` says when a mirror needs Full Disk Access. No path: the
+/// program is the one `bite daemon status` names under `program`. The
+/// grant goes to that `bite`, which the crawl worker runs under, not to
+/// `bite-crawl`.
+const FULL_DISK_ACCESS_NOTE: &str = "Messages needs Full Disk Access, which nothing can ask for: \
+     add the `bite` that `bite daemon status` names under `program` (the crawl worker runs \
+     under it, so the grant goes to that `bite`, not to `bite-crawl`) by hand in the Full Disk \
+     Access pane that opened; the indexer reads Messages at its next pass";
 
 /// Where `open` is: `/usr/bin/open`, or `BITE_OPEN` when that is an
 /// absolute path to a file, which is how the tests stand in for it. Never
@@ -1425,6 +1473,7 @@ mod tests {
             label: (state != State::Unavailable).then_some(crate::login_item::LABEL),
             plist: (state != State::Unavailable)
                 .then(|| "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist".to_string()),
+            program: registered.then(|| "/x/.cargo/bin/bite".to_string()),
             tick_age_ms: None,
         }
     }
@@ -2062,8 +2111,8 @@ mod tests {
         // decided; mirrors known to need it are named.
         assert_eq!(
             asks_from(Some(&block("needs_permission")), vec![]).to_answer(),
-            "the dialog for Mail, and those for any of Calendar, Reminders and Contacts not \
-             yet decided; the indexer picks them up on its own"
+            "the dialog for Mail, and those for any of Calendar, Reminders, Contacts and \
+             Notes (with Notes open) not yet decided; the indexer picks them up on its own"
         );
         assert_eq!(
             calendar.to_answer(),
@@ -2104,7 +2153,7 @@ mod tests {
             "contacts": entry(json!("NEEDS_PERMISSION")),
         }});
         assert!(mirrors_needing_permission(Some(&synced)).is_empty());
-        // Only the three mirrors, never another key of the record.
+        // Only the mirrors, never another key of the record.
         let other = json!({ "mirrors": {
             "mail": entry(json!("needs_permission")),
             "job_id": "needs_permission",
@@ -2128,21 +2177,22 @@ mod tests {
         };
         let mail = asks_from(Some(&block("needs_permission")), vec![]);
         assert_eq!(
-            panes_to_open(&[app("mail", false)], &mail),
+            panes_to_open(&[app("mail", false)], &mail, false),
             vec!["Privacy_Automation"]
         );
         assert_eq!(
-            panes_to_open(&[app("reminders", false)], &mail),
+            panes_to_open(&[app("reminders", false)], &mail, false),
             vec!["Privacy_Reminders", "Privacy_Automation"]
         );
         assert_eq!(
-            panes_to_open(&[app("mail", true)], &mail),
+            panes_to_open(&[app("mail", true)], &mail, false),
             vec!["Privacy_Automation"]
         );
-        assert!(panes_to_open(&[app("mail", true)], &Asks::default()).is_empty());
+        assert!(panes_to_open(&[app("mail", true)], &Asks::default(), false).is_empty());
         assert!(panes_to_open(
             &[app("mail", true)],
-            &asks_from(Some(&block("mail_not_running")), vec![])
+            &asks_from(Some(&block("mail_not_running")), vec![]),
+            false
         )
         .is_empty());
     }
@@ -2158,23 +2208,128 @@ mod tests {
             note: None,
         };
         assert_eq!(
-            panes_to_open(&[app("calendar", true)], &asks_from(None, vec!["calendar"])),
+            panes_to_open(
+                &[app("calendar", true)],
+                &asks_from(None, vec!["calendar"]),
+                false
+            ),
             vec!["Privacy_Calendars"]
         );
         assert_eq!(
             panes_to_open(
                 &[app("calendar", false), app("contacts", false)],
-                &asks_from(None, vec!["calendar", "reminders"])
+                &asks_from(None, vec!["calendar", "reminders"]),
+                false
             ),
             vec!["Privacy_Calendars", "Privacy_Contacts", "Privacy_Reminders"]
         );
         assert_eq!(
             panes_to_open(
                 &[app("mail", false)],
-                &asks_from(Some(&block("needs_permission")), vec!["contacts"])
+                &asks_from(Some(&block("needs_permission")), vec!["contacts"]),
+                false
             ),
             vec!["Privacy_Automation", "Privacy_Contacts"]
         );
+    }
+
+    /// Notes joins the mirrors `--fix` asks for through the probe, and its
+    /// pane is the Automation pane, opened once with Mail's.
+    #[test]
+    fn a_notes_mirror_that_needs_permission_is_asked_for_through_the_automation_pane() {
+        let entry =
+            |reason: Value| json!({ "synced": false, "reason": reason, "at_ms": 1, "rows": null });
+        let state = json!({ "mirrors": {
+            "calendar": entry(json!("needs_permission")),
+            "notes": entry(json!("needs_permission")),
+            "messages": entry(json!("needs_permission")),
+        }});
+        assert_eq!(
+            mirrors_needing_permission(Some(&state)),
+            vec!["calendar", "notes"],
+            "Messages is never asked: nothing can ask for Full Disk Access"
+        );
+        let notes = asks_from(None, vec!["notes"]);
+        assert_eq!(
+            block_fix(&notes, &indexer_in(State::Running)),
+            BlockFix::AskAsIndexer
+        );
+        // Notes asks only while it is open: a closed Notes answers -600.
+        assert_eq!(notes.dialogs(), "Notes (with Notes open)");
+        assert_eq!(
+            notes.to_answer(),
+            "the dialog for Notes (with Notes open); the indexer picks it up on its own"
+        );
+        assert_eq!(
+            asks_from(Some(&block("needs_permission")), vec!["calendar", "notes"]).to_answer(),
+            "the dialogs for Mail, Calendar and Notes (with Notes open); the indexer picks \
+             them up on its own"
+        );
+        assert_eq!(
+            panes_to_open(&[], &notes, false),
+            vec!["Privacy_Automation"]
+        );
+        assert_eq!(
+            panes_to_open(
+                &[],
+                &asks_from(Some(&block("needs_permission")), vec!["notes"]),
+                false
+            ),
+            vec!["Privacy_Automation"],
+            "one Automation pane for Mail and Notes"
+        );
+        // Notes closed is no permission: nothing to ask.
+        let closed = json!({ "mirrors": { "notes": entry(json!("app_not_running")) } });
+        assert!(mirrors_needing_permission(Some(&closed)).is_empty());
+    }
+
+    /// A mirror whose last run was `full_disk_access` opens the Full Disk
+    /// Access pane, once, and asks nothing: it is no reason to run the
+    /// probe, which has no dialog for it.
+    #[test]
+    fn full_disk_access_opens_its_pane_and_asks_nothing() {
+        let entry =
+            |reason: Value| json!({ "synced": false, "reason": reason, "at_ms": 1, "rows": null });
+        let messages = json!({ "mirrors": {
+            "calendar": { "synced": true, "reason": null, "at_ms": 1, "rows": 3 },
+            "messages": entry(json!("full_disk_access")),
+        }});
+        assert!(needs_full_disk_access(Some(&messages)));
+        assert!(mirrors_needing_permission(Some(&messages)).is_empty());
+        let asks = asks_from(None, mirrors_needing_permission(Some(&messages)));
+        assert!(!asks.any());
+        assert_eq!(
+            block_fix(&asks, &indexer_in(State::Running)),
+            BlockFix::Nothing,
+            "no probe for Full Disk Access alone"
+        );
+        assert_eq!(panes_to_open(&[], &asks, true), vec!["Privacy_AllFiles"]);
+        // Beside the apps' and a mirror's panes, once.
+        let app = |name: &str| AppStatus {
+            app: name.to_string(),
+            state: "denied".to_string(),
+            ok: false,
+            note: None,
+        };
+        assert_eq!(
+            panes_to_open(&[app("mail")], &asks_from(None, vec!["notes"]), true),
+            vec!["Privacy_Automation", "Privacy_AllFiles"]
+        );
+        // Any other word, or no record, opens nothing for it.
+        for state in [
+            json!({ "mirrors": { "messages": entry(json!("read_failed")) } }),
+            json!({ "mirrors": { "messages": entry(json!("FULL_DISK_ACCESS")) } }),
+            json!({ "mirrors": { "job_id": "full_disk_access" } }),
+            json!({ "state": "done" }),
+        ] {
+            assert!(!needs_full_disk_access(Some(&state)), "{state}");
+        }
+        assert!(!needs_full_disk_access(None));
+        // What --fix says names no path and says it cannot be asked for.
+        assert!(FULL_DISK_ACCESS_NOTE.contains("nothing can ask for"));
+        assert!(FULL_DISK_ACCESS_NOTE.contains("`bite daemon status` names under `program`"));
+        assert!(FULL_DISK_ACCESS_NOTE.contains("not to `bite-crawl`"));
+        assert!(!FULL_DISK_ACCESS_NOTE.contains('/'));
     }
 
     /// int-s3zjz1#ac5: the report names the block's reason and its fix.

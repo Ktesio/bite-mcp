@@ -1100,6 +1100,11 @@ pub struct AgentStatus {
     pub label: Option<&'static str>,
     /// Where the agent's plist is, or would be.
     pub plist: Option<String>,
+    /// The `bite` the registered agent runs, by the absolute path its
+    /// plist names: the program a Full Disk Access grant goes to. Null with
+    /// no agent registered, or a plist that cannot be read or names no
+    /// path a plist may hold. Not in `bite index status` (dec-8rh1vh).
+    pub program: Option<String>,
     /// How long ago the daemon that is alive ticked. For `on_duty`; not
     /// printed, as `indexer` in `bite index status` says it already.
     #[serde(skip_serializing)]
@@ -1166,8 +1171,50 @@ pub fn agent_status_from(
         state: agent_state(available, installed, plist_age_ms, alive),
         label: available.then_some(LABEL),
         plist,
+        program: None,
         tick_age_ms: None,
     }
+}
+
+/// The program a plist `agent_plist` wrote runs: the first string of its
+/// `ProgramArguments`, read back as text and held to what `plist_program`
+/// holds a path to (absolute, no control character). None for anything
+/// else, so a plist edited by hand or cut short names no program. Pure.
+pub fn registered_program(plist: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(plist).ok()?;
+    let (_, after_key) = text.split_once("<key>ProgramArguments</key>")?;
+    let after_array = after_key.trim_start().strip_prefix("<array>")?;
+    let inside = after_array.trim_start().strip_prefix("<string>")?;
+    let (escaped, _) = inside.split_once("</string>")?;
+    let program = unxml(escaped)?;
+    plist_program(Path::new(&program)).ok()?;
+    Some(program)
+}
+
+/// The text of a plist string `xml` escaped, or None when it holds markup
+/// or an entity `xml` does not write.
+fn unxml(text: &str) -> Option<String> {
+    if text.contains('<') || text.contains('>') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (entity, plain) = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+        ]
+        .into_iter()
+        .find(|(entity, _)| rest.starts_with(entity))?;
+        out.push(plain);
+        rest = &rest[entity.len()..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// The agent as things are now: the plist, the heartbeat a daemon wrote
@@ -1192,6 +1239,13 @@ pub fn agent_status() -> AgentStatus {
     let daemon_alive = beat
         .as_ref()
         .is_some_and(crate::daemon::daemon_alive_cached);
+    // Read as the state files are: a plain file of a sane size, never
+    // through a link.
+    let program = path
+        .as_ref()
+        .filter(|_| available && installed)
+        .and_then(|path| crate::daemon::read_state_file(path).ok())
+        .and_then(|text| registered_program(&text));
     let mut status = agent_status_from(
         available,
         path.filter(|_| available)
@@ -1201,6 +1255,7 @@ pub fn agent_status() -> AgentStatus {
         beat.as_ref(),
         daemon_alive,
     );
+    status.program = program;
     if daemon_alive {
         let now = crate::index::now_ms();
         status.tick_age_ms = beat.map(|beat| now.saturating_sub(beat.last_tick_ms));
@@ -1424,6 +1479,7 @@ mod tests {
                 "state": "running",
                 "label": LABEL,
                 "plist": "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+                "program": null,
             })
         );
         let not_running = json!({
@@ -1436,6 +1492,7 @@ mod tests {
             "state": "not_running",
             "label": LABEL,
             "plist": "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+            "program": null,
         });
         // A daemon that is gone leaves its heartbeat: the pid and the
         // version are not spoken of as alive.
@@ -1458,6 +1515,7 @@ mod tests {
                 "state": "not_installed",
                 "label": LABEL,
                 "plist": "/Users/x/Library/LaunchAgents/dev.ktesio.bite.indexer.plist",
+                "program": null,
             })
         );
         assert_eq!(
@@ -1472,6 +1530,7 @@ mod tests {
                 state: State::Unavailable,
                 label: None,
                 plist: None,
+                program: None,
                 tick_age_ms: None,
             }
         );
@@ -1535,6 +1594,7 @@ mod tests {
             state,
             label: Some(LABEL),
             plist: None,
+            program: None,
             tick_age_ms: None,
         };
         assert!(!status(State::Unavailable).is_problem());
@@ -1542,6 +1602,36 @@ mod tests {
         assert!(!status(State::Starting).is_problem());
         assert!(!status(State::Running).is_problem());
         assert!(status(State::NotRunning).is_problem());
+    }
+
+    /// `program` in `bite daemon status`: the path the plist names, read
+    /// back as `agent_plist` wrote it, and nothing for a plist that names
+    /// no path a plist may hold.
+    #[test]
+    fn the_registered_program_is_read_back_from_the_plist() {
+        for program in ["/opt/homebrew/bin/bite", "/tmp/a&b <c> \"d\"/bite"] {
+            assert_eq!(
+                registered_program(agent_plist(program, LABEL).as_bytes()).as_deref(),
+                Some(program)
+            );
+        }
+        let refused = |program: &str| registered_program(agent_plist(program, LABEL).as_bytes());
+        assert_eq!(refused("bite"), None, "a relative path");
+        assert_eq!(refused("/opt/bi\rte"), None, "a control character");
+        assert_eq!(registered_program(b"not a plist"), None);
+        assert_eq!(registered_program(b"\xff\xfe"), None);
+        assert_eq!(
+            registered_program(
+                b"<key>ProgramArguments</key><array><string>/opt/&apos;/bite</string>"
+            ),
+            None,
+            "an entity agent_plist never writes"
+        );
+        assert_eq!(
+            registered_program(b"<key>ProgramArguments</key><array><string>/opt/bite"),
+            None,
+            "cut short"
+        );
     }
 
     #[test]

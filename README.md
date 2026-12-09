@@ -38,7 +38,7 @@ VS Code, Gemini CLI (whichever it detects).
 | Notes | ScriptingBridge | folders, search, get (markdown+HTML), create, update (append), delete |
 | Contacts | Contacts.framework (native) | search, get, create, update, delete, groups |
 | Messages | ScriptingBridge + chat.db | send, recent chats, history |
-| Index | LanceDB + `bite-crawl` worker | index_rebuild, index_status, index_crawl_cancel, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
+| Index | LanceDB + `bite-crawl` worker (Mail, Calendar, Reminders, Contacts, Notes and Messages) | index_rebuild, index_status, index_crawl_cancel, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
 
 `bite index status` (the `index_status` tool) says what the index is doing
 now and what is missing: the live crawl apart from the last one, each
