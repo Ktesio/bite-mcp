@@ -295,7 +295,13 @@ const VERSION_SKEW_WORDS: [&str; 5] = [
 
 /// What the storage library says, in its own words, about a file of the
 /// store that is cut short: a manifest read past its end.
-const TRUNCATED_WORDS: [&str; 2] = ["does not have sufficient data", "invalid range"];
+const TRUNCATED_WORDS: [&str; 3] = [
+    "does not have sufficient data",
+    "invalid range",
+    // what a release build says of a manifest shorter than its footer (a
+    // debug build panics on the same file and `open` reports that instead)
+    "file size is too small",
+];
 
 /// Does `text` (lowercase) name an environment errno, by number or words?
 fn text_names_environment(text: &str) -> bool {
@@ -540,14 +546,39 @@ impl EntityIndex {
             }))
             .unwrap_or_else(|panic| Err(IndexError::Corrupt(panic_text(panic.as_ref()))))
         };
-        match attempt() {
-            Err(IndexError::Lance(lancedb::Error::TableNotFound { .. })) => {
-                self.rt.block_on(async { self.ensure_table().await })?;
-                attempt()
+        let mut tries = 0;
+        loop {
+            let loaded = match attempt() {
+                Err(IndexError::Lance(lancedb::Error::TableNotFound { .. })) => {
+                    self.rt.block_on(async { self.ensure_table().await })?;
+                    attempt()
+                }
+                loaded => loaded,
+            };
+            // A table another process is creating right now is listed
+            // before its first manifest is written, so for a moment it
+            // reads as one that is broken. Only what would classify as
+            // corrupt is looked at again, for about two seconds (a
+            // release build gets there faster than a debug one, which is
+            // how this showed up): a store that is truly broken stays
+            // broken and reports it, and the environment's errors (a
+            // permission, a full disk) return at once.
+            match &loaded {
+                Err(e)
+                    if tries < Self::LOAD_RETRIES
+                        && classify_open_error(e) == StoreOpenFailure::Corrupt =>
+                {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => return loaded,
             }
-            loaded => loaded,
         }
     }
+
+    /// How many times `load_table` looks again at a manifest that reads as
+    /// broken, 100 ms apart.
+    const LOAD_RETRIES: u32 = 20;
 
     /// Acquire the short-lived writer lock (non-blocking). Callers treat
     /// LockError::Busy as "skip this round, retry later".
@@ -1547,7 +1578,7 @@ mod tests {
     #[test]
     fn a_store_with_broken_files_fails_to_open_as_corrupt() {
         type Break = fn(&Path);
-        let breaks: [(&str, Break); 3] = [
+        let breaks: [(&str, Break); 7] = [
             ("manifests overwritten", |table| {
                 for file in files_under(&table.join("_versions")) {
                     std::fs::write(file, b"not a manifest, not at all").expect("overwrite");
@@ -1557,6 +1588,33 @@ mod tests {
                 for file in files_under(&table.join("_versions")) {
                     let whole = std::fs::read(&file).expect("manifest");
                     std::fs::write(&file, &whole[..whole.len().min(3)]).expect("truncate");
+                }
+            }),
+            // the same files, broken in the other shapes a disk or a killed
+            // writer leaves: empty, one byte, a few KiB of one byte, and a
+            // manifest the length of a real one filled with noise
+            ("manifests emptied", |table| {
+                for file in files_under(&table.join("_versions")) {
+                    std::fs::write(file, b"").expect("empty");
+                }
+            }),
+            ("manifests one byte", |table| {
+                for file in files_under(&table.join("_versions")) {
+                    std::fs::write(file, b"\x00").expect("one byte");
+                }
+            }),
+            ("manifests filled with one byte", |table| {
+                for file in files_under(&table.join("_versions")) {
+                    std::fs::write(file, vec![0xAB_u8; 4096]).expect("fill");
+                }
+            }),
+            ("manifests as long as before, noise", |table| {
+                for file in files_under(&table.join("_versions")) {
+                    let len = std::fs::metadata(&file).expect("manifest").len() as usize;
+                    let noise: Vec<u8> = (0..len)
+                        .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8)
+                        .collect();
+                    std::fs::write(file, noise).expect("noise");
                 }
             }),
             ("versions gone", |table| {
