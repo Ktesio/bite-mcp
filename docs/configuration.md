@@ -15,7 +15,9 @@ precedence are all defined by code — this page mirrors `crates/bite-core/src/c
 - It is written mode `0600` by `bite config set`; hand-editing is fine too.
 - Config is read **once per process** and cached for its lifetime. A
   long-lived `bite mcp` server keeps the config it started with; every
-  short-lived CLI invocation re-reads the file.
+  short-lived CLI invocation re-reads the file. `index_exclude` is the
+  exception: whatever starts a crawl (the daemon, a server) reads it from
+  the file at each start, and `bite index status` at each call.
 
 ## Keys
 
@@ -25,6 +27,7 @@ precedence are all defined by code — this page mirrors `crates/bite-core/src/c
 | `default_mail_account` | string | none | Used as the `account` argument for **every** `mail.*` call (send, reply, search, …) when the request doesn't name an account. |
 | `timeout_secs` | number | `300` | Per-request bridge timeout: how long the Rust side waits for the Swift helper to answer one call. Slow Apple Event queries on large mailboxes can legitimately take a while. Also caps the short live attempt used when the mail index is still empty (`min(timeout_secs, 45 s)`) — a ceiling below 45 s shortens that degrade window too. |
 | `release_repo` | string | none | `owner/repo` reserved for prebuilt-helper downloads. Accepted and persisted, but currently **no code consumes it** — helper installation resolves locally (see below). Kept for the download path. |
+| `index_exclude` | list of strings | none | Sources the indexer leaves out: any of `calendar`, `reminders`, `contacts`, `notes`, `messages`. See [Leaving a source out of the index](#leaving-a-source-out-of-the-index). |
 | `auto_refresh_hours` | number | `24` | How old the entity index may get before a background refresh crawl is spawned when you read mail through bite. File-only: `bite config set` does not accept this key. `bite daemon run` does not use it to decide when a crawl is due (15 minutes); it caps the daemon's failure backoff, see [The indexer daemon](#the-indexer-daemon). |
 
 ## The `bite config` verb
@@ -42,9 +45,39 @@ these — anything else fails with an unknown-key error):
 - `default-mail-account`
 - `timeout-secs` (value must parse as a number)
 - `release-repo`
+- `index-exclude` (a comma list, such as `notes,messages`; an empty value,
+  `""`, clears it)
 
 `auto-refresh-hours` is **not** settable through the verb — edit the file
 directly.
+
+## Leaving a source out of the index
+
+```
+bite config set index-exclude notes,messages
+bite config set index-exclude ""   # leave nothing out again
+```
+
+The value is a comma list of `calendar`, `reminders`, `contacts`, `notes`
+and `messages`; spaces and case do not matter, and a word given twice is
+kept once. Mail cannot be left out: it is the index, and `mail` is
+refused. So is any other word, with the list of the valid ones; nothing is
+written then.
+
+What it does: from the next crawl on, the indexer starts its worker with
+`--skip-mirrors <list>`, so nothing is read from those sources (no
+permission is needed for them, and Notes need not be open). `bite index
+status` lists each as `{"rows": …, "synced": false, "reason":
+"excluded"}`, and `coverage.complete` no longer waits for it: someone who
+never opens Notes, or will not give Messages Full Disk Access, can still
+reach a complete index. The status hints for a closed Notes and for
+Messages without Full Disk Access name this setting.
+
+What it does not do: rows already indexed from a source stay searchable
+(`bite index forget --app notes` removes them), and a crawl already running
+finishes as it started. The setting takes effect at the next crawl. Once
+it is lifted, the next crawl reads that source from the start, as a first
+pass does.
 
 ## Environment hooks
 
@@ -281,7 +314,13 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
   watermark. `coverage.complete` is true only when every source is synced,
   the backfill has reached the horizon and the Mail watermark is no older
   than 15 minutes; it stays true while the next delta crawl runs, and turns
-  false only when a pass has been missed for an hour.
+  false only when a pass has been missed for an hour. A source you left
+  out (`index-exclude`) reads `excluded` and does not count.
+  `coverage.mail.backfill_gaps` counts the older windows of Mail the
+  backfill had to cross because a mailbox could not be read three crawls
+  in a row; that mail is not indexed, `last_errors` says which mailbox,
+  and the hint says so while there are any. Gaps do not keep the index
+  from being complete.
 - A **blocked** crawl is waiting for you, not failing: `crawl` or
   `last_crawl` reads `blocked` with a `reason` and the `probe` that
   found it: `needs_permission` (macOS has not let bite control Mail, or

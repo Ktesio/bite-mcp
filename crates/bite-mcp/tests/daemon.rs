@@ -2341,3 +2341,175 @@ fn complete_stays_true_through_a_live_delta_crawl_and_turns_false_when_a_pass_is
     assert_eq!(status["coverage"]["complete"], false, "status: {status}");
     home.end_the_crawl();
 }
+
+// ── a source left out of the index (int-qb8863#ac3, int-qb8863#ac4) ──
+
+impl Home {
+    /// `bite config set <key> <value>` against this HOME.
+    fn config_set(&self, key: &str, value: &str) -> Output {
+        self.bite()
+            .args(["config", "set", key, value])
+            .output()
+            .expect("run bite config set")
+    }
+
+    /// `index_exclude` as `bite config get` prints it.
+    fn config_exclusion(&self) -> Value {
+        let out = self
+            .bite()
+            .args(["config", "get", "--json"])
+            .output()
+            .expect("run bite config get");
+        json_of(&out, "bite config get")
+            .get("index_exclude")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// Write `state` as the crawl state through a rename, so a daemon
+    /// ticking beside the test never reads it half written.
+    fn replace_state(&self, state: &Value) {
+        let tmp = self.data().join("crawl-state.json.test-tmp");
+        std::fs::write(&tmp, serde_json::to_vec(state).expect("state JSON"))
+            .expect("write the crawl state");
+        std::fs::rename(&tmp, self.data().join("crawl-state.json"))
+            .expect("replace the crawl state");
+    }
+
+    /// The arguments the stand-in worker was started with, one entry per run.
+    fn worker_args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.data().join("fake-crawl-args"))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// A completed pass `ago` old: Mail current to it, its backfill done, and
+/// Calendar, Reminders and Contacts synced in it; Notes and Messages never
+/// ran (no entry).
+fn three_synced(ago_ms: u64) -> Value {
+    let at = now_ms() - ago_ms;
+    let mut record = json!({ "job_id": "crawl-seed" });
+    for source in ["calendar", "reminders", "contacts"] {
+        record[source] =
+            json!({ "synced": true, "reason": null, "at_ms": at, "rows": 0, "watermark_ms": at });
+    }
+    worker_state("done", at, at, at - HORIZON_MS, true, record)
+}
+
+/// int-qb8863#ac3: `bite config set index-exclude notes,messages` stores the
+/// list, Mail and unknown words are refused naming the valid ones with
+/// nothing written, an empty value clears it; and a crawl a long-lived
+/// daemon starts after the setting changed is started with `--skip-mirrors`
+/// (the list in the order the config holds it, `notes,messages`), so the
+/// daemon reads the file at the spawn and not the config it cached at its
+/// first tick; with nothing excluded the flag is not passed.
+///
+/// int-qb8863#ac4: through the real binary, with Notes and Messages left
+/// out and Notes never run, `bite index status` reads `complete: true` and
+/// lists Notes as `excluded`; with the setting cleared, the same state reads
+/// `complete: false` and Notes `never_crawled`.
+#[test]
+fn a_source_left_out_is_skipped_by_the_crawl_and_never_holds_complete_back() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    home.replace_state(&three_synced(MIN_MS));
+
+    // Nothing left out: Notes and Messages never ran, so not complete.
+    let status = home.status();
+    assert_eq!(status["coverage"]["complete"], false, "status: {status}");
+    assert_eq!(status["coverage"]["notes"]["reason"], "never_crawled");
+
+    // A long-lived daemon, its first tick done with nothing due (the last
+    // pass is a minute old): it has read and cached the config by now.
+    let daemon = Daemon::start(home.daemon("done", &["--interval-secs", "1"]));
+    home.wait_for("the daemon's first tick", 30, |data| {
+        last_action(data).is_some()
+    });
+    assert_eq!(home.calls(), 0, "nothing was due");
+
+    // Mail and unknown words are refused, and nothing is written.
+    for (value, says) in [
+        ("mail", "Mail is the index"),
+        ("notes,mail", "Mail is the index"),
+        ("notes,photos", "does not know"),
+    ] {
+        let out = home.config_set("index-exclude", value);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{value}: refused");
+        assert!(stderr.contains(says), "{value}: {stderr}");
+        assert!(
+            stderr.contains("calendar, reminders, contacts, notes, messages"),
+            "{value}: names the valid words: {stderr}"
+        );
+        assert_eq!(
+            home.config_exclusion(),
+            Value::Null,
+            "{value}: nothing written"
+        );
+    }
+    let out = home.config_set("index-exclude", " Notes, messages ,notes");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(home.config_exclusion(), json!(["notes", "messages"]));
+
+    // Left out: complete, with Notes never run.
+    let status = home.status();
+    assert_eq!(status["coverage"]["complete"], true, "status: {status}");
+    assert_eq!(
+        status["coverage"]["notes"],
+        json!({ "rows": 0, "synced": false, "reason": "excluded" }),
+        "status: {status}"
+    );
+    assert_eq!(status["coverage"]["messages"]["reason"], "excluded");
+
+    // A crawl falls due; the daemon that cached the config before the
+    // setting starts it with the setting.
+    home.replace_state(&three_synced(20 * MIN_MS));
+    home.wait_for("the daemon to start a crawl", 30, |_| {
+        !home.worker_args().is_empty()
+    });
+    assert_eq!(
+        home.worker_args(),
+        vec!["--skip-mirrors notes,messages".to_string()],
+        "started with the sources left out"
+    );
+    home.wait_for("the crawl to finish", 30, |_| {
+        home.crawl_state()
+            .is_some_and(|state| state["state"] == "done" && state["job_id"] != "crawl-seed")
+    });
+    let status = stop(daemon, 15);
+    assert!(status.success(), "the daemon stops cleanly: {status:?}");
+
+    // The worker left them out of its pass, and the index is complete.
+    let state = home.crawl_state().expect("the crawl state");
+    assert_eq!(state["mirrors"]["notes"]["reason"], "excluded", "{state}");
+    let status = home.status();
+    assert_eq!(status["coverage"]["complete"], true, "status: {status}");
+    assert_eq!(status["coverage"]["notes"]["reason"], "excluded");
+    assert_eq!(status["coverage"]["calendar"]["synced"], true);
+
+    // Cleared: the same state is not complete, and Notes, whose entry says
+    // `excluded` from the pass before, reads as never crawled.
+    let out = home.config_set("index-exclude", "");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        home.config_exclusion(),
+        Value::Null,
+        "an empty value clears it"
+    );
+    let status = home.status();
+    assert_eq!(status["coverage"]["complete"], false, "status: {status}");
+    assert_eq!(status["coverage"]["notes"]["reason"], "never_crawled");
+    assert_eq!(status["coverage"]["messages"]["reason"], "never_crawled");
+
+    // And the next crawl is started without the flag.
+    home.replace_state(&three_synced(20 * MIN_MS));
+    home.age_heartbeat(Duration::from_secs(20 * 60));
+    let beat = tick(&home, "done", "the tick with nothing left out");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(
+        home.worker_args(),
+        vec!["--skip-mirrors notes,messages".to_string(), String::new()],
+        "no --skip-mirrors with nothing left out"
+    );
+}

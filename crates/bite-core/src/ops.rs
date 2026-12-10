@@ -161,6 +161,7 @@ mod tests {
                 timeout_secs: Some(3),
                 release_repo: None,
                 auto_refresh_hours: Some(48),
+                index_exclude: None,
             },
         );
         assert_eq!(p["calendar"], "Explicit");

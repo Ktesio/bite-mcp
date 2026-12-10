@@ -22,6 +22,46 @@ pub struct Config {
     /// Entity-index auto-refresh threshold in hours (default 24).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_refresh_hours: Option<u64>,
+    /// Sources the indexer leaves out (dec-ksw310): a list of
+    /// [`EXCLUDABLE_SOURCES`], set by `bite config set index-exclude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_exclude: Option<Vec<String>>,
+}
+
+/// The sources `index_exclude` may name, in the order the crawl worker
+/// runs its mirrors. Mail is not one: it is the index.
+pub const EXCLUDABLE_SOURCES: [&str; 5] =
+    ["calendar", "reminders", "contacts", "notes", "messages"];
+
+/// Read the value of `bite config set index-exclude`: a comma list of
+/// [`EXCLUDABLE_SOURCES`], each word trimmed and lower-cased, duplicates
+/// dropped, in the order given. An empty value (or only commas and spaces)
+/// is the empty list, which clears the setting. `mail` and any word that
+/// names no source are refused, naming the words that are valid.
+pub fn parse_exclusion(value: &str) -> Result<Vec<String>, String> {
+    let mut sources: Vec<String> = Vec::new();
+    for word in value.split(',') {
+        let word = word.trim().to_lowercase();
+        if word.is_empty() {
+            continue;
+        }
+        if word == "mail" {
+            return Err(format!(
+                "Mail is the index and cannot be left out; index-exclude takes {}",
+                EXCLUDABLE_SOURCES.join(", ")
+            ));
+        }
+        if !EXCLUDABLE_SOURCES.contains(&word.as_str()) {
+            return Err(format!(
+                "index-exclude does not know {word:?}; it takes {}",
+                EXCLUDABLE_SOURCES.join(", ")
+            ));
+        }
+        if !sources.contains(&word) {
+            sources.push(word);
+        }
+    }
+    Ok(sources)
 }
 
 /// Process-lifetime config cache backing [`Config::cached`]. Every MCP tool
@@ -89,6 +129,22 @@ impl Config {
         )
     }
 
+    /// The sources this config leaves out of the index, as the indexer
+    /// reads them: the words of `index_exclude` that name an excludable
+    /// source, lower-cased, once each, in the order the file lists them. A
+    /// word a hand-edited file holds that names no such source (`mail`
+    /// among them) is ignored, as the crawl worker ignores it.
+    pub fn excluded_sources(&self) -> Vec<String> {
+        let mut sources: Vec<String> = Vec::new();
+        for word in self.index_exclude.iter().flatten() {
+            let word = word.trim().to_lowercase();
+            if EXCLUDABLE_SOURCES.contains(&word.as_str()) && !sources.contains(&word) {
+                sources.push(word);
+            }
+        }
+        sources
+    }
+
     pub fn timeout(&self) -> std::time::Duration {
         // generous ceiling: slow Apple Event queries on large mailboxes can
         // legitimately take a while when Mail is busy indexing
@@ -109,6 +165,70 @@ mod tests {
         let s = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back.default_calendar.as_deref(), Some("Home"));
+    }
+
+    /// int-qb8863#ac3: `bite config set index-exclude` takes a comma list of
+    /// Calendar, Reminders, Contacts, Notes and Messages, trimmed,
+    /// lower-cased and deduped; an empty value clears it; Mail and unknown
+    /// words are refused naming the valid ones.
+    #[test]
+    fn an_exclusion_is_read_from_a_comma_list_and_refuses_mail_and_unknown_words() {
+        let ok = |value: &str, want: &[&str]| {
+            assert_eq!(
+                parse_exclusion(value).unwrap_or_else(|e| panic!("{value:?}: {e}")),
+                want.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+                "{value:?}"
+            );
+        };
+        ok("notes,messages", &["notes", "messages"]);
+        ok(" Notes , MESSAGES ", &["notes", "messages"]);
+        ok("messages,notes,messages", &["messages", "notes"]);
+        ok(
+            "calendar,reminders,contacts,notes,messages",
+            &EXCLUDABLE_SOURCES,
+        );
+        ok("", &[]);
+        ok("  ", &[]);
+        ok(",,", &[]);
+        ok("notes,", &["notes"]);
+        for refused in ["mail", "notes,mail", " Mail "] {
+            let e = parse_exclusion(refused).expect_err(refused);
+            assert!(e.contains("Mail is the index"), "{refused:?}: {e}");
+            assert!(
+                e.contains("calendar, reminders, contacts, notes, messages"),
+                "{e}"
+            );
+        }
+        for refused in ["note", "notes,photos", "safari"] {
+            let e = parse_exclusion(refused).expect_err(refused);
+            assert!(
+                e.contains("calendar, reminders, contacts, notes, messages"),
+                "{refused:?}: {e}"
+            );
+        }
+    }
+
+    /// What a config file holds is read back, and what the indexer acts on
+    /// is only the words that name a source, once each, in file order.
+    #[test]
+    fn an_exclusion_round_trips_and_the_indexer_reads_only_sources() {
+        let c = Config {
+            index_exclude: Some(vec!["notes".into(), "messages".into()]),
+            ..Default::default()
+        };
+        let s = toml::to_string_pretty(&c).unwrap();
+        assert!(s.contains("index_exclude"), "{s}");
+        let back: Config = toml::from_str(&s).unwrap();
+        assert_eq!(back.excluded_sources(), vec!["notes", "messages"]);
+        // Nothing set: the key is not written, and nothing is excluded.
+        let none = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!none.contains("index_exclude"), "{none}");
+        assert!(Config::default().excluded_sources().is_empty());
+        // A hand-edited file: Mail, unknown words and repeats are ignored.
+        let edited: Config =
+            toml::from_str("index_exclude = [\"Mail\", \"Notes\", \"x\", \"notes\", \"contacts\"]")
+                .unwrap();
+        assert_eq!(edited.excluded_sources(), vec!["notes", "contacts"]);
     }
 
     #[test]

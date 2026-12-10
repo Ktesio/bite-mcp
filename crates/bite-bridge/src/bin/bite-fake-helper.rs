@@ -18,7 +18,10 @@
 //! `bite-crawl` worker, so the control plane's liveness probe sees a process
 //! named bite-crawl. It writes what the real worker writes
 //! (`batches/*.jsonl`, `crawl-state.json`) and appends one line per run to
-//! `fake-crawl-calls`, so a test can count how often it started. The mode
+//! `fake-crawl-calls`, so a test can count how often it started, and its
+//! arguments, space-joined, one line per run, to `fake-crawl-args`. It
+//! honours `--skip-mirrors <list>` as the worker does: a mirror named there
+//! reads `excluded` from the start of the pass and is never synced. The mode
 //! needs three things to agree, so a stray variable in a shell cannot turn
 //! a test run into writes in a real data dir: `BITE_FAKE_CRAWL` (the
 //! behaviour), `BITE_FAKE_CRAWL_DIR` (the data dir to write in, never
@@ -283,6 +286,27 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     /// The worker's `fullCrawlHorizonDays`.
     const HORIZON_MS: u64 = 365 * DAY_MS;
     const MIRRORS: [&str; 5] = ["calendar", "reminders", "contacts", "notes", "messages"];
+
+    /// Whether `--skip-mirrors <list>` names `source`, as the worker reads
+    /// the list: comma-separated, spaces trimmed, case ignored.
+    fn skipped(source: &str) -> bool {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|arg| arg == "--skip-mirrors")
+            .and_then(|at| args.get(at + 1))
+            .is_some_and(|list| {
+                list.split(',')
+                    .any(|word| word.trim().eq_ignore_ascii_case(source))
+            })
+    }
+
+    /// A mirror left out of the pass, as the worker writes it.
+    fn excluded_entry() -> Value {
+        serde_json::json!({
+            "synced": false, "reason": "excluded", "at_ms": null,
+            "rows": null, "watermark_ms": null,
+        })
+    }
     /// The keys every write carries from the file unless it moves them.
     const CARRIED: [&str; 4] = [
         "mail_completed_at",
@@ -351,6 +375,10 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         let before = existing(data);
         let mut record = serde_json::json!({ "job_id": job });
         for source in MIRRORS {
+            if skipped(source) {
+                record[source] = excluded_entry();
+                continue;
+            }
             let watermark = before
                 .get("mirrors")
                 .and_then(|m| m.get(source))
@@ -370,6 +398,10 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     fn synced_mirrors(job: &str, start_ms: u64) -> Value {
         let mut record = serde_json::json!({ "job_id": job });
         for source in MIRRORS {
+            if skipped(source) {
+                record[source] = excluded_entry();
+                continue;
+            }
             record[source] = serde_json::json!({
                 "synced": true, "reason": null, "at_ms": now_ms(),
                 "rows": 0, "watermark_ms": start_ms,
@@ -416,6 +448,15 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         .expect("fake crawl: open fake-crawl-calls");
     writeln!(calls, "{pid} {mode}").expect("fake crawl: record the call");
     drop(calls);
+    let mut args_log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(data.join("fake-crawl-args"))
+        .expect("fake crawl: open fake-crawl-args");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    writeln!(args_log, "{}", args.join(" ")).expect("fake crawl: record the arguments");
+    drop(args_log);
 
     let job = format!("fake-{pid}");
     // The pass begins: `running`, every mirror pending.
