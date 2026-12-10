@@ -1,5 +1,275 @@
 # Release Notes
 
+## v0.6.0 - 2026-12-10
+
+This release makes bite index everything on its own. The indexer is a login item that ticks by the wall clock, keeps Mail, Calendar, Reminders, Contacts, Notes and Messages current, and reaches Mail's 365-day horizon by itself. `bite index status` says what is indexed and what is missing, with one hint for the first thing a person can fix; a crawl blocked by a missing permission is named, stops waiting and carries on once access is granted (`bite doctor --fix` asks as the indexer); and the indexer keeps going through crashes, sleep, a missing or outdated crawl worker, an index it cannot open and a crawl state it cannot read. Notes and Messages are indexed (Messages needs Full Disk Access for the indexer).
+
+### Commits
+- [`568c3fe`](https://github.com/Ktesio/bite-mcp/commit/568c3fe126cf4fdbb22ddc995ea6ea226645d6ec) fix(core): give write_private a per-call temp file
+- [`3df4876`](https://github.com/Ktesio/bite-mcp/commit/3df48766d971ad92276ff603beae6a5a2c6c7326) fix(core): derive write_private temp names from a monotonic counter, not the clock
+- [`bf30048`](https://github.com/Ktesio/bite-mcp/commit/bf30048b811f7fddb2ad859b0f1648378ee30cb1) Merge pull request #53 from Ktesio/fix/write-private-unique-tmp
+- [`359667b`](https://github.com/Ktesio/bite-mcp/commit/359667b19872d7aaba51a6e1aa458574a0007478) docs(changelog): fold v0.5.0 [Unreleased] entries, fence changelog conformance
+- [`4b18e7e`](https://github.com/Ktesio/bite-mcp/commit/4b18e7ed154fb91680b156193cd09cb13c7595dd) fix(core): fsync write_private's parent dir after the rename
+- [`affdbbc`](https://github.com/Ktesio/bite-mcp/commit/affdbbc53fd64d078ee0633cf1f0dd67f28315f8) Merge pull request #54 from Ktesio/docs/changelog-unreleased-fold
+- [`ccc3ab0`](https://github.com/Ktesio/bite-mcp/commit/ccc3ab0cead46118e9b47c0f5346d6a209ea17a5) Merge pull request #55 from Ktesio/fix/write-private-dir-fsync
+- [`942ceca`](https://github.com/Ktesio/bite-mcp/commit/942ceca6fee4e33fa69ec4b4842181ef6fa74fb3) ci: declare least-privilege workflow permissions in ci.yml
+- [`2c01a98`](https://github.com/Ktesio/bite-mcp/commit/2c01a98ac870e2b3681f4be8ad3615a634bd0336) chore(changelog): add --fold release-prep mode to check_changelog.py
+- [`84179c5`](https://github.com/Ktesio/bite-mcp/commit/84179c5d96f9ad8efbf884804dcf76b59dc73bf3) Merge pull request #56 from Ktesio/chore/ci-permissions
+- [`146d976`](https://github.com/Ktesio/bite-mcp/commit/146d97672102f4b6ff25137734ff61e50ed25460) Merge pull request #57 from Ktesio/chore/release-prep-fold
+- [`fbde75a`](https://github.com/Ktesio/bite-mcp/commit/fbde75a4108317f5ac70514fc058f48d23278438) test: self-test battery for the changelog fence
+- [`978133a`](https://github.com/Ktesio/bite-mcp/commit/978133ab98110df9f9b97f313fe3e282401cf630) docs(doctor): pin the --json skeleton in permissions.md with a fence test
+- [`d9ae3c0`](https://github.com/Ktesio/bite-mcp/commit/d9ae3c0732fc1c77f86efc7cf380f57c52a2eefe) fix(setup): harden semver prerelease pattern against catastrophic backtracking
+- [`a335ad9`](https://github.com/Ktesio/bite-mcp/commit/a335ad9e819239cedd8c6963b13881dbea8679fb) feat(mail): optional idempotency_key on mail_send
+- [`8444952`](https://github.com/Ktesio/bite-mcp/commit/844495219d4615d734252457495a72e7a60c89aa) chore: ignore __pycache__/ directories
+- [`6db92d0`](https://github.com/Ktesio/bite-mcp/commit/6db92d02b3f94804982f4d72b0c785f9a7ab8e6e) docs(changelog): note the semver pattern hardening under [Unreleased] Security
+- [`24ea746`](https://github.com/Ktesio/bite-mcp/commit/24ea746e006d4d94da8c1549715cb80ed2d755ab) chore(deps): bump tokio (#61)
+- [`b8a150a`](https://github.com/Ktesio/bite-mcp/commit/b8a150a46457fd5dbcd8bda126eb7be7dd4ba2a4) chore(ci): bump Swatinem/rust-cache (#60)
+- [`94f6153`](https://github.com/Ktesio/bite-mcp/commit/94f6153857df92e666076103c2a60b1a91d2611e) chore(deps): zstd-sys 2.1.2 + audit ignores for upstream-blocked zstd advisories
+- [`d9d138d`](https://github.com/Ktesio/bite-mcp/commit/d9d138d7b27cafd7124de756cd5577e62c98e2c5) Merge remote-tracking branch 'origin/main' into fix/semver-redos Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`e030cbc`](https://github.com/Ktesio/bite-mcp/commit/e030cbc33ffcc9813f75a680685a6ce78af5e7f3) Merge remote-tracking branch 'origin/main' into chore/gitignore-pycache Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`d4564a4`](https://github.com/Ktesio/bite-mcp/commit/d4564a46859ca18875588db2e96e33c2d03bf8a7) Merge remote-tracking branch 'origin/main' into feat/send-idempotency-keys Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`0fd976a`](https://github.com/Ktesio/bite-mcp/commit/0fd976a8236f7b39283d804e62b6a2e3e40b8171) Merge pull request #58 from Ktesio/test/changelog-fence-selftest
+- [`632a3d4`](https://github.com/Ktesio/bite-mcp/commit/632a3d461f767de3ed955af01174a21ebad0f0d2) Merge pull request #59 from Ktesio/docs/doctor-json-shape
+- [`7a8d276`](https://github.com/Ktesio/bite-mcp/commit/7a8d2760b87f72af191749fd7f5439794629cb8e) Merge remote-tracking branch 'origin/fix/zstd-advisories' into HEAD
+- [`b0c8259`](https://github.com/Ktesio/bite-mcp/commit/b0c82591ea61a68b3bf54d0656def4abbf4f223d) Merge remote-tracking branch 'origin/main' into HEAD Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`33e4fa7`](https://github.com/Ktesio/bite-mcp/commit/33e4fa7c1547c95d6142584fd74016834d23f0e6) Merge pull request #64 from Ktesio/fix/semver-redos
+- [`2c342c5`](https://github.com/Ktesio/bite-mcp/commit/2c342c5636fd90071ee60212206a062d8ed19e5c) ci: move macOS jobs to macos-15 ahead of the macos-14 image retirement
+- [`2e96b5f`](https://github.com/Ktesio/bite-mcp/commit/2e96b5f51c6a4a5b7f15eaec4e05746b9c594428) chore: adopt macos-15 runners so CI can run during the macos-14 brownout Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`bf95f69`](https://github.com/Ktesio/bite-mcp/commit/bf95f69e439986d2b44c5da568f85d47f19783ed) Merge pull request #65 from Ktesio/ci/macos-15-runners
+- [`5ffb840`](https://github.com/Ktesio/bite-mcp/commit/5ffb8405adc3373a10c4bf4548a165eec15c2ecf) Merge pull request #66 from Ktesio/chore/gitignore-pycache
+- [`860c772`](https://github.com/Ktesio/bite-mcp/commit/860c772dd6e6bb1fb5527a09050318fe48943dd9) ci: pin cargo-audit and cargo-deny in the audit lane
+- [`85071bd`](https://github.com/Ktesio/bite-mcp/commit/85071bddf214007754cbf27b6291aadb62717b56) Merge pull request #67 from Ktesio/ci/pin-audit-tools
+- [`de54804`](https://github.com/Ktesio/bite-mcp/commit/de54804b1a5286a0bac97324b22168491fa4bb49) docs: add configuration reference (config.toml keys, env hooks, precedence)
+- [`87f50c3`](https://github.com/Ktesio/bite-mcp/commit/87f50c3fa6530981d8eeff8102c011f33f0ef3eb) Merge remote-tracking branch 'origin/main' into feat/send-idempotency-keys
+- [`b3cc657`](https://github.com/Ktesio/bite-mcp/commit/b3cc6570794c1a6f39445f204846e8bfba46a75f) fix(mcp): clamp messages limit at the MCP boundary
+- [`a8260ad`](https://github.com/Ktesio/bite-mcp/commit/a8260adaf64cc7b6c8874356e02d13d9026bb0d1) Merge pull request #68 from Ktesio/docs/configuration-reference
+- [`7633d22`](https://github.com/Ktesio/bite-mcp/commit/7633d22a342eb56971ed01443fa67522fce83d29) Merge remote-tracking branch 'origin/main' into feat/send-idempotency-keys
+- [`20ff7c3`](https://github.com/Ktesio/bite-mcp/commit/20ff7c3ee48c912ff3596e5b3e1aba265e3b3e91) fix(cli): describe the nine app verbs in `bite --help`
+- [`8776528`](https://github.com/Ktesio/bite-mcp/commit/877652842b7efad919bcf5501882bb064ee21e10) test(cli): fence every subcommand's about
+- [`2de43a7`](https://github.com/Ktesio/bite-mcp/commit/2de43a7cd8834f1669183b3e41ab2725a54d6793) Merge pull request #72 from Ktesio/ktesio/bite-help-about-6e9820
+- [`cedfe05`](https://github.com/Ktesio/bite-mcp/commit/cedfe05428bcea910d1e68933537d83d9be97231) Merge pull request #70 from Ktesio/perf/cap-messages-limit
+- [`8a27cb9`](https://github.com/Ktesio/bite-mcp/commit/8a27cb9e123c86dabc331257ac3b6aa7702a4024) fix(mcp): clamp mail_messages_search limit on every path
+- [`0a3650f`](https://github.com/Ktesio/bite-mcp/commit/0a3650f077bc41958c5db902461b9bc87fdbaa14) Merge remote-tracking branch 'origin/main' into feat/send-idempotency-keys
+- [`9390d07`](https://github.com/Ktesio/bite-mcp/commit/9390d07a1e52419b8dbb90fcd57d2662cb2aaa99) chore(deps): bump lancedb
+- [`19a6bbe`](https://github.com/Ktesio/bite-mcp/commit/19a6bbed3c81309d3b5389e8c0ce5123e171c632) chore(deps): allow CDLA-Permissive-2.0 for webpki-root-certs
+- [`5308cdc`](https://github.com/Ktesio/bite-mcp/commit/5308cdccd7b0043a8cd0c3f7c7acdebf313a992c) fix(mcp): clamp max_scan and float-valued limits at the mail search boundary
+- [`537927a`](https://github.com/Ktesio/bite-mcp/commit/537927a6b5e91dc86a8914a69c88949bcf47c41f) fix(mail): close idempotency check-then-act race with atomic key reservation
+- [`7eda396`](https://github.com/Ktesio/bite-mcp/commit/7eda39641ca15e3d68d9f4446a0d5d0ec64db919) test(mail): pin settle/release invariants instead of impossible double-settle
+- [`8f792d6`](https://github.com/Ktesio/bite-mcp/commit/8f792d6406d05c009de193261dfd5dbbb8fd51b2) fix(mail): don't pin idempotency keys on spawn/handshake failures
+- [`ddb7b92`](https://github.com/Ktesio/bite-mcp/commit/ddb7b92f5eb75c250b84aa82741fc0859058ddd6) test(mail): spawn-failure key release + pipelined same-key single dispatch
+- [`dcd63fe`](https://github.com/Ktesio/bite-mcp/commit/dcd63fe7c0f6dfc0c3ab5c86fbaaa1ee4a7f520c) Merge pull request #74 from Ktesio/dependabot/cargo/lance-arrow-stack-7a6d150eb9
+- [`0279a86`](https://github.com/Ktesio/bite-mcp/commit/0279a8650b5e981a9428ad8b19a644feff81c973) fix(mcp): clamp JSON booleans like NSNumber bridging, floor maxScan in helper
+- [`86ba3e7`](https://github.com/Ktesio/bite-mcp/commit/86ba3e7098fdb5545de8010702b074bc1b13cecf) Merge branch 'main' into feat/send-idempotency-keys
+- [`512b082`](https://github.com/Ktesio/bite-mcp/commit/512b0821fbb579e825af2b283e09b3346c5d4c78) fix(mail): refuse idempotency keys reused with different arguments
+- [`bd6b2cd`](https://github.com/Ktesio/bite-mcp/commit/bd6b2cdebf8e67162c0e55726df5c1708fe631d8) Merge remote-tracking branch 'origin/main' into perf/cap-mail-search-limit Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`c15a596`](https://github.com/Ktesio/bite-mcp/commit/c15a59672b82640391df19cdef233e57dea21e08) fix(mail): bound idempotency fingerprints and pin the timeout arm
+- [`6b4b0c1`](https://github.com/Ktesio/bite-mcp/commit/6b4b0c1f9765795598f0dff2323bcf9055fcefb9) docs(protocol): document helper death & retry semantics
+- [`d43402e`](https://github.com/Ktesio/bite-mcp/commit/d43402ea5e3f7bbbc83852fba36e68606720674c) test(mail): make the post-timeout dispatch counter actually discriminate
+- [`2399506`](https://github.com/Ktesio/bite-mcp/commit/239950681284dab1a7957f8a2dea0de914a38316) docs(protocol): address review — error table matches retry semantics
+- [`646c36d`](https://github.com/Ktesio/bite-mcp/commit/646c36d9ec93fc9603e72ed6b2a000fb06d3063d) docs(protocol): cover spawn/handshake errors and hello-timeout in retry semantics
+- [`3e5438e`](https://github.com/Ktesio/bite-mcp/commit/3e5438e4ac53539c7266ad760f5e45f5e7b7fc03) docs(protocol): name the per-call response wait in the timeout row
+- [`116bffb`](https://github.com/Ktesio/bite-mcp/commit/116bffb0f0ed356f47ad5234a5d716938f710096) fix(ci): msrv lane tests the floor again; MSRV policy 1.91 -> 1.94
+- [`bd93612`](https://github.com/Ktesio/bite-mcp/commit/bd936126d32c1dafa283827287491f4cc1c641e4) fix(index): reclaim purged rows physically at any deletion ratio
+- [`2a4d363`](https://github.com/Ktesio/bite-mcp/commit/2a4d363bb6b7eb860d7d55ffea1be4aef789ef3a) fix(index): adapt purge reclamation to lancedb 0.41 API
+- [`516c2a7`](https://github.com/Ktesio/bite-mcp/commit/516c2a78c3f0edb7a8041619360a9d069e00b2e4) fix(index): satisfy field_reassign_with_default on compaction options
+- [`a100674`](https://github.com/Ktesio/bite-mcp/commit/a1006746d8831cfdb3fe8ba407991d5f9e7a2262) fix(msrv): member crates inherit workspace rust-version
+- [`bdd040f`](https://github.com/Ktesio/bite-mcp/commit/bdd040fba4dd1fd573e54ec728343da77473d8c4) fix(index): prune old versions so a purge reclaims the bytes on disk
+- [`c732575`](https://github.com/Ktesio/bite-mcp/commit/c732575edc8cfb75f918605466440b42a7a375d0) Merge pull request #69 from Ktesio/feat/send-idempotency-keys
+- [`e1d4887`](https://github.com/Ktesio/bite-mcp/commit/e1d488774181ecd0460d3d8213f02485b5e1c08c) Merge pull request #75 from Ktesio/docs/helper-death-retry-semantics
+- [`d90197f`](https://github.com/Ktesio/bite-mcp/commit/d90197fad3d93848c95f315bc93e065bd0f4070c) Merge remote-tracking branch 'origin/main' into HEAD
+- [`ac26d16`](https://github.com/Ktesio/bite-mcp/commit/ac26d16c656d72ae876f412436c6aadf7cefda8e) fix(index): address purge-reclamation review round 3
+- [`2bc0228`](https://github.com/Ktesio/bite-mcp/commit/2bc0228ca651e332d11c7211cb9cefb245eaa0bd) docs(changelog): note the published crates now declare MSRV 1.94
+- [`d2556da`](https://github.com/Ktesio/bite-mcp/commit/d2556dad37166db36a5e51310b51a59883a108a4) Merge current main into chore/msrv-1.94
+- [`6818bac`](https://github.com/Ktesio/bite-mcp/commit/6818bacfff1b19d03628911691d1375b91ba9b0c) Merge current main into fix/purge-physical-reclamation
+- [`2f4d163`](https://github.com/Ktesio/bite-mcp/commit/2f4d1630166541446243555005dc7d56a5c09710) Merge pull request #77 from Ktesio/chore/msrv-1.94
+- [`1cc53ef`](https://github.com/Ktesio/bite-mcp/commit/1cc53efeba213373458a883bbdc1693bdf035bf9) fix(index): address purge-reclamation review round 4
+- [`dd7d1bf`](https://github.com/Ktesio/bite-mcp/commit/dd7d1bf39f1e5434f3e345af0d5e34bf35e31517) fix(index): give ReclaimStep an explicit lifetime
+- [`d4af9f8`](https://github.com/Ktesio/bite-mcp/commit/d4af9f8e11cc93c04ccdebd8ca7569463265e1e3) chore(index): drop the unused lancedb remote feature
+- [`694371f`](https://github.com/Ktesio/bite-mcp/commit/694371f17b47f2aaffb5177bde4d8435614082df) chore(index): regenerate lockfile after dropping the remote feature
+- [`5e11dfe`](https://github.com/Ktesio/bite-mcp/commit/5e11dfe9ccfbf800a302c19561d4d0f9ac1b968d) chore(index): drop stale CDLA allow; correct the remote-drop changelog
+- [`80a8fa5`](https://github.com/Ktesio/bite-mcp/commit/80a8fa52c6642c3c72a54180eadabc92ff838c9b) fix(index): shared pruned-version retry for all read paths; narrow matcher
+- [`bf06183`](https://github.com/Ktesio/bite-mcp/commit/bf0618374785a57aa3a06f4e102010964c00dc89) docs(index): name what the remote feature actually pulled; changelog spacing
+- [`d7287cf`](https://github.com/Ktesio/bite-mcp/commit/d7287cfe082d941544ca7ab4b93ecd4388b310f1) fix(index): retry matcher covers all pruned table files; pin read-path wiring
+- [`527d873`](https://github.com/Ktesio/bite-mcp/commit/527d873dfb472d7c29cb0da265443ba44451bd29) Merge remote-tracking branch 'origin/main' into fix/purge-physical-reclamation Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`87f52ab`](https://github.com/Ktesio/bite-mcp/commit/87f52abdbe16dc158f866bef8a05e28f44158aa0) fix(index): satisfy -D warnings on the retry-seam test statics
+- [`d93f013`](https://github.com/Ktesio/bite-mcp/commit/d93f01382d535e51f3bef3b97c9fd34cd8befe6b) Merge pull request #73 from Ktesio/perf/cap-mail-search-limit
+- [`b8cd6ca`](https://github.com/Ktesio/bite-mcp/commit/b8cd6ca11952f10e1569b034f9e3a1615b23fa56) fix(index): gate the purge test helper behind cfg(test); with_index doc names all retrying read paths
+- [`56322c1`](https://github.com/Ktesio/bite-mcp/commit/56322c116328cb2fb9ff0d702377102ef1438f28) docs(index): correct the lancedb dep comment — reqwest 0.13 leaves with the remote feature
+- [`7fadf77`](https://github.com/Ktesio/bite-mcp/commit/7fadf779dc3da359b1a835aab76c6e4ce03efe26) docs(protocol): name the zero-threshold data-file compaction in the scoped-purge reclaim
+- [`3a083b4`](https://github.com/Ktesio/bite-mcp/commit/3a083b4946d3572b7932b18d910b749d2f8a6c3e) chore(deps): bump sha2 (#81)
+- [`51cb34c`](https://github.com/Ktesio/bite-mcp/commit/51cb34c8d38a6488e2ae5e62688ca6f7b340ecb5) chore(ci): bump softprops/action-gh-release (#80)
+- [`4c99aa5`](https://github.com/Ktesio/bite-mcp/commit/4c99aa56bec5d6b393e1671fcf864c642f7979fd) Merge pull request #78 from Ktesio/fix/purge-physical-reclamation
+- [`573cac6`](https://github.com/Ktesio/bite-mcp/commit/573cac633a34a1ac72341d94078fbbd907ce4b6c) Merge pull request #79 from Ktesio/chore/drop-lancedb-remote
+- [`2ac942f`](https://github.com/Ktesio/bite-mcp/commit/2ac942f31255659d7c41693576fc79fe06ecd528) fix(mcp): bound stdio request lines at 16 MiB
+- [`5c8b0cc`](https://github.com/Ktesio/bite-mcp/commit/5c8b0cc2fe9d6eac0d8a8416d8b0d220991b9b65) test(mcp-smoke): locate bite-fake-helper under Cargo 1.100's build-dir layout
+- [`213175c`](https://github.com/Ktesio/bite-mcp/commit/213175c5a099974b9bf50868f9b76b551448ffea) chore(deps): bump quinn-proto 0.11.19 / quinn-udp 0.5.16 for RustSec advisories
+- [`704d992`](https://github.com/Ktesio/bite-mcp/commit/704d992af1b8063a8e81906a174be6efd739e0e2) merge: pull in quinn audit bump (PR #84) so the audit lane runs green on this branch until #84 lands
+- [`199c0a5`](https://github.com/Ktesio/bite-mcp/commit/199c0a5db2b9dee09418c5f3938016c7cc1ec834) merge: pull in fake-helper locator fix (PR #83) and quinn audit bump (PR #84)
+- [`ef26922`](https://github.com/Ktesio/bite-mcp/commit/ef26922d5bb8ac94c1f5bd10d9311d1eda50c2f7) fix(mcp): release cap-grown line-buffer allocations; pin serve() loop end to end
+- [`c3bc2cd`](https://github.com/Ktesio/bite-mcp/commit/c3bc2cd4bbb346d14c0e8fb962efa37dbd12d447) Merge pull request #82 from Ktesio/fix/bound-stdio-request-lines
+- [`882aac0`](https://github.com/Ktesio/bite-mcp/commit/882aac0fb8840d69d2722bd85066987a77f85a48) docs(setup): document the 16 MiB stdio request-line cap for MCP clients
+- [`c4b80c1`](https://github.com/Ktesio/bite-mcp/commit/c4b80c162a33c4b26461389b86b65a99ee5f7e21) chore(deps): bump sha2 from 0.11.0 to 0.11.1 in the cargo-lockfile-only group (#85)
+- [`61244ec`](https://github.com/Ktesio/bite-mcp/commit/61244ecb6c723aced9b4314c180a154670d65700) fix(mcp): log the 16 MiB stdio rejection server-side
+- [`159696d`](https://github.com/Ktesio/bite-mcp/commit/159696d30eee7c2177a5bf84641a8ac5d9893992) docs(setup): name mail and note bodies as the largest request arguments
+- [`c92c180`](https://github.com/Ktesio/bite-mcp/commit/c92c180e54b50dd0fec3f728815eac14c1689db5) Merge pull request #86 from Ktesio/docs/stdio-request-cap
+- [`e6a1840`](https://github.com/Ktesio/bite-mcp/commit/e6a1840206d43fbce9058a5fc7e884173daf6055) fix(mcp): make the overlong-rejection stderr log best-effort
+- [`1e28048`](https://github.com/Ktesio/bite-mcp/commit/1e280482e95703b3c04853880203cdd0ee0e6985) feat(mcp): persist idempotency-key outcomes across restarts
+- [`4670a8a`](https://github.com/Ktesio/bite-mcp/commit/4670a8a20b92a61ef57d1aea43d8d0f05a624ddf) perf(mcp): cap the empty-index live-degrade window by timeout_secs
+- [`1916b7b`](https://github.com/Ktesio/bite-mcp/commit/1916b7b5c0106826dffe9484b822047f8146b8da) perf(index): serve the FTS gate's crawl-state read from a short TTL cache
+- [`542b0e8`](https://github.com/Ktesio/bite-mcp/commit/542b0e86bab976a312363f169892e63714133f98) Merge pull request #87 from Ktesio/fix/log-overlong-stdio
+- [`e1d85f3`](https://github.com/Ktesio/bite-mcp/commit/e1d85f39eade235cc54f2edaad30cea5b154eec4) Merge remote-tracking branch 'origin/main' into feat/durable-idempotency-ledger
+- [`ea8dc93`](https://github.com/Ktesio/bite-mcp/commit/ea8dc93914c0c5ee5064cc5860cd9c471c86ac75) fix(mcp): durable in-flight pins, cross-process ledger merge, live TTL
+- [`a3606a6`](https://github.com/Ktesio/bite-mcp/commit/a3606a60ffd451e027dbcda633d01ac180b53364) chore(deps): pin url 2.5.9 for RUSTSEC-2026-0592
+- [`751341a`](https://github.com/Ktesio/bite-mcp/commit/751341a138867ba392b1cf15c264b1929cbc0b1a) Merge branch 'chore/audit-url-2.5.9' into perf/live-degrade-timeout-cap
+- [`16f414b`](https://github.com/Ktesio/bite-mcp/commit/16f414b15c768175b4db366125481b27978816ef) fix(mcp): ownership-aware ledger merge, on-disk cap, in-server wipe reset
+- [`60eefb3`](https://github.com/Ktesio/bite-mcp/commit/60eefb3116b8411c0452e1e9730a050ab648b5db) Merge branch 'chore/audit-url-2.5.9' into feat/durable-idempotency-ledger
+- [`f05079f`](https://github.com/Ktesio/bite-mcp/commit/f05079fe5e065a7b5a2ba51d9c4f59dfc7ba032c) Merge pull request #90 from Ktesio/chore/audit-url-2.5.9
+- [`cc2b577`](https://github.com/Ktesio/bite-mcp/commit/cc2b5772038abf8871cbcfdff102f14d2c73028f) Merge pull request #89 from Ktesio/perf/live-degrade-timeout-cap
+- [`d777a59`](https://github.com/Ktesio/bite-mcp/commit/d777a59e470d6a619a21740ff2cf05b9ee067bda) Merge branch 'main' into feat/durable-idempotency-ledger
+- [`81f0269`](https://github.com/Ktesio/bite-mcp/commit/81f02693fb9a758ad81b5c7db5680c260761816c) fix(mcp): keep live claims through index_wipe and survive bad ledger reads
+- [`53aa5c7`](https://github.com/Ktesio/bite-mcp/commit/53aa5c7a428695800b6f2e0689fb8f40768be150) Merge remote-tracking branch 'origin/main' into perf/crawl-state-ttl-cache Co-Authored-By: Heronis <345158142+heronis-run@users.noreply.github.com>
+- [`1b58254`](https://github.com/Ktesio/bite-mcp/commit/1b58254fdec6d597e04896f6cdb858bc9eeea173) fix(idempotency): split bad-ledger reads; wipe persist replaces the file
+- [`5598908`](https://github.com/Ktesio/bite-mcp/commit/559890859eb9a537b120e8171bf4319bd1053a52) perf(index): address review — cache parsed state, seed on fold, monotonic-ish staleness
+- [`15345e6`](https://github.com/Ktesio/bite-mcp/commit/15345e67c3c71dd786c5af739998b6788ba3cff8) chore(deps): bump clap from 4.6.7 to 4.6.9 in the cargo-lockfile-only group (#91)
+- [`72fe06f`](https://github.com/Ktesio/bite-mcp/commit/72fe06f8a98489087836f16b480065c13bbcbe1f) fix(idempotency): silence refused-on-read persists; root-safe chmod tests
+- [`29290a3`](https://github.com/Ktesio/bite-mcp/commit/29290a3ace5b2687cbfa13551565329e34804101) test(index): tripwire pins the fold's cache seed and wipe's reset
+- [`9dd4355`](https://github.com/Ktesio/bite-mcp/commit/9dd4355981065c2f44359aaec1b5440a7d69c990) fix(core): sweep root-level crawl-state and ledger state files to 0600
+- [`0bff385`](https://github.com/Ktesio/bite-mcp/commit/0bff385f7ef3439b27fe956084a41a24c5e25844) test(idempotency): pin the best-effort callers' stderr notes by fd-2 capture
+- [`9558c04`](https://github.com/Ktesio/bite-mcp/commit/9558c045cbcbaf6f0ee3931fd967434a98e020cb) test(index): pin the fresh-text seed and the real wipe call site
+- [`89993fd`](https://github.com/Ktesio/bite-mcp/commit/89993fd67ab2931c55970104c685d83a5c6ff85f) Merge pull request #92 from Ktesio/perf/crawl-state-ttl-cache
+- [`486c6a3`](https://github.com/Ktesio/bite-mcp/commit/486c6a309864b4c4e3fdf5ca34201446e03361b3) test(idempotency): serialize fd-2 capture and stderr-note tests
+- [`0cea1ba`](https://github.com/Ktesio/bite-mcp/commit/0cea1ba8bc5d87d4712fee79f460bfebc20a141e) Merge pull request #88 from Ktesio/feat/durable-idempotency-ledger
+- [`1a2d04a`](https://github.com/Ktesio/bite-mcp/commit/1a2d04a122af73e58dc7e92b66abb6f428815752) docs(core): correct the crawl-state sweep rationale
+- [`30bfc56`](https://github.com/Ktesio/bite-mcp/commit/30bfc56e91a249195854353220237e20e3ec2e95) perf(index): gather dedup survivors in place instead of cloning them
+- [`e9e90e1`](https://github.com/Ktesio/bite-mcp/commit/e9e90e175784a480ee7e9d488d3aea83d31d54e2) fix(index): drive the dedup gather with enumerate so clippy on stable passes
+- [`1f2b687`](https://github.com/Ktesio/bite-mcp/commit/1f2b68726b53de66c463912bd110c590a41c1c35) test(index): name the gather test for what it asserts
+- [`5a8910c`](https://github.com/Ktesio/bite-mcp/commit/5a8910c31d345d6f7ded7cff08af36244393f6e4) fix(core): sweep fts-refresh.json too and write it 0600 from creation
+- [`786aa22`](https://github.com/Ktesio/bite-mcp/commit/786aa2284ccb81e5e69c7f4d5b0b9b476ec283a9) refactor(index): extract dedup_keep_last and pin survivor order
+- [`0d3cdb8`](https://github.com/Ktesio/bite-mcp/commit/0d3cdb88f08e797ea6b753ca5a263e2a4bcca9d7) test(index): make the swap-test comment match its two-slot input
+- [`8b072d1`](https://github.com/Ktesio/bite-mcp/commit/8b072d10979cf7a99481bb7c6f753ae09278b723) docs(core): the idempotency ledger already ships — reword the sweep note
+- [`11edbe6`](https://github.com/Ktesio/bite-mcp/commit/11edbe6056e054f996b576193139d1d3685057b9) Merge pull request #94 from Ktesio/perf/ingest-dedup-zero-copy
+- [`7a4e74d`](https://github.com/Ktesio/bite-mcp/commit/7a4e74d4fdb00eb3142e5dce012691068bb24f57) Merge pull request #93 from Ktesio/security/privacy-sweeper-root-files
+- [`3338a8a`](https://github.com/Ktesio/bite-mcp/commit/3338a8a6aa572ac466a669057830cb50ff8bc108) chore(bmad): untrack the render snapshot and ignore _bmad/render/
+- [`d5e1c65`](https://github.com/Ktesio/bite-mcp/commit/d5e1c658fd264a991dab78bb10bafd5f59d6c263) perf(index): stream staged-batch ingest instead of buffering the crawl
+- [`4eb0542`](https://github.com/Ktesio/bite-mcp/commit/4eb05423b7da7f7424c610a4b719b294310a8f7b) fix(index): skip malformed batch lines instead of quarantining the whole batch
+- [`992a0da`](https://github.com/Ktesio/bite-mcp/commit/992a0da0512adc06ecd34577903851cf9ee7a277) Merge pull request #96 from Ktesio/chore/untrack-bmad-render-snapshot
+- [`ba54226`](https://github.com/Ktesio/bite-mcp/commit/ba5422633e84fc8e6c49f52c3990b4e884093bf9) Merge pull request #97 from Ktesio/perf/ingest-staged-two-pass
+- [`179cd97`](https://github.com/Ktesio/bite-mcp/commit/179cd97caeed6e08953b68d75432cde28fdbf081) test(index): pin that a quarantined batch never supersedes an earlier key
+- [`cdc08cd`](https://github.com/Ktesio/bite-mcp/commit/cdc08cd1c43f7a79197df3094f5d75e8e122afb6) test(index): guard the staged-ingest memory bound
+- [`558981c`](https://github.com/Ktesio/bite-mcp/commit/558981cbb8680add4444d32301662caf96807a28) fix(index): record skipped malformed lines in index_status last_errors
+- [`c31b5da`](https://github.com/Ktesio/bite-mcp/commit/c31b5da5b3085ee48e24cb47688cecb11b04db00) chore(crates): inherit the repository link in bite-bridge, bite-core and bite-index
+- [`c00a0fd`](https://github.com/Ktesio/bite-mcp/commit/c00a0fd7a774df53382d027c4e456e4e1ae58d27) feat(cli): add 'bite index unforget' to lift one recorded purge scope
+- [`05bb1bf`](https://github.com/Ktesio/bite-mcp/commit/05bb1bfa2f40de65c3b5d92d5894ad0b0a3d850f) docs(cli): list unforget in the bite index command group summary
+- [`eba8d4f`](https://github.com/Ktesio/bite-mcp/commit/eba8d4fa22dc2b5a96574aa696dcc8ed5fc0a04f) Merge pull request #100 from Ktesio/test/staged-ingest-memory-guard
+- [`15c8087`](https://github.com/Ktesio/bite-mcp/commit/15c8087c3a7055325bd72988279960cb3573a6fc) test(index): snapshot the tombstone file before the unforget previews
+- [`d0a951f`](https://github.com/Ktesio/bite-mcp/commit/d0a951f8d89e18b04376cc626a26b8fc5bcfe6ea) fix(index): carry a running total in the skipped-malformed note
+- [`3315dea`](https://github.com/Ktesio/bite-mcp/commit/3315dea00c86812582ce803ae2c6a1406322265f) Merge pull request #101 from Ktesio/chore/crate-repository-link
+- [`542f984`](https://github.com/Ktesio/bite-mcp/commit/542f984a5bc524cb494b5751aacf7b7a51bbca46) fix(index): keep the writer lock across the staged ingest
+- [`c955f55`](https://github.com/Ktesio/bite-mcp/commit/c955f558f9d98265e0572f9d35165ef78b34508f) docs(index): recommend the unfiltered full rebuild after unforget
+- [`e60a813`](https://github.com/Ktesio/bite-mcp/commit/e60a8134985a628ffbdf5bc3db4ceb971b34329b) test(index): pin the writer guard's lifetime across ingest_staged
+- [`ecbec62`](https://github.com/Ktesio/bite-mcp/commit/ecbec62aa82c4590396bdf45b258048430ebc2fd) fix(index): name the wider purge scopes that still cover an unforgotten scope
+- [`aeabfb2`](https://github.com/Ktesio/bite-mcp/commit/aeabfb2a8e6445415fc8585efa9e7f4c7eb46f75) chore(deps): bump the cargo-lockfile-only group with 3 updates (#103)
+- [`f6109e7`](https://github.com/Ktesio/bite-mcp/commit/f6109e7d299c779d16b1e8dc3cec6d994f45d492) docs(index): the Busy forget error names an in-progress write, not another process
+- [`793de15`](https://github.com/Ktesio/bite-mcp/commit/793de15282fc40f3d2c0226d8fc6028f6aa0ad54) fix(index): name the narrower purge scopes that still skip part of an unforgotten scope
+- [`bf6eba9`](https://github.com/Ktesio/bite-mcp/commit/bf6eba9715826efe6a58175ba9b6310ef827ddb3) fix(index): the wipe Busy error names an in-progress write, not another process
+- [`b71f1d8`](https://github.com/Ktesio/bite-mcp/commit/b71f1d8c667aa2956e432c17c6de6bbd23ba59eb) fix(index): the forget lock error splits a busy lock from a lock-file I/O failure
+- [`3fb964e`](https://github.com/Ktesio/bite-mcp/commit/3fb964e9da6bd9f4de14e1eb1e40db7c2ff34af9) refactor(index): split the confirmed-unforget output into finish_unforget and pin its keys and notes
+- [`e0adf8b`](https://github.com/Ktesio/bite-mcp/commit/e0adf8bb36fb61102b0337d31227b4906ff44dd4) test(index): pin the forget lock error's Busy/Io split in forget_lock_error
+- [`cab9354`](https://github.com/Ktesio/bite-mcp/commit/cab9354da4c20a82a16de82405464f8ba33493b9) docs(index): the unforget lock-error comment no longer claims index_forget parity
+- [`1af47ca`](https://github.com/Ktesio/bite-mcp/commit/1af47ca910689ed997fae214ff2a3db28efcf0c9) refactor(index): move scope_arg beside unforget so #98 and #102 merge in either order
+- [`f244b16`](https://github.com/Ktesio/bite-mcp/commit/f244b169980a3b5a4982d670bc2655d911a2014c) Merge pull request #98 from Ktesio/fix/skip-malformed-batch-lines
+- [`9e3f4c7`](https://github.com/Ktesio/bite-mcp/commit/9e3f4c71cc3609f513a857883e1c67950ca5c68d) Merge pull request #102 from Ktesio/feat/index-unforget-scope
+- [`29c8646`](https://github.com/Ktesio/bite-mcp/commit/29c8646e5478b5dc9bd58a82fb6c460a86167c9b) fix(crawl): a --mailbox filtered crawl keeps the global mail watermark
+- [`2a55aea`](https://github.com/Ktesio/bite-mcp/commit/2a55aea1307748eb548d438cdc8221db4cd8dc21) chore(ktb): set up Ktesio Build for Claude Code
+- [`b3afd8b`](https://github.com/Ktesio/bite-mcp/commit/b3afd8b54756090bf8fbccac865b1cabeeebbe2a) Merge pull request #110 from Ktesio/chore/ktesio-build-setup
+- [`54c5f73`](https://github.com/Ktesio/bite-mcp/commit/54c5f73432c224a6d4f509ca82b423de8b0d3c57) chore(deps): bump sha2 from 0.11.2 to 0.11.3 in the cargo-lockfile-only group (#109)
+- [`af66337`](https://github.com/Ktesio/bite-mcp/commit/af66337ca68a8a120d01f7720694d50ffd4ce544) chore(ci): bump softprops/action-gh-release from 3.0.4 to 3.0.5 in the actions-patch-and-minor group (#108)
+- [`2946a1f`](https://github.com/Ktesio/bite-mcp/commit/2946a1fe667232971d29826d4b1081c405b40219) Merge branch 'main' into fix/filtered-crawl-keeps-mail-watermark
+- [`d41c263`](https://github.com/Ktesio/bite-mcp/commit/d41c2635d908e6182ccf70480d91ce553275a6e2) chore(deps): pin serde_json 1.0.157 (RUSTSEC-2026-0649, -0650)
+- [`cec4d48`](https://github.com/Ktesio/bite-mcp/commit/cec4d4851d852b0fd1582e1ae3b7df3b80b616bb) feat(daemon): add the tick decision for the resident indexer
+- [`9aebc21`](https://github.com/Ktesio/bite-mcp/commit/9aebc219b2fbe4f0c88c8e9389204bd67fd47f7f) fix(daemon): follow-up in daemon.rs: space crawl attempts, anchor the failure backoff
+- [`7f0d3ba`](https://github.com/Ktesio/bite-mcp/commit/7f0d3ba0cf8777809582c739628d2e22b5781ae8) docs(ktb): follow-up in ktesio.toml: say which CI jobs the verify lanes cover
+- [`23a5228`](https://github.com/Ktesio/bite-mcp/commit/23a52289d5b3ce7ae38c2dd19f802b1c33bc2a61) test(bridge): teach the fake helper to stand in for the crawl worker
+- [`f745642`](https://github.com/Ktesio/bite-mcp/commit/f745642812d913a606e48a8b0c33bef365284993) fix(daemon): follow-up in daemon.rs: a cancel skips the backoff, retries double
+- [`3f2783a`](https://github.com/Ktesio/bite-mcp/commit/3f2783a925be91a2ed970e51428532930a4c21e6) feat(daemon): the tick heartbeat, and indexer in bite index status
+- [`6dcf108`](https://github.com/Ktesio/bite-mcp/commit/6dcf108379dfc0376229f5ab1e6cda195238ad4a) fix(daemon): follow-up in daemon.rs: the alive probe reads the executable, and is cached
+- [`6c68621`](https://github.com/Ktesio/bite-mcp/commit/6c686210bf80d16bc8c8e8e8c2d69d2bf1558b45) feat(daemon): a stop flag for SIGTERM and SIGINT, and waits that look at it
+- [`a323d7f`](https://github.com/Ktesio/bite-mcp/commit/a323d7f07765ff9908f17f838f27f243923025f1) fix(daemon): follow-up in daemon.rs: a second signal ends a wedged daemon
+- [`7a29d87`](https://github.com/Ktesio/bite-mcp/commit/7a29d872314203194d003a9b9b876be19e79264a) feat(daemon): bite daemon run, the loop that keeps the index current
+- [`b803a45`](https://github.com/Ktesio/bite-mcp/commit/b803a458facefbad8bde839b256a86a50f1e2c0b) test(daemon): the tick end to end, against the real binary
+- [`d26eacb`](https://github.com/Ktesio/bite-mcp/commit/d26eacbfdd753dbf4ae4e5b336ba54056b1b357c) fix(daemon): follow-up in daemon.rs: collect finished crawls, survive a full disk
+- [`53f022c`](https://github.com/Ktesio/bite-mcp/commit/53f022cb9e991af0a859eaca66ff493b21ce64e7) docs(daemon): document bite daemon run, the indexer in status, and the liveness fixes
+- [`c1b9425`](https://github.com/Ktesio/bite-mcp/commit/c1b94252376011dbe1a302f029e04f3397d6da89) fix(daemon): follow-up from the slice review: a safer stand-in, a start that never was, and the edges
+- [`20c563f`](https://github.com/Ktesio/bite-mcp/commit/20c563ff20064c49863aa6911d6b5fa960442fca) fix(core): follow-up in fsops.rs: write_private creates its temporary exclusively
+- [`1551722`](https://github.com/Ktesio/bite-mcp/commit/15517228726682f9b49675abaa8a99f85399aefa) docs(ktesio): records for the daemon slice: a decision restated, nine confirmed
+- [`af69ec1`](https://github.com/Ktesio/bite-mcp/commit/af69ec1f91e27f7dcea725f8d9320509a35ee29c) docs(ktesio): a control and four lessons from the daemon slice
+- [`2119b87`](https://github.com/Ktesio/bite-mcp/commit/2119b873d13f7a5df4324d2fd58c6392e194d0ac) test(daemon): follow-up in daemon.rs: count the sleeps a wait asks for, not the clock
+- [`9d748cb`](https://github.com/Ktesio/bite-mcp/commit/9d748cbf28a51948a3a6c5a92c02b17029b3d120) Merge remote-tracking branch 'origin/main' into feat/indexer-tick
+- [`717b8aa`](https://github.com/Ktesio/bite-mcp/commit/717b8aae10e7e34dfdf8dcb40cbcb8e194c04e2a) test(daemon): follow-up in tests/daemon.rs: wait for the stand-in's record, not its file
+- [`603f2db`](https://github.com/Ktesio/bite-mcp/commit/603f2db6d1b4cacda08ebed499bd08fbb3f1d01f) chore(deps): serde_json 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650
+- [`15a8cf0`](https://github.com/Ktesio/bite-mcp/commit/15a8cf079bb8a409d84250d0b79dca1448b2bf9d) Merge pull request #112 from Ktesio/feat/indexer-tick
+- [`8f6f889`](https://github.com/Ktesio/bite-mcp/commit/8f6f88994ebd82a3f40dcbb8db905d3e5775ec4a) Merge pull request #111 from Ktesio/chore/serde-json-1.0.157
+- [`a5188dd`](https://github.com/Ktesio/bite-mcp/commit/a5188dd156250c38969597303e58221057756ba6) Merge branch 'main' into fix/filtered-crawl-keeps-mail-watermark
+- [`b1ef89d`](https://github.com/Ktesio/bite-mcp/commit/b1ef89d5c8519b1e35c6ed23c3a3eb6b7f138da4) Merge pull request #105 from Ktesio/fix/filtered-crawl-keeps-mail-watermark
+- [`c280fab`](https://github.com/Ktesio/bite-mcp/commit/c280fab1723b672fa755a897f54b81cb161df1a2) feat(login-item): the indexer as a login item that bite installs, shows and removes
+- [`790742b`](https://github.com/Ktesio/bite-mcp/commit/790742bcbfeb8a223467eaf543ab2bd4e415c2c1) test(login-item): install, uninstall and status against a recording stand-in for launchctl
+- [`dea5e9c`](https://github.com/Ktesio/bite-mcp/commit/dea5e9c051603238848aa0ea058684b9f318885f) feat(daemon): a daemon whose bite was replaced on disk steps aside at its next tick
+- [`327bc0b`](https://github.com/Ktesio/bite-mcp/commit/327bc0b95845bfaf556a671ed7ac510c853f6ccd) test(mcp): a Mail search starts no crawl while the indexer is on duty
+- [`4cf4e80`](https://github.com/Ktesio/bite-mcp/commit/4cf4e80e2a8dcac9acc18d820f7e2e4a18a2cef9) docs: the indexer as a login item, and the changelog
+- [`446f854`](https://github.com/Ktesio/bite-mcp/commit/446f8544168c71496d44273df7a8f5613ce2e19e) docs(ktesio): records for the login item slice
+- [`e529fec`](https://github.com/Ktesio/bite-mcp/commit/e529fec0da57db837ad624c9ceea41b818c7eb01) Merge remote-tracking branch 'origin/main' into feat/daemon-login-item
+- [`e8bedb8`](https://github.com/Ktesio/bite-mcp/commit/e8bedb80e30ff4260bc0a14b5a13b042f94f1116) docs(changelog): reference #114 in the login item entries
+- [`a596c66`](https://github.com/Ktesio/bite-mcp/commit/a596c66f3399f5dfc8bb3df6769ca976e532a7b7) fix(login-item): ask the volume about ownership only on macOS, where libc can answer
+- [`d0694e6`](https://github.com/Ktesio/bite-mcp/commit/d0694e6564d814bafed18e8d4f77bc6f3249b357) test(mcp): compile the crawl guard and the wait only on macOS
+- [`5d9aaf2`](https://github.com/Ktesio/bite-mcp/commit/5d9aaf2fa8cc4ca4a4a275a766673f1eb2a57f3f) fix(login-item): the volume question's macOS arm behind a cfg, and its flag and rule with it
+- [`6728bfa`](https://github.com/Ktesio/bite-mcp/commit/6728bfaffb7224397d1287017b35b1c594591890) docs(ktesio): two lessons from landing the login item slice
+- [`bd1b28d`](https://github.com/Ktesio/bite-mcp/commit/bd1b28db85e59337aae098c1faa034d3f08be41b) fix(index): two processes opening a fresh store together both succeed
+- [`ad9e461`](https://github.com/Ktesio/bite-mcp/commit/ad9e46138b75f3b3fa5169583ac73503bd50a03e) fix(index): two processes opening a fresh store together both succeed
+- [`de1a458`](https://github.com/Ktesio/bite-mcp/commit/de1a45837a7299a3044403a20c0404bac07981a9) Merge pull request #114 from Ktesio/feat/daemon-login-item
+- [`137189c`](https://github.com/Ktesio/bite-mcp/commit/137189cd743b6353fa691bff24ff64b3dd941e73) feat(index): the crawl worker records how each mirror's run ended
+- [`9404b73`](https://github.com/Ktesio/bite-mcp/commit/9404b734d6a08bade7dce4e74a7d96e85a23ea29) fix(index): follow-up on the mirror record from its review: a failed read is not a sync
+- [`c9fc31c`](https://github.com/Ktesio/bite-mcp/commit/c9fc31c498ccc3cbc25f3cf851e185cd206fac78) fix(index): follow-up on the mirror record, second round: a failed batch still fails the job
+- [`b485091`](https://github.com/Ktesio/bite-mcp/commit/b485091910612ad572c9413b9359c50869d1c79f) feat(index): bite index status reports the present, coverage, the indexer and a hint
+- [`9baa596`](https://github.com/Ktesio/bite-mcp/commit/9baa596c5e50f788356cef5e9867423f7a7bf2fa) feat(index): a daemon run by hand under a registered agent is named in daemon status, doctor and index status
+- [`3bc3466`](https://github.com/Ktesio/bite-mcp/commit/3bc34666ff3c5dcb06465966cf5ccf2684143f4b) docs(index): how to read bite index status, README and CHANGELOG
+- [`f347f6a`](https://github.com/Ktesio/bite-mcp/commit/f347f6a077201291a3ee415f70aefc61eacedc2f) fix(index): follow-up on the status from its review: no local path reaches a client, a daemon of unknown origin is not by hand
+- [`cbe2592`](https://github.com/Ktesio/bite-mcp/commit/cbe259249840df884c0da63d3c0750697efb9352) docs(privacy): what bite index status tells a caller, and what it never names
+- [`efb6c24`](https://github.com/Ktesio/bite-mcp/commit/efb6c2471fe1e0c03b0372a2752727788e695943) docs(ktesio): the decision the status review forced: no local path, mailbox or account in what the status prints
+- [`3ac001a`](https://github.com/Ktesio/bite-mcp/commit/3ac001a3994210c01aefb50f8498115af26f82bf) docs(changelog): reference #115 in the index status entries
+- [`8a0aa86`](https://github.com/Ktesio/bite-mcp/commit/8a0aa867395161aaf42363d04f15a6f701fbbf7a) Merge pull request #115 from Ktesio/feat/index-status
+- [`b5e1341`](https://github.com/Ktesio/bite-mcp/commit/b5e1341278d1229d3d62c1be9e1a53615c298a0c) chore(ktb): update the installed ktb skills from 0.0.24 to 0.0.27
+- [`ddb7d83`](https://github.com/Ktesio/bite-mcp/commit/ddb7d8322f229f2f46e51d1b55d8f968ef716088) feat(crawl): a crawl blocked by permissions names its reason and stops; the mirrors and the worker never ask
+- [`de44df2`](https://github.com/Ktesio/bite-mcp/commit/de44df2a0ead3aa80c504a270de0ad23cc80382f) feat(daemon): a blocked crawl waits for a person and is re-probed by its reason; a granted access lifts it at once
+- [`e7060f1`](https://github.com/Ktesio/bite-mcp/commit/e7060f1ee056d6065da52a18dad575f64821b5bc) fix(crawl): follow-up on the worker's access gate from its review: only a granted check lets a script run
+- [`c120553`](https://github.com/Ktesio/bite-mcp/commit/c120553360ecbc63ab7b539bd5dfb6cb9716e3ec) feat(doctor): bite doctor names a blocked crawl and exits 2; --fix opens the pane and has launchd run `bite daemon probe` as the indexer
+- [`7b86e04`](https://github.com/Ktesio/bite-mcp/commit/7b86e04d9ec90dcabc15c5028cafedea6755dbf0) fix(doctor): follow-up on the probe: it also asks for Calendar, Reminders and Contacts, as the indexer
+- [`3db2a59`](https://github.com/Ktesio/bite-mcp/commit/3db2a59426647eaca2f78bd4d70b75e9ef00a772) fix(probe): the verdict `bite daemon probe` prints carries the three mirror answers (left out of 7b86e04)
+- [`4d0b340`](https://github.com/Ktesio/bite-mcp/commit/4d0b340c3862a9f11a9e2c02d9f272efe85daef9) docs: what a blocked crawl is, what heals it, and what bite doctor --fix asks
+- [`cac6452`](https://github.com/Ktesio/bite-mcp/commit/cac6452b4c291591e8b8eb70028a6ae02d36d079) Merge pull request #116 from Ktesio/chore/ktb-0.0.27
+- [`34dd1ea`](https://github.com/Ktesio/bite-mcp/commit/34dd1ea62d3a0c821bd9447d1a639193ba235989) fix(permissions): follow-up on the slice review: a probe always removes its own job, a stamp from the future lifts nothing, the lazy path follows the block's hold
+- [`cfb4616`](https://github.com/Ktesio/bite-mcp/commit/cfb461692f404057d85d3e4a3bc0e3862380a84f) fix(probe): the probe's own end of the review round (left out of 34dd1ea)
+- [`9368461`](https://github.com/Ktesio/bite-mcp/commit/9368461a7341eaa7c65873b531d570f6d6d932af) docs(ktesio): two decisions that close what the permissions slice left open
+- [`ebb7e60`](https://github.com/Ktesio/bite-mcp/commit/ebb7e6021848fafe7aded5120afd20243cffe9df) Merge pull request #117 from Ktesio/feat/crawl-permissions
+- [`713f11e`](https://github.com/Ktesio/bite-mcp/commit/713f11ea84a33e1566e8af5383921147e9d63ac4) feat(crawl): a Notes mirror in the crawl worker, and a watermark for every mirror
+- [`1a1fb6d`](https://github.com/Ktesio/bite-mcp/commit/1a1fb6d0e383907d7f6233308d9ee9ddfe50f81d) feat(crawl): a Messages mirror in the crawl worker, read from chat.db
+- [`3abbe99`](https://github.com/Ktesio/bite-mcp/commit/3abbe992b3d5c26285a2823c6d88effa4e77ca77) docs(protocol): the Messages mirror and its reasons (left out of 1a1fb6d)
+- [`c1fe03c`](https://github.com/Ktesio/bite-mcp/commit/c1fe03c9ebbc24a2d530c2c2982ea6ab654b88b8) feat(index): Notes and Messages are counted, covered and found, with a hint per reason and a Full Disk Access fix
+- [`845c250`](https://github.com/Ktesio/bite-mcp/commit/845c250c23430a98b9d32387346f3a46ddadb8b8) fix(crawl): follow-up on the Notes and Messages mirrors from their reviews: a full rebuild reaches them, a timeout stops them, late rows are read
+- [`09ab518`](https://github.com/Ktesio/bite-mcp/commit/09ab5180b5a68dddf597b8246de674d3f2a3a4ad) docs: Notes and Messages are indexed, and what that asks of the person
+- [`677fecd`](https://github.com/Ktesio/bite-mcp/commit/677fecd2014322062ca54107073e1ac3a0828008) fix(doctor): follow-up on the Rust side of Notes and Messages: bite daemon status names the program that needs Full Disk Access
+- [`de90eba`](https://github.com/Ktesio/bite-mcp/commit/de90eba8169baecfa51bc4f40d230750aa9c3121) fix(login-item): AgentStatus carries `program` (left out of 677fecd)
+- [`125d698`](https://github.com/Ktesio/bite-mcp/commit/125d698bb08c55a780dd37ad0abf604fa67d16a7) feat(daemon): ticks keep to a wall-clock deadline, a clock step cannot hold a crawl for long, and a relaunched daemon resumes beside a live crawl
+- [`1bd135a`](https://github.com/Ktesio/bite-mcp/commit/1bd135a3352c8f2810310a6cd1e43196237672f1) feat(daemon): a tick installs the crawl worker before it starts a crawl, in a child it watches, and a failed install goes on the ladder
+- [`ae8901c`](https://github.com/Ktesio/bite-mcp/commit/ae8901ca8cca39ba0b5982e0a7400c594c5a7733) feat(index): an unopenable index store is moved aside and rebuilt, and an unreadable crawl state no longer stops the indexer for good
+- [`f172b6c`](https://github.com/Ktesio/bite-mcp/commit/f172b6c7550275d657b7caa29602bf2ca0ecaeb4) docs(configuration): the worker install and the rebuilt store (left out of 1bd135a and ae8901c)
+- [`6aa9798`](https://github.com/Ktesio/bite-mcp/commit/6aa97984593f17d01d5bff8da31c2fc7c1d237d3) feat(crawl): the Mail backfill resumes from a cursor and reaches the 365-day horizon on its own
+- [`a7cfe88`](https://github.com/Ktesio/bite-mcp/commit/a7cfe882244bafa290e2a69323aee273ace8d9f3) feat(index): a pending backfill starts crawls on its own and is reported, and a complete index stays complete through its next delta crawl
+- [`8ab4b6f`](https://github.com/Ktesio/bite-mcp/commit/8ab4b6fc8b8c4f6d69882b722871cefa3ac3af74) test(daemon): a 48-hour timeline of stalls, denials, crashes and wakes ends complete, with never more than one crawl alive
+- [`f523824`](https://github.com/Ktesio/bite-mcp/commit/f52382432a01d74a4114c616b2f4596548cd2a91) fix(resilience): follow-up on the slice review: a rebuild cannot half-happen or take a store that is merely busy, an install cannot be seen half-written, a backfill marks only what it walked
+- [`c0a09ac`](https://github.com/Ktesio/bite-mcp/commit/c0a09ac2ecec69162adb34f11a31052261814cc3) docs: what the indexer does through failures, and what it keeps aside
+- [`c455580`](https://github.com/Ktesio/bite-mcp/commit/c455580e090540575fc91df204417611e63c2728) Merge pull request #118 from Ktesio/feat/notes-messages-index
+- [`50fb655`](https://github.com/Ktesio/bite-mcp/commit/50fb655ab6c2e644eb6cdd776200ed5e5a3ff3be) Merge pull request #119 from Ktesio/feat/resilience
+
 ## v0.5.0 - 2026-10-22
 
 This release adds scoped, durable index purges (index_forget MCP tool and bite index forget CLI), an opt-in skip of the exact-total count scan, and safer helper-death replay semantics. It also enforces data-dir privacy at startup, resolves kill from absolute paths, dispatches requests concurrently, and updates dependencies including rustls-webpki for RUSTSEC-2026-0382.
