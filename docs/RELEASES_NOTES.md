@@ -1,5 +1,14 @@
 # Release Notes
 
+## v0.6.1 - 2026-12-10
+
+This release lifts the indexer's last two documented limits. A source can be left out of the index and of `coverage.complete` (`bite config set index-exclude notes,messages`), so someone who never opens Notes can reach `complete: true`; and a Mail backfill window skipped on three crawls in a row, with a mailbox walked and another not, is crossed and reported as a gap (`coverage.mail.backfill_gaps`), so one unreadable mailbox no longer keeps the 365-day backfill from finishing. The v0.6.0 notes below also list the commits they omitted.
+
+### Commits
+- [`189bfa3`](https://github.com/Ktesio/bite-mcp/commit/189bfa34afcb8e7254bdbaf12f15c4e8ae8dc54d) feat(crawl): a skipped backfill window is crossed after three crawls and recorded as a gap, and the worker can leave mirrors out
+- [`10631d9`](https://github.com/Ktesio/bite-mcp/commit/10631d97e3f75bf4f2e24da59a2d553e0342fa12) feat(index): a source can be left out of the index and of coverage.complete, and crossed backfill windows are reported
+- [`c82e7df`](https://github.com/Ktesio/bite-mcp/commit/c82e7df8d9187cc09400b80a0d363972b3047017) fix(index): follow-up on the exclusion and the retry cap from their review: a stalled Mail crosses nothing, a typo in config.toml cannot reopen a left-out source
+
 ## v0.6.0 - 2026-12-10
 
 This release makes bite index everything on its own. The indexer is a login item that ticks by the wall clock, keeps Mail, Calendar, Reminders, Contacts, Notes and Messages current, and reaches Mail's 365-day horizon by itself. `bite index status` says what is indexed and what is missing, with one hint for the first thing a person can fix; a crawl blocked by a missing permission is named, stops waiting and carries on once access is granted (`bite doctor --fix` asks as the indexer); and the indexer keeps going through crashes, sleep, a missing or outdated crawl worker, an index it cannot open and a crawl state it cannot read. Notes and Messages are indexed (Messages needs Full Disk Access for the indexer).
@@ -269,6 +278,11 @@ This release makes bite index everything on its own. The indexer is a login item
 - [`c0a09ac`](https://github.com/Ktesio/bite-mcp/commit/c0a09ac2ecec69162adb34f11a31052261814cc3) docs: what the indexer does through failures, and what it keeps aside
 - [`c455580`](https://github.com/Ktesio/bite-mcp/commit/c455580e090540575fc91df204417611e63c2728) Merge pull request #118 from Ktesio/feat/notes-messages-index
 - [`50fb655`](https://github.com/Ktesio/bite-mcp/commit/50fb655ab6c2e644eb6cdd776200ed5e5a3ff3be) Merge pull request #119 from Ktesio/feat/resilience
+- [`43fff33`](https://github.com/Ktesio/bite-mcp/commit/43fff3335248b4829f56fca4e0317f56bfa87811) chore(release): prepare v0.6.0
+- [`e8ba848`](https://github.com/Ktesio/bite-mcp/commit/e8ba848c60654f70da05b1642b5123d711cdd5e9) Merge remote-tracking branch 'origin/main' into chore/release-0.6.0
+- [`fd54703`](https://github.com/Ktesio/bite-mcp/commit/fd547031a9a05bc58ba37bc10b8dfba5b55fe8fc) Merge pull request #120 from Ktesio/chore/release-0.6.0
+- [`ab896cb`](https://github.com/Ktesio/bite-mcp/commit/ab896cb8368291d38b618b1537272e65539e5181) fix(index): a release build recognises a corrupt store, and a fresh store opened by many processes at once still opens
+- [`10296a6`](https://github.com/Ktesio/bite-mcp/commit/10296a602e750662f761af3ac29f00a60619ae0f) Merge pull request #121 from Ktesio/fix/corrupt-store-in-release
 
 ## v0.5.0 - 2026-10-22
 

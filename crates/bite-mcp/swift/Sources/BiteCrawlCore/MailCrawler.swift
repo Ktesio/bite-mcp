@@ -368,11 +368,14 @@ public enum MailCrawler {
     /// catch-up window completed, dec-0s3jhm) and `backfill` writes the
     /// backfill cursor; both are ignored for a bulk job and a crawl filtered
     /// to one mailbox (each covers a slice of the mail), and every write that
-    /// does not give them keeps what the file holds.
+    /// does not give them keeps what the file holds. `skips` (the retry cap's
+    /// count and the crossed windows, dec-pr2064) is written and kept the
+    /// same way.
     public static func writeState(jobID: String, state: String, processed: Int, found: Int,
                                   window: String?, failures: Int? = nil, skipped: Int? = nil,
                                   reason: String? = nil, probe: String? = nil,
-                                  watermarkMs: Int64? = nil, backfill: BackfillCursor? = nil) {
+                                  watermarkMs: Int64? = nil, backfill: BackfillCursor? = nil,
+                                  skips: BackfillSkips? = nil) {
         // once cancellation is armed ONLY the terminal cancelled state may
         // be written: heartbeats must not clobber it, and a post-cancel
         // failure write must not undo a user cancel (auto-respawn treats
@@ -445,6 +448,18 @@ public enum MailCrawler {
         let cursor = (coversAllMail ? backfill : nil) ?? existingBackfillCursor()
         if let edge = cursor.edgeMs { dict["backfill_edge_ms"] = edge }
         if cursor.edgeMs != nil || cursor.complete { dict["backfill_complete"] = cursor.complete }
+        // The retry cap (`backfill_skip_count`, `backfill_skip_edge_ms`,
+        // `backfill_gaps`, dec-pr2064): moved only with the cursor, by the
+        // crawl that moves it, and kept by every other write. A cleared
+        // count and an empty gap list are written as absent keys.
+        let skipState = (coversAllMail ? skips : nil) ?? existingBackfillSkips()
+        if skipState.count > 0, let skipEdge = skipState.edgeMs {
+            dict["backfill_skip_count"] = skipState.count
+            dict["backfill_skip_edge_ms"] = skipEdge
+        }
+        if !skipState.gaps.isEmpty {
+            dict["backfill_gaps"] = skipState.gaps.map { ["from_ms": $0.fromMs, "to_ms": $0.toMs] }
+        }
         // How the mirrors of the pass went (see MirrorLog): every write
         // carries the record, so it survives the heartbeats written while
         // the Mail walk runs and the terminal writes after it. A job that
@@ -528,6 +543,54 @@ public enum MailCrawler {
         }
     }
 
+    /// A backfill window crossed by the retry cap (dec-pr2064): the Mail of
+    /// the mailbox that could not be read in it is not indexed (the other
+    /// mailboxes of it were walked). Only its span: no mailbox or account
+    /// name.
+    public struct BackfillGap: Equatable {
+        public var fromMs: Int64
+        public var toMs: Int64
+        public init(fromMs: Int64, toMs: Int64) {
+            self.fromMs = fromMs
+            self.toMs = toMs
+        }
+    }
+
+    /// The retry cap's state in crawl-state.json (dec-pr2064), additive keys
+    /// kept beside the cursor: `backfill_skip_count` crawls in a row have
+    /// ended the backfill window at `backfill_skip_edge_ms` with a mailbox
+    /// skipped, and `backfill_gaps` lists the windows crossed for it, oldest
+    /// first, at most `maxGaps`.
+    public struct BackfillSkips: Equatable {
+        /// The most gaps kept: more than the backfill windows of the longest
+        /// plan (37: 10-day windows from a delta's bottom, two days below
+        /// now, down to the 365-day horizon), so a crossing never drops a
+        /// gap of the same pass. `MAX_BACKFILL_GAPS` in daemon.rs is the
+        /// reader's bound and a Rust fence test keeps the two equal.
+        public static let maxGaps = 40
+
+        public var count: Int
+        public var edgeMs: Int64?
+        public var gaps: [BackfillGap]
+        public init(count: Int = 0, edgeMs: Int64? = nil, gaps: [BackfillGap] = []) {
+            self.count = count
+            self.edgeMs = edgeMs
+            self.gaps = gaps
+        }
+
+        /// Append a crossed window, dropping the oldest past `maxGaps`.
+        mutating func appendGap(_ gap: BackfillGap) {
+            gaps.append(gap)
+            if gaps.count > Self.maxGaps { gaps.removeFirst(gaps.count - Self.maxGaps) }
+        }
+
+        /// Forget the count (a clean window, or a crossing).
+        mutating func clearCount() {
+            count = 0
+            edgeMs = nil
+        }
+    }
+
     static let dayMs: Int64 = 86_400_000
 
     public static func horizonMs(nowMs: Int64) -> Int64 {
@@ -554,6 +617,15 @@ public enum MailCrawler {
             return BackfillCursor(edgeMs: nowMs, complete: false)
         }
         guard existing.edgeMs != nil else { return BackfillCursor(edgeMs: nil, complete: true) }
+        return existing
+    }
+
+    /// The retry cap's state a crawl starts from: cleared whenever the
+    /// cursor starts over (`forceFull`, no usable watermark), since every
+    /// window, a crossed one included, is walked again; otherwise the file's.
+    public static func backfillSkipsStart(nowMs: Int64, lastCompletedAtMs: Int64?, forceFull: Bool,
+                                          existing: BackfillSkips) -> BackfillSkips {
+        guard !forceFull, usableWatermark(nowMs: nowMs, lastCompletedAtMs) != nil else { return BackfillSkips() }
         return existing
     }
 
@@ -621,17 +693,43 @@ public enum MailCrawler {
     /// was, and a skipped mailbox leaves the edge uncrossed, so the windows
     /// after it in this job (whose `toMs` lies below the edge) cannot move
     /// it either: the next crawl resumes at the skipped window.
+    ///
+    /// The retry cap (dec-pr2064): the backfill window AT the edge that ends
+    /// with a mailbox skipped counts one crawl in `skips` (once per crawl,
+    /// however many mailboxes were skipped in it); the count restarts at 1
+    /// when the edge is another one. At `skipCap` crawls in a row the window
+    /// is crossed: the edge moves as for a complete window, the window joins
+    /// `skips.gaps` and the count is cleared. A window that moves the edge
+    /// clean clears the count too. The catch-up window (delta, lead) is not
+    /// subject to the cap: its skipped mailbox keeps the watermark
+    /// (dec-js2tcd), and the next crawl's catch-up reaches it again.
+    ///
+    /// Only a window in which at least one mailbox was walked counts
+    /// (int-qb8863#ac1): a window where every mailbox was skipped is Mail
+    /// busy or down, not a mailbox it cannot read, so it neither counts nor
+    /// clears the count; it ends the crawl's backfill as any skipped window
+    /// does, the edge kept for the next crawl.
     public struct BackfillProgress {
+        /// Crawls in a row that end the window at one edge skipped before it
+        /// is crossed. `BACKFILL_SKIP_CAP` in daemon.rs is the same number,
+        /// kept equal by a Rust fence test.
+        public static let skipCap = 3
+
         public let nowMs: Int64
         public let horizonMs: Int64
         public private(set) var cursor: BackfillCursor
         /// Set once the catch-up window completed: the plan's `nowMs`.
         public private(set) var watermarkMs: Int64?
+        /// The retry cap's count and the crossed windows.
+        public private(set) var skips: BackfillSkips
+        /// The edge this crawl has already counted a skip at.
+        private var countedEdgeMs: Int64?
 
-        public init(nowMs: Int64, start: BackfillCursor) {
+        public init(nowMs: Int64, start: BackfillCursor, skips: BackfillSkips = BackfillSkips()) {
             self.nowMs = nowMs
             self.horizonMs = MailCrawler.horizonMs(nowMs: nowMs)
             self.cursor = start
+            self.skips = skips
         }
 
         /// Record how a window ended: `walked` target mailboxes walked to
@@ -639,11 +737,40 @@ public enum MailCrawler {
         /// complete only when at least one mailbox was walked and none was
         /// skipped: a crawl with no target at all (no mailbox listed, a
         /// `--mailbox` filter that matched none) covered nothing, so neither
-        /// the watermark nor the edge may move for it. True when either moved.
+        /// the watermark nor the edge may move for it. A skipped backfill
+        /// window at the edge goes to the retry cap, but only when at least
+        /// one of its mailboxes was walked: with every mailbox skipped Mail
+        /// stalled, and the window moves nothing, the count included
+        /// (int-qb8863#ac1). True when the watermark, the cursor or the
+        /// cap's state moved.
         @discardableResult
         public mutating func windowEnded(_ planned: PlannedWindow, walked: Int, skipped: Int) -> Bool {
-            guard walked > 0, skipped == 0 else { return false }
+            guard walked > 0 else { return false }
+            if skipped > 0 { return windowSkipped(planned) }
             return windowCompleted(planned)
+        }
+
+        /// A window ended with a mailbox skipped: only the backfill window
+        /// that would move the edge counts, once per crawl; at `skipCap` it
+        /// is crossed and recorded as a gap.
+        mutating func windowSkipped(_ planned: PlannedWindow) -> Bool {
+            guard planned.kind == "backfill", !cursor.complete, let edge = cursor.edgeMs,
+                  planned.window.toMs >= edge, planned.window.fromMs < edge,
+                  countedEdgeMs != edge else { return false }
+            countedEdgeMs = edge
+            if skips.edgeMs == edge {
+                skips.count += 1
+            } else {
+                skips.count = 1
+                skips.edgeMs = edge
+            }
+            if skips.count >= Self.skipCap {
+                skips.appendGap(BackfillGap(fromMs: planned.window.fromMs, toMs: planned.window.toMs))
+                // crossed as if complete: the edge moves and the count clears
+                _ = windowCompleted(planned)
+                skips.clearCount()
+            }
+            return true
         }
 
         /// Record a completed window; true when the watermark or the
@@ -661,6 +788,8 @@ public enum MailCrawler {
                 let complete = next <= horizonMs
                 if next != edge || complete {
                     cursor = BackfillCursor(edgeMs: next, complete: complete)
+                    // the window at the edge completed: its skip count is over
+                    skips.clearCount()
                     moved = true
                 }
             }
@@ -691,6 +820,39 @@ public enum MailCrawler {
         guard let raw = obj["backfill_edge_ms"] else { return BackfillCursor(edgeMs: nil, complete: false) }
         guard let edge = jsonNonNegativeInteger(raw) else { return BackfillCursor(edgeMs: nowMs, complete: false) }
         return BackfillCursor(edgeMs: edge, complete: jsonTrue(obj["backfill_complete"]))
+    }
+
+    /// The retry cap's state carried in crawl-state.json (additive keys,
+    /// dec-pr2064). An absent or unreadable file reads as none.
+    public static func existingBackfillSkips() -> BackfillSkips {
+        guard let data = try? Data(contentsOf: statePath()),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return BackfillSkips()
+        }
+        return backfillSkips(in: obj)
+    }
+
+    /// `existingBackfillSkips` over a parsed state object (pure). A count
+    /// is read only with a readable edge (both non-negative integers, the
+    /// count above 0), else as none; a gap only with both bounds readable
+    /// and in order, the newest `BackfillSkips.maxGaps` kept.
+    static func backfillSkips(in obj: [String: Any]) -> BackfillSkips {
+        var skips = BackfillSkips()
+        if let raw = obj["backfill_skip_count"], let count = jsonNonNegativeInteger(raw), count > 0,
+           let rawEdge = obj["backfill_skip_edge_ms"], let edge = jsonNonNegativeInteger(rawEdge) {
+            skips.count = Int(clamping: count)
+            skips.edgeMs = edge
+        }
+        if let list = obj["backfill_gaps"] as? [Any] {
+            for item in list {
+                guard let gap = item as? [String: Any],
+                      let rawFrom = gap["from_ms"], let from = jsonNonNegativeInteger(rawFrom),
+                      let rawTo = gap["to_ms"], let to = jsonNonNegativeInteger(rawTo),
+                      from <= to else { continue }
+                skips.appendGap(BackfillGap(fromMs: from, toMs: to))
+            }
+        }
+        return skips
     }
 
     /// A JSON number that is a non-negative integer that fits Int64, the
@@ -854,16 +1016,19 @@ public enum MailCrawler {
         CrawlState.shared.setWatermarkFromCatchUpOnly(true)
         let watermark = existingMailCompletedAtMs()
         let fileCursor = existingBackfillCursor(nowMs: nowMs)
+        let fileSkips = existingBackfillSkips()
         let plan = crawlPlan(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
                              windowDays: windowDays, backfillEdgeMs: fileCursor.edgeMs,
                              backfillComplete: fileCursor.complete)
         let progress = BackfillProgress(
             nowMs: nowMs,
             start: backfillStart(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
-                                 existing: fileCursor))
-        if progress.cursor != fileCursor {
+                                 existing: fileCursor),
+            skips: backfillSkipsStart(nowMs: nowMs, lastCompletedAtMs: watermark, forceFull: forceFull,
+                                      existing: fileSkips))
+        if progress.cursor != fileCursor || progress.skips != fileSkips {
             writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil,
-                       backfill: progress.cursor)
+                       backfill: progress.cursor, skips: progress.skips)
         }
         return (plan, progress)
     }
@@ -872,15 +1037,17 @@ public enum MailCrawler {
     /// `walked` of its target mailboxes were walked, `skipped` were skipped.
     /// A window with a skipped mailbox, or none walked, moves nothing: the
     /// catch-up's watermark stays where it was (the file's), and the edge
-    /// stays uncrossed for the next crawl. Writes the state when the
-    /// watermark or the cursor moved; true when it wrote.
+    /// stays uncrossed for the next crawl, until the retry cap crosses it
+    /// (dec-pr2064). Writes the state when the watermark, the cursor or the
+    /// cap's count moved; true when it wrote.
     @discardableResult
     static func windowEnded(_ planned: PlannedWindow, walked: Int, skipped: Int,
                             backfill: inout BackfillProgress, jobID: String,
                             processed: Int, found: Int, label: String) -> Bool {
         guard backfill.windowEnded(planned, walked: walked, skipped: skipped) else { return false }
         writeState(jobID: jobID, state: "running", processed: processed, found: found,
-                   window: label, watermarkMs: backfill.watermarkMs, backfill: backfill.cursor)
+                   window: label, watermarkMs: backfill.watermarkMs, backfill: backfill.cursor,
+                   skips: backfill.skips)
         return true
     }
 
@@ -910,7 +1077,7 @@ public enum MailCrawler {
         writeState(jobID: jobID, state: finalState, processed: processed, found: found, window: nil,
                    failures: counters.failures, skipped: counters.skipped,
                    watermarkMs: finalState == "done" ? backfill.watermarkMs : nil,
-                   backfill: backfill.cursor)
+                   backfill: backfill.cursor, skips: backfill.skips)
         return finalState
     }
 

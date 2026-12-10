@@ -85,8 +85,11 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                 println!("{}", bite_core::config::config_path().display());
                 Ok(0)
             }
+            // A config.toml that cannot be read says why, rather than
+            // printing the defaults it falls back to (int-qb8863#ac4).
             ConfigCmd::Get => finish(
-                serde_json::to_value(bite_core::config::Config::load()).unwrap_or(Value::Null),
+                serde_json::to_value(bite_core::config::Config::load_checked().map_err(cli_error)?)
+                    .unwrap_or(Value::Null),
             ),
             ConfigCmd::Set { key, value } => {
                 let mut cfg = bite_core::config::Config::load();
@@ -100,7 +103,14 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                             .map_err(|_| cli_error("timeout-secs must be a number"))?
                     }
                     "release-repo" | "release_repo" => cfg.release_repo = Some(value),
-                    _ => return Err(cli_error("unknown config key (default-calendar, default-mail-account, timeout-secs, release-repo)")),
+                    // A comma list of sources the indexer leaves out; an
+                    // empty value clears it (dec-ksw310).
+                    "index-exclude" | "index_exclude" => {
+                        let sources =
+                            bite_core::config::parse_exclusion(&value).map_err(cli_error)?;
+                        cfg.index_exclude = (!sources.is_empty()).then_some(sources);
+                    }
+                    _ => return Err(cli_error("unknown config key (default-calendar, default-mail-account, timeout-secs, release-repo, index-exclude)")),
                 }
                 cfg.save().map_err(|e| cli_error(e.to_string()))?;
                 println!("saved");

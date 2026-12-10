@@ -247,8 +247,11 @@ state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 (consecutive failed crawl jobs — drives respawn backoff), `skipped`
 (cumulative skipped mailboxes), `mail_completed_at` (the Mail watermark,
 ms), `backfill_edge_ms` and `backfill_complete` (the backfill cursor, see
-Coverage below), and on a `blocked` write only, `reason` and `probe`. The
-watermark and the cursor are written only by the crawl that moves them;
+Coverage below), `backfill_skip_count`, `backfill_skip_edge_ms` and
+`backfill_gaps` (the backfill's retry cap, see Coverage below; each absent
+while it has nothing to say), and on a `blocked` write only, `reason` and
+`probe`. The watermark, the cursor and the retry cap's keys are written
+only by the crawl that moves them;
 every other write (heartbeats, `failed`, `cancelled`, bulk jobs, a crawl
 filtered to one mailbox) keeps what the file holds. Within the worker each
 write reads the keys it keeps and replaces the file under one lock, so no
@@ -431,7 +434,22 @@ read that did not get through, which used to pass as an empty list; and
 job. Every other reason, `needs_permission`, `app_not_running` and
 `full_disk_access` included, leaves the job to finish `done` with the reason in the record. The state is written after every mirror, so the file says at once how
 it went. A pass that has not reached the mirrors (failed, cancelled, still
-waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
+waiting for Mail, or run with `--no-mirrors`) leaves them `pending`.
+
+A source the person left out of the index (`bite config set index-exclude`,
+which the indexer passes to the worker as `bite-crawl --crawl-worker
+--skip-mirrors <list>`, a comma list of `calendar`, `reminders`,
+`contacts`, `notes` and `messages`) is never run: nothing is read from it
+and nothing staged. Its entry is `excluded` from the start of the pass, and
+a mirror's run never replaces it: `{"synced": false, "reason": "excluded",
+"at_ms": null, "rows": null, "watermark_ms": null}` (and the `messages`
+entry's `cursor` null). The entry keeps nothing from before, so once the
+exclusion is lifted the next pass reads that source from the start, as a
+first pass does; rows already indexed stay until `bite index forget --app
+<name>`. A word in the list that names no mirror is said on the worker's
+stderr and ignored, and so is `mail` (Mail is the index and cannot be left
+out); neither fails the crawl, and an empty list runs all five.
+`excluded` is a `reason` token like the others. A bulk
 job runs no mirrors and carries the record it found untouched. The record
 is additive: a state file with no `mirrors` key was last written by a
 worker that predates the record, or by a bulk job before any crawl pass.
@@ -486,7 +504,8 @@ skeleton, every conditional key present:
       "oldest_ms": 1702164400000,
       "horizon_ms": 1702164400000,
       "backfill_edge_ms": 1702164400000,
-      "backfill_complete": true
+      "backfill_complete": true,
+      "backfill_gaps": 0
     },
     "calendar": { "rows": 812, "synced": true, "reason": null },
     "reminders": { "rows": 37, "synced": false, "reason": "needs_permission" },
@@ -542,12 +561,12 @@ client.
 | `crawl` | the present. No crawler alive: `alive` false and `state` `idle`, and nothing else. One alive: `alive` true, `state` (`running` or `waiting_mail`), `job_id`, `window`, `updated_at`, `age_ms`, `failures`, `processed` and `found`. Until a worker just started has written, the file still holds the last crawl's last word: that is not what is happening, so a state a live worker does not write reads as `running`, with every other field null. `window` is the worker's diagnostic label with anything that names a file read `<path>` and cut to 240 characters; a bulk job's is null, since it can name a mailbox and an account |
 | `last_crawl` | only when no crawler is alive and a crawl state file exists: what the dead crawl left, with `age_ms`. A file that cannot be read is `state` `unknown`, with every other field null; the daemon moves such a file aside once it has stayed unreadable for one crawl interval (15 minutes), and the next crawl is a full one. A never-crawled install has none. A `blocked` state adds `reason` (`needs_permission`, `mail_not_running`, or another word of the vocabulary) and `probe` (`<name>:<code>`, such as `mail_automation:-1743`), each only when it is a token (`[a-z_]{1,32}`, and `[a-z_]{1,32}:(-?[0-9]{1,6}\|none)`) and left out otherwise; no other state has either key |
 | `rebuilt` | only for 30 days after the indexer found a store it could not open and rebuilt it: `at_ms` (when), `age_ms`, and `kept`, the names of the stores moved aside that are still in the data dir (`index.lance.corrupt-<ms>`, newest first; file names, never paths). None is ever deleted: a person removes them once they are not needed. Absent otherwise |
-| `coverage` | each source, in the order mail, calendar, reminders, contacts, notes, messages: `rows`, `synced`, and `reason`, null only when synced. Mail also carries `watermark_ms` (the crawl state's `mail_completed_at`), `watermark_age_ms`, `newest_ms` and `oldest_ms` (its indexed span), `horizon_ms` (365 days back), `backfill_edge_ms` (the crawl state's backfill cursor: the oldest window edge the backfill has covered, null until a crawl wrote one) and `backfill_complete` (the backfill has reached the horizon; true too for a state with a watermark and no cursor at all, which a worker older than the cursor left, and false while there is no watermark). Mail is synced only when its watermark is within the refresh interval of now and `backfill_complete` is true |
-| `coverage.complete` | true when every source is synced: the Mail watermark within the refresh interval (15 minutes) of now and its backfill at the horizon, and every mirror synced. It stays true across the next delta pass: while a crawler is alive, the backfill is complete and the Mail watermark is under an hour old (four intervals), Mail counts as current and a mirror whose entry reads `pending` counts as synced when its `watermark_ms` (the start of the last pass in which it synced) is under an hour old. It turns false when a pass has been missed: no completed pass within the hour, or a mirror that did not sync in its last finished pass. Each source's own `synced` and `reason` still say the present (`crawling`, `pending`) |
+| `coverage` | each source, in the order mail, calendar, reminders, contacts, notes, messages: `rows`, `synced`, and `reason`, null only when synced. Mail also carries `watermark_ms` (the crawl state's `mail_completed_at`), `watermark_age_ms`, `newest_ms` and `oldest_ms` (its indexed span), `horizon_ms` (365 days back), `backfill_edge_ms` (the crawl state's backfill cursor: the oldest window edge the backfill has covered, null until a crawl wrote one) and `backfill_complete` (the backfill has reached the horizon; true too for a state with a watermark and no cursor at all, which a worker older than the cursor left, and false while there is no watermark) and `backfill_gaps` (always there, one integer: how many backfill windows the retry cap crossed because a mailbox could not be read, the crawl state's `backfill_gaps` spans counted, 0 when there are none; a gap does not keep Mail from being synced). Mail is synced only when its watermark is within the refresh interval of now and `backfill_complete` is true. A source the config leaves out (`bite config set index-exclude`; all five optional sources while config.toml is there and is not valid TOML) reads `{"rows": <rows still indexed>, "synced": false, "reason": "excluded"}`, whatever the last pass wrote for it: the config is the truth. A mirror entry that reads `excluded` while the config no longer leaves the source out was written before the setting was lifted and reads as no entry: `never_crawled`, or `pending` while a crawl is alive |
+| `coverage.complete` | true when every source is synced: the Mail watermark within the refresh interval (15 minutes) of now and its backfill at the horizon, and every mirror synced. A source the config leaves out is not counted either way, and backfill gaps do not hold it back. It stays true across the next delta pass: while a crawler is alive, the backfill is complete and the Mail watermark is under an hour old (four intervals), Mail counts as current and a mirror whose entry reads `pending` counts as synced when its `watermark_ms` (the start of the last pass in which it synced) is under an hour old. It turns false when a pass has been missed: no completed pass within the hour, or a mirror that did not sync in its last finished pass. Each source's own `synced` and `reason` still say the present (`crawling`, `pending`) |
 | `indexer` | always there, one shape. The heartbeat's fields, null until a tick wrote one: `last_tick_ms`, `age_ms`, `action`, `pid`, `version`, `crawl_started_ms`, `silent_failures`, `detail`. Beside them `installed` (a login item is registered), `alive` (the daemon that wrote the heartbeat is a live `bite daemon run`), `by_hand` (it is alive and launchd did not start it), `state` and `next` |
 | `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; the last tick could not do what it decided; or the crawl worker could not be installed, `detail.install` `failed`), or `backoff` (five crawls or more failed in a row). While the worker is being installed (`detail.install` `installing`) the state reads as the gates say, `idle` when a crawl is due: it is a wait, not a block |
 | `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, none may start until a person acts, or the crawl worker is being installed or could not be, which `detail.install` says). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. The watermark holds no crawl while the Mail backfill is pending (`coverage.mail.backfill_complete` false): its windows are walked one crawl after another, held by `spacing`, `own_start` or `backoff` like any other. A `blocked` crawl is probed again by a crawl start held by its reason instead of the interval: 2 minutes after the block for `mail_not_running`, 5 for `needs_permission`, 15 for any other reason or none, from the state's last word (`spacing`) and from the daemon's own start (`own_start`); the backoff and the watermark never hold it, and a probe stamp in `access-granted` at or after the block's last word makes it due now. The rules are the daemon's own, so the status and a tick cannot disagree |
-| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); the crawl worker cannot be installed (run `bite install-helper --force` and read its output; the indexer tries again by itself, waiting longer after each failure); a mirror was refused access or could not be read (`bite doctor --fix`); a mirror needs Full Disk Access (Messages), which nothing can ask for (add the `bite` that `bite daemon status` names under `program`, which the crawl worker runs under, in System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens); a mirror did not answer in time (`bite doctor --fix`); an app is not running (open it: bite never opens it, and the next pass reads it); the crawl state cannot be read (the indexer moves `crawl-state.json` aside by itself once it has stayed unreadable for 15 minutes, then crawls from scratch; if it is still there after that, the data dir is not writable: move it out of the data dir and run `bite index rebuild --full`); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; after every hint a person can act on, the index was rebuilt from scratch after it could not be opened, said until `coverage.complete` is true again (the old one is kept as `index.lance.corrupt-<ms>` in the data dir, by name and no path, safe to delete when it is not needed); the Mail backfill is still catching up (`coverage.mail.reason` `backfill_pending`: the index is catching up on older Mail by itself; if `backfill_edge_ms` has not moved for a day, a mailbox may be skipped every time: `last_errors` says which, and `bite doctor` is the next step); staged and quarantined batches |
+| `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); the crawl worker cannot be installed (run `bite install-helper --force` and read its output; the indexer tries again by itself, waiting longer after each failure); a mirror was refused access or could not be read (`bite doctor --fix`); a mirror needs Full Disk Access (Messages), which nothing can ask for (add the `bite` that `bite daemon status` names under `program`, which the crawl worker runs under, in System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens; or leave it out with `bite config set index-exclude messages`); a mirror did not answer in time (`bite doctor --fix`); an app is not running (open it: bite never opens it, and the next pass reads it; or leave it out with `bite config set index-exclude notes`). The two `index-exclude` commands name the sources the hint is about after those the config already leaves out, so running one keeps them; a source that is left out never gives a hint; the crawl state cannot be read (the indexer moves `crawl-state.json` aside by itself once it has stayed unreadable for 15 minutes, then crawls from scratch; if it is still there after that, the data dir is not writable: move it out of the data dir and run `bite index rebuild --full`); config.toml is there and is not valid TOML, so every optional source is left out (`config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and Messages are left out until it is fixed: run bite config get`, no path); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; after every hint a person can act on, the index was rebuilt from scratch after it could not be opened, said until `coverage.complete` is true again (the old one is kept as `index.lance.corrupt-<ms>` in the data dir, by name and no path, safe to delete when it is not needed); the Mail backfill is still catching up (`coverage.mail.reason` `backfill_pending`: the index is catching up on older Mail by itself; if `backfill_edge_ms` has not moved for a day, a mailbox may be skipped every time: `last_errors` says which, and `bite doctor` is the next step; while the retry cap counts at the edge, it adds on how many crawls in a row the oldest window left has ended with a mailbox skipped, and that at 3 it is crossed and recorded as a gap); staged and quarantined batches; last of all, backfill windows were crossed (`coverage.mail.backfill_gaps` above 0: `N windows of older Mail were crossed because a mailbox could not be read while they were crawled: that mail is not indexed; bite index rebuild --full tries them again`, in the singular for one, no mailbox, account or path named; `coverage.complete` stays true with gaps) |
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
 | `purge_scopes` | scopes `index_forget` recorded, so later crawls skip them; only when there are any |
@@ -564,7 +583,9 @@ interval and nothing is crawling), `mail_not_running` (Mail is closed: only
 Mail's own reason, from a blocked crawl; `app_not_running` is the same word
 for Notes), and a mirror's own outcome in the last
 pass: `needs_permission`, `timeout`, `read_failed`, `write_failed`,
-`app_not_running` and `full_disk_access`. A crawl
+`app_not_running` and `full_disk_access`; and `excluded` (the person left
+the source out with `bite config set index-exclude`: it is not read, and it
+does not count against `coverage.complete`). A crawl
 left `blocked` gives Mail the block's own reason, `needs_permission` or
 `mail_not_running` (`unknown` when the state names no token), unless its
 watermark is still fresh; the pass ended before the mirrors, so theirs read
@@ -664,7 +685,36 @@ the catch-up alone. A mailbox skipped in a window leaves that window's edge
 uncrossed (the windows after it in that crawl are walked but cannot move the
 edge), so the next crawl resumes at it; a window in which no mailbox was
 walked moves nothing either; a transport error fails the crawl with the edge
-where it was. A state with a watermark and no `backfill_edge_ms` key was
+where it was.
+
+A mailbox that is skipped every time would hold the edge for good, so a
+retry cap crosses it (dec-pr2064). The backfill window at the edge that
+ends with a mailbox skipped and at least one of its mailboxes walked counts
+one crawl, however many of its mailboxes were skipped. A window in which
+every mailbox was skipped (nothing walked) is Mail busy or down, not a
+mailbox it cannot read: it does not count, does not clear a running count,
+and ends the crawl's backfill like any skipped window, the edge kept for
+the next crawl. `backfill_skip_count` is how many crawls in a row have ended
+it so, at `backfill_skip_edge_ms`, the edge they were counted at (a skip at
+another edge starts the count again at 1). On the third such crawl the
+window is crossed as if complete: the edge moves past it, the count and its
+edge are cleared, and the window is appended to `backfill_gaps`, a list of
+`{"from_ms", "to_ms"}` spans, newest last, at most 40 (more than the 37
+backfill windows of the longest plan), with no mailbox or
+account name; `backfill_complete` then follows from the edge as for any
+window, so the backfill can finish. A gap means the Mail of the mailbox
+that could not be read in that span is not in the index (the other
+mailboxes of it were walked); `last_errors` and `bite doctor` say which
+mailbox was skipped while it is skipped, and `bite index rebuild --full`
+tries every crossed window again. A window that moves the edge clean clears the count,
+and a crawl that ends before reaching the window (failed, cancelled,
+blocked) counts nothing. The catch-up window (delta or lead) is not subject
+to the cap: a mailbox skipped there keeps the watermark, and the next
+crawl's catch-up reaches it again. The cap's keys move with the cursor,
+written by the crawl that moves them and copied back untouched by every
+other write; a reset of the cursor (`--full`, no watermark) clears the
+count and the gaps before its first window, since every window is walked
+again. A state with a watermark and no `backfill_edge_ms` key was
 left by a worker older than the cursor, whose watermark only a whole
 35-window plan could stamp; it reads as complete. A `backfill_edge_ms` key
 that is present but not a non-negative integer (null, a string, a negative

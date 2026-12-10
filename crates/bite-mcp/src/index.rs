@@ -1050,6 +1050,9 @@ pub fn status() -> Result<Value, BiteError> {
             .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
         let agent = crate::login_item::agent_status();
         let last_errors = LAST_INDEX_ERRORS.lock().unwrap().clone();
+        // Read from the file at every call, not the process's cache: a
+        // `bite mcp` server outlives a `bite config set` (dec-ksw310).
+        let exclusion = bite_core::config::excluded_sources();
         let mut out = status_json(StatusParts {
             stats: &stats,
             staged: staged_batches(),
@@ -1066,6 +1069,8 @@ pub fn status() -> Result<Value, BiteError> {
             ),
             uid: crate::login_item::euid(),
             rebuilt: rebuilt_now(),
+            excluded: &exclusion.sources,
+            config_unreadable: exclusion.unreadable,
             now_ms: now_ms(),
         });
         // Recorded purge scopes: an agent wondering why a container never
@@ -1123,6 +1128,13 @@ struct StatusParts<'a> {
     /// The last time the daemon rebuilt a store it could not open, when
     /// it ever did (`index-rebuilt.json`).
     rebuilt: Option<Rebuilt>,
+    /// The sources the config leaves out of the index (`index_exclude`,
+    /// as `excluded_sources` reads the config; dec-ksw310): all five when
+    /// `config_unreadable`.
+    excluded: &'a [String],
+    /// config.toml is there and cannot be read as TOML, so every optional
+    /// source is left out until it is fixed (int-qb8863#ac4).
+    config_unreadable: bool,
     now_ms: u64,
 }
 
@@ -1299,6 +1311,13 @@ fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Op
 /// reached the horizon; a mirror when its entry in the latest pass's
 /// `mirrors` record says so.
 ///
+/// A source the config leaves out (dec-ksw310) reads `excluded` with the
+/// rows it still holds, and counts neither way toward `complete`: the
+/// config is the truth, whatever the last pass wrote for it. An entry that
+/// reads `excluded` for a source the config no longer leaves out was
+/// written before the setting was lifted and holds nothing: it reads as no
+/// entry (`never_crawled`), or `pending` while a pass is alive to reach it.
+///
 /// `complete` alone is held across a delta pass (dec-5av4k8,
 /// int-gmrvvh#ac7): while `complete_pass_held` says a live crawl follows a
 /// complete pass, Mail counts as current, and a mirror that reads
@@ -1325,8 +1344,30 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
     let mut coverage = serde_json::Map::new();
     coverage.insert("mail".to_string(), mail);
     for source in &SOURCES[1..] {
+        if parts.excluded.iter().any(|excluded| excluded == source) {
+            coverage.insert(
+                source.to_string(),
+                json!({ "rows": rows(source), "synced": false, "reason": "excluded" }),
+            );
+            continue;
+        }
         let entry = record.and_then(|record| record.get(*source));
-        let reason = mirror_reason(entry, parts.alive, parts.now_ms);
+        let left_out = entry.is_some_and(|entry| {
+            entry.get("synced").and_then(Value::as_bool) != Some(true)
+                && entry.get("reason").and_then(Value::as_str) == Some("excluded")
+        });
+        let reason = if left_out {
+            Some(
+                if parts.alive {
+                    "pending"
+                } else {
+                    "never_crawled"
+                }
+                .to_string(),
+            )
+        } else {
+            mirror_reason(entry, parts.alive, parts.now_ms)
+        };
         complete &= match reason.as_deref() {
             None => true,
             Some("pending") if held => synced_before_this_pass(entry, parts.now_ms),
@@ -1393,7 +1434,12 @@ fn synced_before_this_pass(entry: Option<&Value>, now_ms: u64) -> bool {
 /// left (`backfill_pending`), and anything else `stale`. The cause comes
 /// before `never_crawled`: a first crawl waiting for Mail says so. The
 /// oldest and newest indexed time, the backfill's edge and the horizon are
-/// for the reader: whether the index reaches back that far.
+/// for the reader: whether the index reaches back that far. `backfill_gaps`
+/// is how many backfill windows the retry cap crossed with a mailbox that
+/// could not be read (dec-pr2064), 0 when none: a gap does not hold
+/// `synced` back, since the backfill did reach the horizon, and so
+/// `coverage.complete` stays true with gaps (int-qb8863#ac2); the hint says
+/// them last, after everything else.
 fn mail_coverage(
     stats: &bite_index::IndexStats,
     seen: &crate::daemon::Seen,
@@ -1436,6 +1482,7 @@ fn mail_coverage(
         "horizon_ms": now_ms.saturating_sub(MAIL_HORIZON_MS),
         "backfill_edge_ms": seen.backfill_edge_ms,
         "backfill_complete": seen.backfill_complete,
+        "backfill_gaps": seen.backfill_gaps.len(),
     })
 }
 
@@ -1678,8 +1725,9 @@ fn status_hint(
             "{} needs Full Disk Access, which nothing can ask for: add the `bite` that \
              `bite daemon status` names under `program` (the crawl worker runs under it) in \
              System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor \
-             --fix` opens",
-            no_disk_access.join(", ")
+             --fix` opens{}",
+            no_disk_access.join(", "),
+            leave_out(parts.excluded, &no_disk_access),
         ));
     }
     let timed_out = missing(&["timeout"]);
@@ -1698,8 +1746,10 @@ fn status_hint(
             ("they are", "them")
         };
         return Some(format!(
-            "open {}: {subject} not running, and bite never opens {it}; the next pass reads {it}",
+            "open {}: {subject} not running, and bite never opens {it}; the next pass reads \
+             {it}{}",
             closed.join(", "),
+            leave_out(parts.excluded, &closed),
         ));
     }
     // What the crawls ran into.
@@ -1712,6 +1762,16 @@ fn status_hint(
              --full`",
             crate::daemon::CRAWL_DUE_MS / 60_000
         ));
+    }
+    // config.toml cannot be read (int-qb8863#ac4): every optional source is
+    // left out until it is fixed, since what the person left out cannot be
+    // told. With the crawl state's own trouble: a file a person must mend.
+    if parts.config_unreadable {
+        return Some(
+            "config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and Messages \
+             are left out until it is fixed: run `bite config get`"
+                .to_string(),
+        );
     }
     let waiting_for_mail = out["crawl"]["state"] == "waiting_mail"
         || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
@@ -1810,13 +1870,24 @@ fn status_hint(
     // them one crawl after another by itself. A mailbox that fails on every
     // pass holds the edge where it is, which no rebuild helps with.
     if out["coverage"]["mail"]["reason"] == "backfill_pending" {
-        return Some(
-            "the index is catching up on older Mail by itself, up to 365 days back; if \
+        let mut hint = "the index is catching up on older Mail by itself, up to 365 days back; if \
              `coverage.mail.backfill_edge_ms` has not moved for a day, a mailbox may be skipped \
              every time: `last_errors` in `bite index status` says which, and `bite doctor` is \
              the next step"
-                .to_string(),
-        );
+            .to_string();
+        // The retry cap is counting at the edge (dec-pr2064): say how far,
+        // and what the cap does next.
+        if let Some((count, _)) = seen.backfill_skip.filter(|(count, edge)| {
+            *count < crate::daemon::BACKFILL_SKIP_CAP && Some(*edge) == seen.backfill_edge_ms
+        }) {
+            hint.push_str(&format!(
+                "; the oldest window left has ended with a mailbox skipped on {count} {} in a \
+                 row, and at {} it is crossed and recorded as a gap",
+                if count == 1 { "crawl" } else { "crawls" },
+                crate::daemon::BACKFILL_SKIP_CAP
+            ));
+        }
+        return Some(hint);
     }
     // What waits for the index.
     if parts.staged > 0 {
@@ -1845,7 +1916,52 @@ fn status_hint(
             parts.quarantined
         ));
     }
+    // Windows the retry cap crossed (dec-pr2064, int-qb8863#ac2): the
+    // backfill finished, and the older Mail of a mailbox that could not be
+    // read while they were crawled is not in the index. Last, after the
+    // batches: nothing here is a person's to fix but a fresh try, and by
+    // now the crawls that followed may be clean, so no list of errors is
+    // pointed to. No mailbox or account is named.
+    let gaps = seen.backfill_gaps.len();
+    if gaps > 0 {
+        let (windows, were, they, them) = if gaps == 1 {
+            ("window", "was", "it", "it")
+        } else {
+            ("windows", "were", "they", "them")
+        };
+        return Some(format!(
+            "{gaps} {windows} of older Mail {were} crossed because a mailbox could not be read \
+             while {they} {were} crawled: that mail is not indexed; `bite index rebuild --full` \
+             tries {them} again"
+        ));
+    }
     None
+}
+
+/// What a source's hint adds for the sources it names (dec-ksw310): the
+/// setting that leaves them out of the index, as one command that keeps
+/// what the config already leaves out. Empty when none of `apps` (app
+/// names, as `app_name` gives them) can be left out.
+fn leave_out(excluded: &[String], apps: &[&str]) -> String {
+    let named: Vec<&str> = SOURCES[1..]
+        .iter()
+        .copied()
+        .filter(|source| apps.contains(&app_name(source)))
+        .collect();
+    if named.is_empty() {
+        return String::new();
+    }
+    let mut list: Vec<&str> = excluded.iter().map(String::as_str).collect();
+    for source in &named {
+        if !list.contains(source) {
+            list.push(source);
+        }
+    }
+    let it = if named.len() == 1 { "it" } else { "them" };
+    format!(
+        "; or leave {it} out with `bite config set index-exclude {}`",
+        list.join(",")
+    )
 }
 
 // ── detached crawl process management ──
@@ -2155,6 +2271,13 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     {
         cmd.arg("--full");
     }
+    // The sources the person left out (dec-ksw310), read from the file at
+    // every spawn: the daemon outlives a `bite config set`, and the
+    // process's cached copy would keep the setting it started with. A
+    // config.toml that cannot be read leaves all five out.
+    if let Some(list) = skip_mirrors_arg(&bite_core::config::excluded_sources().sources) {
+        cmd.args(["--skip-mirrors", &list]);
+    }
     let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2194,6 +2317,13 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
         }
     }
     Ok(started)
+}
+
+/// The value of the worker's `--skip-mirrors`: the sources left out (as
+/// `excluded_sources` reads them), comma-joined in the order the config
+/// lists them, or None when none is (the flag is then not passed at all).
+fn skip_mirrors_arg(sources: &[String]) -> Option<String> {
+    (!sources.is_empty()).then(|| sources.join(","))
 }
 
 /// Hold `<data dir>/.spawn.lock` for as long as one spawn is under way.
@@ -4532,6 +4662,65 @@ mod tests {
         }
     }
 
+    /// int-qb8863#ac3: the worker is started with `--skip-mirrors` and the
+    /// sources the config leaves out, in the order the config lists them,
+    /// and without the flag when it leaves none out. `spawn_crawl` is the
+    /// one place that builds the worker's arguments (the daemon's tick and
+    /// a server's lazy start both go through it), and it reads the config
+    /// from the file at every spawn: a long-lived daemon has the process's
+    /// cached copy filled at its first tick, which would keep the setting
+    /// it started with. A tripwire on the source, as above.
+    #[test]
+    fn the_worker_is_started_with_the_excluded_sources_read_fresh_at_each_spawn() {
+        use bite_core::config::exclusion_from;
+        let arg = |text: Option<&str>| skip_mirrors_arg(&exclusion_from(text).sources);
+        assert_eq!(arg(None), None);
+        assert_eq!(arg(Some("")), None);
+        assert_eq!(arg(Some("index_exclude = []")), None);
+        assert_eq!(
+            arg(Some("index_exclude = [\"notes\", \"messages\"]")),
+            Some("notes,messages".to_string())
+        );
+        assert_eq!(
+            arg(Some("index_exclude = [\"messages\", \"notes\"]")),
+            Some("messages,notes".to_string())
+        );
+        // A hand-edited file: what names no source is not passed on.
+        assert_eq!(arg(Some("index_exclude = [\"mail\", \"x\"]")), None);
+        assert_eq!(
+            arg(Some("index_exclude = [\"Mail\", \"Contacts\"]")),
+            Some("contacts".to_string())
+        );
+        // A bad key elsewhere keeps the exclusion, a string is a list, and a
+        // file that is not TOML leaves every source out (fail closed).
+        assert_eq!(
+            arg(Some("timeout_secs = \"x\"\nindex_exclude = \"notes\"")),
+            Some("notes".to_string())
+        );
+        assert_eq!(
+            arg(Some("index_exclude = [\"notes\"")),
+            Some("calendar,reminders,contacts,notes,messages".to_string())
+        );
+
+        let src = include_str!("index.rs");
+        let start = src.find("fn spawn_crawl(").expect("spawn_crawl");
+        let rest = &src[start..];
+        let body = &rest[..rest.find("\n}\n").expect("the end of spawn_crawl")];
+        assert!(
+            body.contains("skip_mirrors_arg(&bite_core::config::excluded_sources().sources)"),
+            "spawn_crawl must read the exclusion from the file at every spawn"
+        );
+        assert!(
+            !body.contains("Config::cached()"),
+            "spawn_crawl must not read the process's cached config"
+        );
+        assert_eq!(
+            src.matches("\"--skip-mirrors\"").count(),
+            1,
+            "one place passes the flag"
+        );
+    }
+
     /// A caller that runs work recording failures without failing (the
     /// daemon's fold) reads the list before and after. On its own thread
     /// with a deadline: the first version locked the list twice.
@@ -5072,6 +5261,8 @@ mod tests {
             jobs: Value,
             access_granted_ms: Option<u64>,
             rebuilt: Option<Rebuilt>,
+            excluded: Vec<String>,
+            config_unreadable: bool,
         }
 
         impl Situation {
@@ -5089,6 +5280,8 @@ mod tests {
                     jobs: json!({ "jobs": [], "pending_batches": 0 }),
                     access_granted_ms: None,
                     rebuilt: None,
+                    excluded: Vec::new(),
+                    config_unreadable: false,
                 }
             }
 
@@ -5109,6 +5302,8 @@ mod tests {
                         access_granted_ms: self.access_granted_ms,
                         uid: 501,
                         rebuilt: self.rebuilt.clone(),
+                        excluded: &self.excluded,
+                        config_unreadable: self.config_unreadable,
                         now_ms: NOW,
                     }),
                     &self.purge_scopes,
@@ -5295,6 +5490,336 @@ mod tests {
             assert_eq!(s.status()["crawl"]["state"], "waiting_mail");
         }
 
+        /// A situation with nothing for a person to fix but what the test
+        /// sets: a launchd daemon alive and ticking, Mail current and its
+        /// backfill done, and Calendar, Reminders and Contacts synced in the
+        /// last pass. Notes and Messages have no entry: they never ran.
+        fn healthy(extra: Value) -> Situation {
+            let mut file = passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            );
+            for (key, value) in extra.as_object().expect("an object") {
+                file[key] = value.clone();
+            }
+            let mut s = Situation::new(Some(file));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            s
+        }
+
+        /// The entry the worker writes for a mirror it was told to leave out.
+        fn excluded_entry() -> Value {
+            json!({ "synced": false, "reason": "excluded", "at_ms": null, "rows": null, "watermark_ms": null })
+        }
+
+        /// int-qb8863#ac4: a source the config leaves out is listed in
+        /// `coverage` as `excluded`, with the rows it still holds, and never
+        /// counts against `coverage.complete`: Notes excluded and never run,
+        /// Messages excluded, and the index is complete. The config is the
+        /// truth both ways: an excluded source reads `excluded` whatever its
+        /// entry says, and an entry that reads `excluded` for a source the
+        /// config no longer leaves out reads as no entry.
+        #[test]
+        fn an_excluded_source_reads_excluded_and_never_counts_against_complete() {
+            let excluded = |sources: &[&str]| -> Vec<String> {
+                sources.iter().map(|s| s.to_string()).collect()
+            };
+            // Nothing left out: Notes and Messages never ran, so not complete.
+            let mut s = healthy(json!({}));
+            let v = s.status();
+            assert_eq!(v["coverage"]["complete"], false, "{v}");
+            assert_eq!(v["coverage"]["notes"]["reason"], "never_crawled");
+
+            // Both left out: complete, each listed as excluded with its rows.
+            s.excluded = excluded(&["notes", "messages"]);
+            s.stats = stats(&[("mail", 12), ("notes", 291)]);
+            let v = s.status();
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert_eq!(
+                v["coverage"]["notes"],
+                json!({ "rows": 291, "synced": false, "reason": "excluded" }),
+                "rows indexed before stay, and are shown"
+            );
+            assert_eq!(
+                v["coverage"]["messages"],
+                json!({ "rows": 0, "synced": false, "reason": "excluded" })
+            );
+            assert_eq!(v["coverage"]["calendar"]["synced"], true);
+            assert!(v.get("hint").is_none(), "nothing to fix: {v}");
+
+            // Only Notes left out: Messages, never run, still holds it back.
+            s.excluded = excluded(&["notes"]);
+            let v = s.status();
+            assert_eq!(v["coverage"]["complete"], false, "{v}");
+            assert_eq!(v["coverage"]["notes"]["reason"], "excluded");
+            assert_eq!(v["coverage"]["messages"]["reason"], "never_crawled");
+
+            // The config is the truth: an excluded source reads `excluded`
+            // whatever the last pass wrote for it (an entry from before the
+            // setting, synced or not), and gives no hint.
+            for notes in [
+                entry(true, None),
+                entry(false, Some("app_not_running")),
+                entry(false, Some("needs_permission")),
+                excluded_entry(),
+            ] {
+                let mut s = healthy(json!({}));
+                s.file.as_mut().unwrap()["mirrors"]["notes"] = notes.clone();
+                s.file.as_mut().unwrap()["mirrors"]["messages"] =
+                    entry(false, Some("full_disk_access"));
+                s.excluded = excluded(&["notes", "messages"]);
+                let v = s.status();
+                assert_eq!(v["coverage"]["notes"]["reason"], "excluded", "{notes}");
+                assert_eq!(v["coverage"]["messages"]["reason"], "excluded", "{notes}");
+                assert_eq!(v["coverage"]["complete"], true, "{notes}: {v}");
+                assert!(
+                    v.get("hint").is_none(),
+                    "an excluded source gives no hint: {v}"
+                );
+            }
+
+            // The config no longer leaves Messages out, and its entry still
+            // reads `excluded` from a pass before: no entry, never crawled,
+            // or pending while a crawl is alive; never complete.
+            let mut s = healthy(json!({}));
+            s.file.as_mut().unwrap()["mirrors"]["notes"] = entry(true, None);
+            s.file.as_mut().unwrap()["mirrors"]["messages"] = excluded_entry();
+            let v = s.status();
+            assert_eq!(
+                v["coverage"]["messages"],
+                json!({ "rows": 0, "synced": false, "reason": "never_crawled" })
+            );
+            assert_eq!(v["coverage"]["complete"], false, "{v}");
+            s.alive = true;
+            let v = s.status();
+            assert_eq!(v["coverage"]["messages"]["reason"], "pending");
+            assert_eq!(
+                v["coverage"]["complete"], false,
+                "a held pass does not count an entry that never synced: {v}"
+            );
+        }
+
+        /// int-qb8863#ac4: the hints for a closed Notes and for Messages
+        /// without Full Disk Access name the setting that leaves the source
+        /// out, as one command that keeps what the config already leaves
+        /// out; dec-0z2t2q's order is unchanged.
+        #[test]
+        fn the_notes_and_messages_hints_name_the_setting_that_leaves_them_out() {
+            let mut s = healthy(json!({}));
+            s.file.as_mut().unwrap()["mirrors"]["notes"] = entry(false, Some("app_not_running"));
+            s.file.as_mut().unwrap()["mirrors"]["messages"] = entry(true, None);
+            assert_eq!(
+                s.hint(),
+                "open Notes: it is not running, and bite never opens it; the next pass reads it; \
+                 or leave it out with `bite config set index-exclude notes`"
+            );
+            s.file.as_mut().unwrap()["mirrors"]["notes"] = entry(true, None);
+            s.file.as_mut().unwrap()["mirrors"]["messages"] =
+                entry(false, Some("full_disk_access"));
+            assert!(
+                s.hint()
+                    .ends_with("; or leave it out with `bite config set index-exclude messages`"),
+                "{}",
+                s.hint()
+            );
+            // Notes already left out: the command keeps it.
+            s.excluded = vec!["notes".to_string()];
+            assert!(
+                s.hint()
+                    .ends_with("`bite config set index-exclude notes,messages`"),
+                "{}",
+                s.hint()
+            );
+            // A hint about a source that cannot be left out names no setting,
+            // and the order holds: a permission comes before Full Disk Access.
+            s.file.as_mut().unwrap()["mirrors"]["reminders"] =
+                entry(false, Some("needs_permission"));
+            assert!(
+                s.hint().starts_with("Reminders did not sync"),
+                "{}",
+                s.hint()
+            );
+            assert!(!s.hint().contains("index-exclude"), "{}", s.hint());
+        }
+
+        /// int-qb8863#ac4: a config.toml that cannot be read leaves every
+        /// optional source out (fail closed), and the hint says so, naming
+        /// no path; it comes with the crawl state's own trouble in
+        /// dec-0z2t2q's order: after a permission (none can show here, as
+        /// every source reads excluded) and before Mail not answering.
+        #[test]
+        fn an_unreadable_config_leaves_every_source_out_and_says_so() {
+            let want = "config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and \
+                        Messages are left out until it is fixed: run `bite config get`";
+            let mut s = healthy(json!({}));
+            s.excluded = bite_core::config::EXCLUDABLE_SOURCES
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            s.config_unreadable = true;
+            // what the last pass wrote does not matter: every source is out
+            s.file.as_mut().unwrap()["mirrors"]["notes"] = entry(false, Some("app_not_running"));
+            let v = s.status();
+            for source in &SOURCES[1..] {
+                assert_eq!(
+                    v["coverage"][*source]["reason"], "excluded",
+                    "{source}: {v}"
+                );
+            }
+            assert_eq!(v["hint"], want);
+            assert!(!want.contains('/'), "no path");
+
+            // the crawl state's own trouble comes first
+            let mut first = healthy(json!({}));
+            first.file = Some(json!({ "state": "unknown" }));
+            first.config_unreadable = true;
+            first.excluded = s.excluded.clone();
+            assert!(
+                first.hint().starts_with("the crawl state cannot be read"),
+                "{}",
+                first.hint()
+            );
+            // and it comes before Mail not answering, a failed crawl, and
+            // the batches
+            s.staged = 3;
+            s.file.as_mut().unwrap()["state"] = json!("waiting_mail");
+            assert_eq!(s.hint(), want);
+            s.file.as_mut().unwrap()["state"] = json!("failed");
+            assert_eq!(s.hint(), want);
+            s.config_unreadable = false;
+            assert!(
+                s.hint().starts_with("the last crawl failed"),
+                "{}",
+                s.hint()
+            );
+        }
+
+        /// int-qb8863#ac2: `coverage.mail.backfill_gaps` counts the windows
+        /// the retry cap crossed (always there, 0 when none); while any
+        /// exist a hint says how many and that `bite index rebuild --full`
+        /// tries them again, naming no mailbox and pointing at no error list
+        /// (the crawls after the crossing may be clean); `coverage.complete`
+        /// stays true with gaps. A count mid-way at the edge leaves the
+        /// backfill `backfill_pending`, as before.
+        #[test]
+        fn backfill_gaps_are_counted_in_coverage_and_said_in_a_hint() {
+            let horizon = NOW - MINUTE - MAIL_HORIZON_MS;
+            let gaps = |n: u64| -> Value {
+                json!((0..n)
+                    .map(|i| json!({ "from_ms": horizon + i * 10 * DAY, "to_ms": horizon + (i + 1) * 10 * DAY }))
+                    .collect::<Vec<_>>())
+            };
+            let all_synced = |s: &mut Situation| {
+                let mirrors = &mut s.file.as_mut().unwrap()["mirrors"];
+                mirrors["notes"] = entry(true, None);
+                mirrors["messages"] = entry(true, None);
+            };
+            // None: 0, no hint, complete.
+            let mut s = healthy(json!({ "backfill_edge_ms": horizon, "backfill_complete": true }));
+            all_synced(&mut s);
+            let v = s.status();
+            assert_eq!(v["coverage"]["mail"]["backfill_gaps"], 0);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+
+            for (n, want) in [
+                (
+                    1,
+                    "1 window of older Mail was crossed because a mailbox could not be read \
+                     while it was crawled: that mail is not indexed; `bite index rebuild --full` \
+                     tries it again",
+                ),
+                (
+                    3,
+                    "3 windows of older Mail were crossed because a mailbox could not be read \
+                     while they were crawled: that mail is not indexed; `bite index rebuild \
+                     --full` tries them again",
+                ),
+            ] {
+                let mut s = healthy(json!({
+                    "backfill_edge_ms": horizon,
+                    "backfill_complete": true,
+                    "backfill_gaps": gaps(n),
+                }));
+                all_synced(&mut s);
+                let v = s.status();
+                assert_eq!(v["coverage"]["mail"]["backfill_gaps"], n, "{v}");
+                assert_eq!(v["coverage"]["mail"]["synced"], true, "{v}");
+                assert_eq!(
+                    v["coverage"]["complete"], true,
+                    "gaps keep it complete: {v}"
+                );
+                assert_eq!(v["hint"], want);
+                assert!(!want.contains("last_errors"), "{want}");
+
+                // Last in dec-0z2t2q's order: staged and quarantined
+                // batches come first, and the gaps once they are gone.
+                s.staged = 2;
+                assert_eq!(
+                    s.hint(),
+                    "2 staged batches go into the index at the indexer's next tick"
+                );
+                s.staged = 0;
+                s.quarantined = 1;
+                assert_eq!(
+                    s.hint(),
+                    "1 quarantined batches need inspection (batches/quarantine/)"
+                );
+                s.quarantined = 0;
+                assert_eq!(s.hint(), want);
+
+                // After every actionable hint: a permission comes first.
+                s.file.as_mut().unwrap()["mirrors"]["reminders"] =
+                    entry(false, Some("needs_permission"));
+                assert!(
+                    s.hint().starts_with("Reminders did not sync"),
+                    "{}",
+                    s.hint()
+                );
+            }
+
+            // A pending backfill with the cap counting at the edge reads
+            // `backfill_pending`, and its hint comes first and says the count.
+            let edge = NOW - 100 * DAY;
+            for (count, words) in [(1, "on 1 crawl in a row"), (2, "on 2 crawls in a row")] {
+                let mut s = healthy(json!({
+                    "backfill_edge_ms": edge,
+                    "backfill_complete": false,
+                    "backfill_skip_count": count,
+                    "backfill_skip_edge_ms": edge,
+                    "backfill_gaps": gaps(1),
+                }));
+                all_synced(&mut s);
+                let v = s.status();
+                assert_eq!(v["coverage"]["mail"]["reason"], "backfill_pending", "{v}");
+                assert_eq!(v["coverage"]["complete"], false);
+                let hint = s.hint();
+                assert!(
+                    hint.starts_with("the index is catching up on older Mail"),
+                    "{hint}"
+                );
+                assert!(hint.contains(words), "{hint}");
+                assert!(
+                    hint.contains("at 3 it is crossed and recorded as a gap"),
+                    "{hint}"
+                );
+            }
+            // A count left at another edge says nothing of the window now.
+            let mut s = healthy(json!({
+                "backfill_edge_ms": edge,
+                "backfill_complete": false,
+                "backfill_skip_count": 2,
+                "backfill_skip_edge_ms": edge + DAY,
+            }));
+            all_synced(&mut s);
+            assert!(!s.hint().contains("in a row"), "{}", s.hint());
+        }
+
         /// int-6e1r07#ac2: `coverage` lists mail, calendar, reminders,
         /// contacts, notes and messages, each with its rows, whether it is
         /// synced and, when it is not, the reason.
@@ -5355,6 +5880,7 @@ mod tests {
                 [
                     "backfill_complete",
                     "backfill_edge_ms",
+                    "backfill_gaps",
                     "horizon_ms",
                     "newest_ms",
                     "oldest_ms",
@@ -5963,7 +6489,8 @@ mod tests {
                 "Messages needs Full Disk Access, which nothing can ask for: add the `bite` \
                  that `bite daemon status` names under `program` (the crawl worker runs \
                  under it) in System Settings > Privacy & Security > Full Disk Access, a \
-                 pane `bite doctor --fix` opens"
+                 pane `bite doctor --fix` opens; or leave it out with `bite config set \
+                 index-exclude messages`"
             );
             // The hint names the program by the command that prints it; the
             // path itself never reaches a client (dec-8rh1vh).
@@ -5998,7 +6525,8 @@ mod tests {
             ));
             assert_eq!(
                 s.hint(),
-                "open Notes: it is not running, and bite never opens it; the next pass reads it"
+                "open Notes: it is not running, and bite never opens it; the next pass reads it; \
+                 or leave it out with `bite config set index-exclude notes`"
             );
             // ... one whose read failed, which used to pass as an empty list
             s.file = Some(passed(
@@ -7075,6 +7603,7 @@ mod tests {
                 ("read_heartbeat", "a read of the heartbeat"),
                 ("agent_status", "a read of the login item"),
                 ("backoff_cap_ms", "a read of the config"),
+                ("Config::", "a read of the config"),
             ] {
                 assert!(
                     !block.contains(what),
