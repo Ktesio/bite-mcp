@@ -74,6 +74,10 @@ pub struct TickInput<'a> {
     pub crawler_alive: bool,
     /// The crawl state's `mail_completed_at`: when a crawl last completed.
     pub last_completed_ms: Option<u64>,
+    /// The Mail backfill has not reached the 365-day horizon yet
+    /// (`backfill_pending`, dec-0s3jhm): the next crawl has windows left to
+    /// walk, so the watermark does not hold it.
+    pub backfill_pending: bool,
     /// The crawl state's `updated_at`, as epoch ms.
     pub updated_at_ms: Option<u64>,
     pub now_ms: u64,
@@ -152,7 +156,8 @@ pub enum CrawlDue {
     /// that holds it longest.
     At { at_ms: u64, gate: Gate },
     /// The crawl state cannot be read, and no tick starts a crawl while
-    /// it is: a person has to move it aside.
+    /// it is. After one interval of that the daemon moves it aside itself
+    /// (`unreadable_action`), and the next tick reads `never_run`.
     Never,
 }
 
@@ -165,9 +170,12 @@ fn crawl_due(input: &TickInput) -> bool {
 /// When no crawler being alive calls for starting one. Three gates, in
 /// order: the crawl state is readable, a whole interval has passed since
 /// the crawl state's last word and since this process's last start, and
-/// a failing crawl has waited out its backoff. Only then the watermark.
-/// The answer is the latest moment a gate that holds names, since a crawl
-/// starts only once every gate has let it.
+/// a failing crawl has waited out its backoff. Only then the watermark,
+/// and only when the backfill is complete: the watermark gate is for a
+/// crawl that has nothing left to do but the delta, and a pending backfill
+/// still has windows to walk, one crawl after another (dec-0s3jhm,
+/// int-gmrvvh#ac6). The answer is the latest moment a gate that holds
+/// names, since a crawl starts only once every gate has let it.
 ///
 /// A `blocked` crawl state waits for a person (dec-5012a0): the spacing
 /// and the own-start gate hold for `blocked_hold_ms` of its reason, and
@@ -176,7 +184,8 @@ fn crawl_due(input: &TickInput) -> bool {
 /// this process, lifts it: due now.
 pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
     // A state that cannot be read is not "never run": leave Mail alone
-    // until a person looks.
+    // while it is. A worker mid-write must never lose its file, so it is
+    // only moved aside after an interval (`unreadable_action`).
     if input.crawl_state == "unknown" {
         return CrawlDue::Never;
     }
@@ -244,6 +253,11 @@ pub fn crawl_due_at(input: &TickInput) -> CrawlDue {
         }
         // Past the backoff a crawl starts: the watermark is for crawls that
         // are not failing, and a failing one has no watermark to wait for.
+        return due(held);
+    }
+    // A pending backfill is not held by the watermark: the spacing and the
+    // own start above space its crawls like any other.
+    if input.backfill_pending {
         return due(held);
     }
     if let Some(at_ms) = watermark_due_at(input.now_ms, input.last_completed_ms) {
@@ -373,6 +387,28 @@ pub struct Heartbeat {
     /// uninstall a healthy install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_launchd: Option<bool>,
+    /// Installs of the crawl worker in a row that ended with no worker this
+    /// bite builds (dec-2bv5fr). They count on the failure ladder and space
+    /// the next install; one that succeeds resets it. Missing in a
+    /// heartbeat written before the field: none. Left out when none, so a
+    /// healthy heartbeat reads as it did before the field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub install_failures: u64,
+    /// When the last of those failures was seen, which the next install
+    /// attempt waits out its hold from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_last_ms: Option<u64>,
+    /// When a daemon first saw the crawl state unreadable, while it still
+    /// is (dec-bj7vt1): a restart keeps counting from there, so a daemon
+    /// relaunched every few minutes still moves the file aside after one
+    /// interval. Left out while the crawl state reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_since_ms: Option<u64>,
+}
+
+/// Leave a count of nothing out of the heartbeat.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// Whether launchd started this daemon, read once when it starts (see
@@ -541,13 +577,25 @@ pub fn read_access_granted(path: &std::path::Path) -> Option<u64> {
     stamp.get("at_ms").and_then(Value::as_u64)
 }
 
-/// The crawl-start stamp a daemon may inherit from `beat`. One the clock
-/// has left behind, from a clock that was ahead when the crawl started,
-/// would hold every later daemon off a crawl until the clock passed it:
-/// further than one interval ahead of now it counts as nothing recorded.
+/// The crawl-start stamp a daemon may inherit from `beat`, read on the
+/// clock as it is now (see `own_start_on_clock`).
 pub fn trusted_crawl_started(beat: &Heartbeat, now_ms: u64) -> Option<u64> {
-    beat.crawl_started_ms
+    own_start_on_clock(beat.crawl_started_ms, now_ms)
+}
+
+/// A daemon's own crawl-start stamp, read against the clock as it is now:
+/// the wrong-clock rule `crawl_due_at` applies to the other stamps
+/// (dec-cr94ew, dec-1gx129). A stamp further than one interval ahead of
+/// now was written by a clock that was ahead, and holding until the clock
+/// reached it could be forever: it counts as nothing recorded. A nearer
+/// one (the clock stepped back since the start) is read as now, so it
+/// holds one interval from here and no more, where the stamp itself would
+/// hold until the clock had caught up with it and an interval after that.
+/// A stamp at or behind now is what it says. Pure.
+pub fn own_start_on_clock(started_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    started_ms
         .filter(|started| *started <= now_ms.saturating_add(CRAWL_DUE_MS))
+        .map(|started| started.min(now_ms))
 }
 
 /// The one word for what a tick did, the heaviest first.
@@ -750,6 +798,53 @@ pub fn sleep_unstopped(ms: u64) -> bool {
     stopped()
 }
 
+/// How many slices of `WAIT_SLICE_MS` make up `ms`: the most a
+/// `sleep_until` counts before it gives up on the clock.
+fn slices_in(ms: u64) -> u64 {
+    ms.div_ceil(WAIT_SLICE_MS)
+}
+
+/// Sleep until the wall clock reaches `deadline_ms`, in slices of at most
+/// `WAIT_SLICE_MS` (dec-1gx129, int-gmrvvh#ac2). Pure but for what it is
+/// given: `now` reads the wall clock, `sleep` sleeps a number of
+/// milliseconds, `stopped` says whether a stop was asked for.
+///
+/// It ends at whichever comes first:
+/// - the wall clock at or past the deadline (`Satisfied`). After a wake
+///   from sleep the clock has jumped past it during one slice, so the
+///   next tick runs at once: on macOS a sleeping thread's slices do not
+///   elapse while the Mac sleeps, and a sleep that only counted them
+///   would cost a whole interval after every wake;
+/// - `max_slices` slices counted (`TimedOut`), one interval's worth, so a
+///   clock stepped back never makes it wait longer than one interval;
+/// - a stop (`Stopped`), seen before each slice, so within one slice.
+///
+/// A deadline already behind the clock (a tick that took longer than the
+/// interval) sleeps not at all.
+fn sleep_until(
+    deadline_ms: u64,
+    now: &dyn Fn() -> u64,
+    sleep: &mut dyn FnMut(u64),
+    stopped: &dyn Fn() -> bool,
+    max_slices: u64,
+) -> WaitOutcome {
+    let mut slices = 0;
+    loop {
+        if stopped() {
+            return WaitOutcome::Stopped;
+        }
+        let now_ms = now();
+        if now_ms >= deadline_ms {
+            return WaitOutcome::Satisfied;
+        }
+        if slices >= max_slices {
+            return WaitOutcome::TimedOut;
+        }
+        sleep((deadline_ms - now_ms).min(WAIT_SLICE_MS));
+        slices += 1;
+    }
+}
+
 /// How a `wait_until` ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
@@ -928,6 +1023,16 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
         if previous.silent_failures > 0 {
             *SILENT_COUNTED_FOR.lock().unwrap() = started;
         }
+        // Failed installs of the crawl worker stay on the ladder across a
+        // restart, or a missing toolchain would be tried at every start.
+        InstallBook {
+            failures: previous.install_failures,
+            last_ms: previous.install_last_ms,
+        }
+        .store();
+        // An unreadable crawl state is counted from its first sighting
+        // across restarts, or a daemon relaunched often would never move it.
+        UNREADABLE_SINCE_MS.store(previous.unreadable_since_ms.unwrap_or(0), Ordering::SeqCst);
     }
 
     // How many daemons in a row stepped aside before any of them ticked,
@@ -980,11 +1085,18 @@ pub fn run(once: bool, interval_secs: u64) -> Result<(i32, Value), BiteError> {
                 )),
             };
         }
-        // Ticks keep to the wall clock: the sleep is what is left of the
-        // interval after the tick, so a long tick does not drift.
-        if sleep_unstopped(
-            interval_ms.saturating_sub(crate::index::now_ms().saturating_sub(started_ms)),
-        ) {
+        // Ticks keep to the wall clock (dec-1gx129): the next one is due
+        // one interval after this one started, so a long tick does not
+        // drift, a wake from sleep ticks at once, and a clock stepped back
+        // waits at most one interval of slices.
+        let next_tick = sleep_until(
+            started_ms.saturating_add(interval_ms),
+            &crate::index::now_ms,
+            &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            &stopped,
+            slices_in(interval_ms),
+        );
+        if next_tick == WaitOutcome::Stopped {
             break;
         }
     }
@@ -1021,6 +1133,12 @@ pub(crate) struct Seen {
     pub(crate) bulk: bool,
     pub(crate) terminal: bool,
     pub(crate) last_completed_ms: Option<u64>,
+    /// `backfill_edge_ms`: the oldest window edge the Mail backfill has
+    /// covered (dec-0s3jhm), when the state has one.
+    pub(crate) backfill_edge_ms: Option<u64>,
+    /// The Mail backfill has reached the 365-day horizon, as
+    /// `backfill_complete_of` reads it.
+    pub(crate) backfill_complete: bool,
     pub(crate) updated_at_ms: Option<u64>,
     pub(crate) failures: u64,
     /// A `blocked` state's `reason`, when it is a token (`[a-z_]{1,32}`);
@@ -1038,11 +1156,44 @@ impl Seen {
             bulk: false,
             terminal: false,
             last_completed_ms: None,
+            backfill_edge_ms: None,
+            backfill_complete: false,
             updated_at_ms: None,
             failures: 0,
             reason: None,
             probe: None,
         }
+    }
+}
+
+/// Whether the Mail backfill still has windows to walk (dec-0s3jhm): the
+/// crawl state does not read as complete (`backfill_complete_of`). One rule
+/// for the tick's gate and the status's coverage. Pure.
+pub(crate) fn backfill_pending(seen: &Seen) -> bool {
+    !seen.backfill_complete
+}
+
+/// Whether a crawl state's backfill is complete. With no watermark it is
+/// not: a first crawl (or one after a wipe or a rebuilt store) starts the
+/// backfill over, whatever the file says. With one, it is when the state
+/// says `backfill_complete: true`; when it has no `backfill_edge_ms` key at
+/// all, since that state was left by a worker older than the cursor, whose
+/// watermark only a whole 35-window plan could stamp (asm-703mbm); and when
+/// the edge is already at or past the horizon as the watermark's crawl drew
+/// it, so a plan has no backfill window left to walk. Otherwise (an edge
+/// above the horizon, and the flag not true) it is pending. Pure.
+fn backfill_complete_of(state: &Value, watermark_ms: Option<u64>) -> bool {
+    let Some(watermark_ms) = watermark_ms else {
+        return false;
+    };
+    if state.get("backfill_complete").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    match state.get("backfill_edge_ms") {
+        None => true,
+        Some(edge) => edge
+            .as_u64()
+            .is_some_and(|edge| edge <= watermark_ms.saturating_sub(crate::index::MAIL_HORIZON_MS)),
     }
 }
 
@@ -1081,15 +1232,202 @@ fn block_tokens(state: &Value) -> (Option<String>, Option<String>) {
 /// cannot be read or parsed, or with no string `state`, is `unknown`,
 /// which is not the same thing: only the first may start a crawl.
 pub(crate) fn read_crawl_state_from(data: &std::path::Path) -> Seen {
-    let text = match read_state_file(&data.join("crawl-state.json")) {
+    read_crawl_state_file(data).0
+}
+
+/// What reading the crawl state found, beyond `Seen`: whether a file that
+/// reads `unknown` is bad in itself, which moving it aside fixes, or could
+/// not be read this time, which it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrawlStateRead {
+    /// No file: `never_run`.
+    Missing,
+    /// A state with a string `state`.
+    Readable,
+    /// The content is bad: not JSON, no string `state`, not a plain file
+    /// (a link, a directory) or over 1 MiB. Moved aside after an interval.
+    BadContent,
+    /// A plain file the system would not read this time (a permission, an
+    /// I/O error, too many open files, a timeout): `unknown` for the tick,
+    /// and never moved, since the file itself may be whole.
+    ReadFailed,
+}
+
+/// `read_crawl_state_from` with what the read found.
+pub(crate) fn read_crawl_state_file(data: &std::path::Path) -> (Seen, CrawlStateRead) {
+    let path = data.join("crawl-state.json");
+    let read = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (seen_from_state(None), CrawlStateRead::Missing)
+        }
+        Err(_) => return (Seen::unknown(), CrawlStateRead::ReadFailed),
+        Ok(meta) if !meta.is_file() || meta.len() > STATE_FILE_MAX_BYTES => {
+            return (Seen::unknown(), CrawlStateRead::BadContent)
+        }
+        Ok(_) => std::fs::read(&path),
+    };
+    crawl_state_of_read(read)
+}
+
+/// What the bytes of a plain crawl-state file, or the error reading them,
+/// say. Pure.
+pub(crate) fn crawl_state_of_read(read: std::io::Result<Vec<u8>>) -> (Seen, CrawlStateRead) {
+    let text = match read {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return seen_from_state(None),
-        Err(_) => return Seen::unknown(),
+        // Gone between the look and the read: a worker's rename, or a person.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (seen_from_state(None), CrawlStateRead::Missing)
+        }
+        Err(_) => return (Seen::unknown(), CrawlStateRead::ReadFailed),
     };
+    if text.len() as u64 > STATE_FILE_MAX_BYTES {
+        return (Seen::unknown(), CrawlStateRead::BadContent);
+    }
     let Ok(state) = serde_json::from_slice::<Value>(&text) else {
-        return Seen::unknown();
+        return (Seen::unknown(), CrawlStateRead::BadContent);
     };
-    seen_from_state(Some(&state))
+    let seen = seen_from_state(Some(&state));
+    let read = if seen.state == "unknown" {
+        CrawlStateRead::BadContent
+    } else {
+        CrawlStateRead::Readable
+    };
+    (seen, read)
+}
+
+// ── a crawl state that cannot be read (dec-bj7vt1, int-gmrvvh#ac5) ──
+
+/// What a tick does about a crawl state it cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadableAction {
+    /// Leave it: it may be a worker's write under way, or a person's.
+    Wait,
+    /// Rename it aside: it has been unreadable for a whole interval, and
+    /// nothing has written it for as long.
+    MoveAside,
+}
+
+/// Whether to move an unreadable crawl state aside: once one crawl interval
+/// has passed since this daemon (or the one before it) first saw it
+/// unreadable, and since the file was last written. The worker writes
+/// through an atomic rename, so a file a worker is writing is never
+/// unreadable for long; the mtime makes sure of it. An mtime further ahead
+/// than one interval was written by a wrong clock and says nothing (the
+/// first sighting alone decides), as for every other stamp (dec-cr94ew); a
+/// nearer one holds until it is an interval old. No mtime (it could not be
+/// read) leaves the first sighting alone too. A first sighting ahead of the
+/// clock has not elapsed. Pure.
+pub fn unreadable_action(
+    first_seen_ms: u64,
+    mtime_ms: Option<u64>,
+    now_ms: u64,
+) -> UnreadableAction {
+    let mtime_ms = mtime_ms.filter(|at| *at <= now_ms.saturating_add(CRAWL_DUE_MS));
+    if elapsed(now_ms, Some(first_seen_ms), CRAWL_DUE_MS) && elapsed(now_ms, mtime_ms, CRAWL_DUE_MS)
+    {
+        UnreadableAction::MoveAside
+    } else {
+        UnreadableAction::Wait
+    }
+}
+
+/// When this daemon first saw the crawl state unreadable, while it still
+/// is; 0 when it reads (or is not there).
+static UNREADABLE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `UNREADABLE_SINCE_MS` for the heartbeat.
+fn unreadable_since_ms() -> Option<u64> {
+    match UNREADABLE_SINCE_MS.load(Ordering::SeqCst) {
+        0 => None,
+        at => Some(at),
+    }
+}
+
+/// How many crawl states moved aside are kept: the newest three.
+const UNREADABLE_KEPT: usize = 3;
+
+/// What a crawl state moved aside is renamed to, followed by the epoch ms.
+const UNREADABLE_PREFIX: &str = "crawl-state.json.unreadable-";
+
+/// Keep the newest `UNREADABLE_KEPT` crawl states moved aside in `data` and
+/// delete the older ones: only files of that name, never anything else.
+fn prune_unreadable(data: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return;
+    };
+    let mut moved: Vec<(u64, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let ms = name.strip_prefix(UNREADABLE_PREFIX)?;
+            if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((ms.parse().ok()?, entry.path()))
+        })
+        .collect();
+    moved.sort_by(|a, b| b.cmp(a));
+    for (_, path) in moved.into_iter().skip(UNREADABLE_KEPT) {
+        // A link or a directory moved aside goes as itself, never through.
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = gone {
+            eprintln!("bite daemon: cannot remove an old unreadable crawl state: {e}");
+        }
+    }
+}
+
+/// The crawl state in `data` as `read` found it, looked after: a readable
+/// one (or none) ends any count of it being unreadable, and so does one the
+/// system would not read this time (a permission, an I/O error): its
+/// content may be whole, so it is never moved for that. One whose content
+/// is bad is counted from the first time it was seen so, and moved aside
+/// to `crawl-state.json.unreadable-<ms>` once `unreadable_action` says so
+/// (a link, a directory or an oversize file the same way, renamed as
+/// itself). True when it was moved this tick: the next tick reads
+/// `never_run`.
+fn look_after_unreadable(data: &std::path::Path, read: CrawlStateRead, now_ms: u64) -> bool {
+    if read != CrawlStateRead::BadContent {
+        UNREADABLE_SINCE_MS.store(0, Ordering::SeqCst);
+        return false;
+    }
+    // First seen now, or as the daemon before this one saw it; a sighting
+    // ahead of the clock (it stepped back) counts from now.
+    let first_seen = unreadable_since_ms().map_or(now_ms, |at| at.min(now_ms));
+    UNREADABLE_SINCE_MS.store(first_seen, Ordering::SeqCst);
+    let path = data.join("crawl-state.json");
+    let mtime_ms = std::fs::symlink_metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64);
+    if unreadable_action(first_seen, mtime_ms, now_ms) == UnreadableAction::Wait {
+        return false;
+    }
+    let mut at_ms = now_ms;
+    let aside = loop {
+        let aside = data.join(format!("{UNREADABLE_PREFIX}{at_ms}"));
+        if std::fs::symlink_metadata(&aside).is_err() {
+            break aside;
+        }
+        at_ms += 1;
+    };
+    match std::fs::rename(&path, &aside) {
+        Ok(()) => {
+            UNREADABLE_SINCE_MS.store(0, Ordering::SeqCst);
+            prune_unreadable(data);
+            true
+        }
+        Err(e) => {
+            // A folder that is not writable: the status's hint names the
+            // step for a person, and the next tick tries again.
+            eprintln!("bite daemon: cannot move the unreadable crawl state aside: {e}");
+            false
+        }
+    }
 }
 
 /// `Seen` for a crawl state that was read elsewhere: `None` when there is
@@ -1108,6 +1446,7 @@ pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
         _ => return Seen::unknown(),
     };
     let (reason, probe) = block_tokens(state);
+    let last_completed_ms = state.get("mail_completed_at").and_then(Value::as_u64);
     Seen {
         // A worker that wrote `blocked` has ended, as it does after any
         // other terminal write, so its start is no silent failure; nor is
@@ -1121,7 +1460,9 @@ pub(crate) fn seen_from_state(state: Option<&Value>) -> Seen {
             .get("job_id")
             .and_then(Value::as_str)
             .is_some_and(|id| id.starts_with("bulk-")),
-        last_completed_ms: state.get("mail_completed_at").and_then(Value::as_u64),
+        last_completed_ms,
+        backfill_edge_ms: state.get("backfill_edge_ms").and_then(Value::as_u64),
+        backfill_complete: backfill_complete_of(state, last_completed_ms),
         updated_at_ms: state
             .get("updated_at")
             .and_then(Value::as_str)
@@ -1154,6 +1495,25 @@ fn forget_starts() {
     LAST_SPAWN_MS.store(0, Ordering::SeqCst);
     SILENT_FAILURES.store(0, Ordering::SeqCst);
     *SILENT_COUNTED_FOR.lock().unwrap() = None;
+}
+
+/// Put this process's own start stamp on the clock as it is now
+/// (`own_start_on_clock`), before a tick reads it for anything: the
+/// decision, the silent-failure accounting and the heartbeat all see the
+/// same stamp. Stored back, so a stamp from before a step back no longer
+/// outweighs the next start in `remember_start`'s `fetch_max`, and the
+/// start already counted as silent stays counted under its new stamp.
+fn settle_own_start(now_ms: u64) {
+    let stored = last_spawn_ms();
+    let settled = own_start_on_clock(stored, now_ms);
+    if settled == stored {
+        return;
+    }
+    LAST_SPAWN_MS.store(settled.unwrap_or(0), Ordering::SeqCst);
+    let mut counted = SILENT_COUNTED_FOR.lock().unwrap();
+    if *counted == stored {
+        *counted = settled;
+    }
 }
 
 /// A start remembered by this process or inherited from the heartbeat
@@ -1285,24 +1645,342 @@ fn silent_after(last: LastStart, silent: u64) -> u64 {
     }
 }
 
+// ── installing the crawl worker (dec-2bv5fr, int-gmrvvh#ac3) ──
+
+/// Installs of the crawl worker in a row that failed, as this daemon knows
+/// them: its own, or what the heartbeat before it said.
+static INSTALL_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// When the last of those failures was seen; 0 when none is recorded.
+static INSTALL_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How the installs of the crawl worker stand: the failures in a row, and
+/// when the last was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallBook {
+    pub failures: u64,
+    pub last_ms: Option<u64>,
+}
+
+impl InstallBook {
+    fn load() -> Self {
+        InstallBook {
+            failures: INSTALL_FAILURES.load(Ordering::SeqCst),
+            last_ms: match INSTALL_LAST_MS.load(Ordering::SeqCst) {
+                0 => None,
+                at => Some(at),
+            },
+        }
+    }
+
+    fn store(self) {
+        INSTALL_FAILURES.store(self.failures, Ordering::SeqCst);
+        INSTALL_LAST_MS.store(self.last_ms.unwrap_or(0), Ordering::SeqCst);
+    }
+}
+
+/// How long the next install waits after `failures` failed installs in a
+/// row: the failure ladder's own steps from its first rung, 15 minutes,
+/// then 30, 60 and on, doubling up to `cap_ms`. A missing Swift toolchain
+/// is not tried again every minute.
+pub fn install_hold_ms(failures: u64, cap_ms: u64) -> u64 {
+    backoff_ms(
+        failures.saturating_add(MAX_EAGER_FAILURES.saturating_sub(1)),
+        cap_ms,
+    )
+}
+
+/// Does a tick start an install of the crawl worker? Never while it is the
+/// one this bite builds or an install is alive; at once when no install
+/// failed; after the ladder's hold from the last failure otherwise. A
+/// failure stamped further ahead than the cap was written by a wrong clock
+/// and holds nothing; a nearer one keeps holding. Pure.
+pub fn install_due(
+    state: crate::helper::WorkerState,
+    alive: bool,
+    failures: u64,
+    last_ms: Option<u64>,
+    now_ms: u64,
+    cap_ms: u64,
+) -> bool {
+    if state == crate::helper::WorkerState::Ready || alive {
+        return false;
+    }
+    if failures == 0 {
+        return true;
+    }
+    let last = last_ms.filter(|at| *at <= now_ms.saturating_add(cap_ms));
+    elapsed(now_ms, last, install_hold_ms(failures, cap_ms))
+}
+
+/// What a tick does about the crawl worker, from what it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallStep {
+    /// The book after this tick.
+    pub book: InstallBook,
+    /// Start an install now.
+    pub start: bool,
+    /// `detail.install`: `installing` while one is alive or starts now,
+    /// `failed` while the worker is not the one this bite builds and the
+    /// last install failed, absent otherwise.
+    pub word: Option<&'static str>,
+}
+
+/// The install rule of one tick. `state` is the worker's; `alive`, an
+/// install is running; `ended`, an install was started and is no longer
+/// running (its pidfile is there and its process is not); `crawl_due`, the
+/// tick would start a crawl. An install that ended without a worker this
+/// bite builds is one failure more, stamped now; a worker that is ready
+/// resets the book. Pure.
+pub fn install_step(
+    state: crate::helper::WorkerState,
+    alive: bool,
+    ended: bool,
+    crawl_due: bool,
+    book: InstallBook,
+    now_ms: u64,
+    cap_ms: u64,
+) -> InstallStep {
+    if state == crate::helper::WorkerState::Ready {
+        return InstallStep {
+            book: InstallBook {
+                failures: 0,
+                last_ms: None,
+            },
+            start: false,
+            word: None,
+        };
+    }
+    if alive {
+        return InstallStep {
+            book,
+            start: false,
+            word: Some("installing"),
+        };
+    }
+    let book = if ended {
+        InstallBook {
+            failures: book.failures.saturating_add(1),
+            last_ms: Some(now_ms),
+        }
+    } else {
+        book
+    };
+    let start = crawl_due && install_due(state, false, book.failures, book.last_ms, now_ms, cap_ms);
+    let word = if start {
+        Some("installing")
+    } else if book.failures > 0 {
+        Some("failed")
+    } else {
+        None
+    };
+    InstallStep { book, start, word }
+}
+
+/// The pid of the install a daemon started, in the data dir.
+fn install_pid_path(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("install.pid")
+}
+
+/// Where an install's output goes, private, in the data dir.
+fn install_log_path(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("install-helper.log")
+}
+
+/// Is this `ps -o stat= -o comm=` line and `ps -o args=` line a live
+/// `bite install-helper`? A zombie has exited and only waits to be reaped.
+pub fn is_install_process(stat_comm_line: &str, args_line: &str) -> bool {
+    let mut columns = stat_comm_line.trim().splitn(2, char::is_whitespace);
+    let state = columns.next().unwrap_or("");
+    let comm = columns.next().unwrap_or("");
+    !state.is_empty()
+        && !state.starts_with('Z')
+        && executable_is_bite(comm)
+        && args_line
+            .split_whitespace()
+            .any(|arg| arg == "install-helper")
+}
+
+/// The install a daemon started, as its pidfile says: whether there is one
+/// recorded (`pending`), and whether it is alive. Alive is a live
+/// `bite install-helper` at that pid, or a pid that is up behind a pidfile
+/// written moments ago (until its exec completes it shows the spawner's
+/// arguments). When no `ps` could run, a pid that is up is alive: the safe
+/// way round, since an install beside an install is the worse mistake.
+fn install_child(data: &std::path::Path) -> (bool, bool) {
+    let path = install_pid_path(data);
+    let Ok(text) = read_state_file(&path) else {
+        return (false, false);
+    };
+    let pid = String::from_utf8_lossy(&text)
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0);
+    let Some(pid) = pid else {
+        // A pidfile that names no process: an install nobody can see.
+        return (true, false);
+    };
+    if !crate::index::pid_alive(pid) {
+        return (true, false);
+    }
+    let written_ms = std::fs::symlink_metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64);
+    if crate::index::pidfile_is_starting(
+        written_ms,
+        crate::index::now_ms(),
+        crate::index::CRAWL_STARTING_MS,
+    ) {
+        return (true, true);
+    }
+    let read = |ps: &str, columns: &[&str]| {
+        let mut cmd = std::process::Command::new(ps);
+        for column in columns {
+            cmd.args(["-o", column]);
+        }
+        cmd.args(["-p", &pid.to_string()])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    for ps in PS_CANDIDATES {
+        let (Some(stat_comm), Some(args)) = (read(ps, &["stat=", "comm="]), read(ps, &["args="]))
+        else {
+            continue;
+        };
+        return (true, is_install_process(&stat_comm, &args));
+    }
+    (true, true)
+}
+
+/// Start `bite install-helper --force` as a child of this daemon: the
+/// current executable, fixed arguments, nothing on stdin, its output into
+/// the private `install-helper.log`, in a process group of its own like a
+/// crawl, so it outlives the daemon. Never waited for: a Swift build takes
+/// minutes. Its pid goes into `install.pid`.
+fn start_install(data: &std::path::Path) -> Result<u32, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().map_err(|e| format!("cannot name this bite: {e}"))?;
+    let log_path = install_log_path(data);
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&log_path)
+        .map_err(|e| format!("cannot open the install log: {e}"))?;
+    let _ = bite_core::fsops::tighten_file(&log_path);
+    let err = log
+        .try_clone()
+        .map_err(|e| format!("cannot open the install log: {e}"))?;
+    let child = std::process::Command::new(exe)
+        .args(["install-helper", "--force"])
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot start the crawl worker's install: {e}"))?;
+    let pid = child.id();
+    // The handle is not kept: `reap_finished_crawls` collects its exit.
+    drop(child);
+    if let Err(e) =
+        bite_core::fsops::write_private(&install_pid_path(data), pid.to_string().as_bytes())
+    {
+        // An install nobody can see would be started again beside itself.
+        // SAFETY: a plain SIGTERM to the child this daemon just started.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        return Err(format!("cannot record the install: {e}"));
+    }
+    Ok(pid)
+}
+
 /// One tick: read, decide, start a crawl when one is due, ingest what is
 /// staged, and say what happened.
 fn tick() -> Tick {
     reap_finished_crawls();
     let now = crate::index::now_ms();
-    let seen = read_crawl_state_from(&bite_core::config::data_dir());
+    settle_own_start(now);
+    let data = bite_core::config::data_dir();
+    let mut detail = serde_json::Map::new();
+    let mut error: Option<String> = None;
+    // The store first (dec-sp347e, int-gmrvvh#ac4): one whose own files
+    // cannot be read is moved aside and an empty one opened, before
+    // anything ingests into it. Once open it stays open for the daemon's
+    // life, so this costs nothing after the first tick.
+    match crate::index::daemon_store_check(now) {
+        Ok(crate::index::StoreCheck::Rebuilt { .. }) => {
+            detail.insert("rebuilt".into(), json!(true));
+        }
+        // A writer in another process holds the broken store's lock: the
+        // store moves on a later tick, once it has let go.
+        Ok(crate::index::StoreCheck::Busy) => {
+            detail.insert("store_busy".into(), json!(true));
+        }
+        // Rebuilt less than six hours ago and broken again: left as it is.
+        Ok(crate::index::StoreCheck::RebuiltRecently) => {
+            detail.insert("rebuild_skipped".into(), json!("recent"));
+        }
+        Ok(crate::index::StoreCheck::Ready | crate::index::StoreCheck::Unavailable) => {}
+        Err(e) => error = Some(e),
+    }
+    // After a rebuild the next crawl must be a full one: the crawl state's
+    // watermark and mirrors are cleared once no crawl is alive to write
+    // them back.
+    if let Err(e) = crate::index::clear_crawl_state_after_rebuild() {
+        error = error.or(Some(e));
+    }
+    let (seen, read) = read_crawl_state_file(&data);
+    // A crawl state whose content has stayed bad for an interval is moved
+    // aside (dec-bj7vt1): this tick still reads it as `unknown` and starts
+    // nothing, and the next one reads `never_run`, a full crawl. One the
+    // system would not read this time is `unknown` too, and stays.
+    if look_after_unreadable(&data, read, now) {
+        detail.insert("crawl_state_moved_aside".into(), json!(true));
+    }
     let crawler_alive = crate::index::crawl_running();
     let silent = silent_failures(&seen, crawler_alive);
-    let failures = seen.failures.saturating_add(silent);
+    let cap_ms = backoff_cap_ms();
+    // The crawl worker first (dec-2bv5fr): an install that ended is judged
+    // now, so the failure count the gates read below includes it.
+    let worker = crate::helper::crawl_worker_state(&data);
+    let (install_pending, install_alive) = install_child(&data);
+    let install_ended = install_pending && !install_alive;
+    let settled = install_step(
+        worker,
+        install_alive,
+        install_ended,
+        false,
+        InstallBook::load(),
+        now,
+        cap_ms,
+    );
+    settled.book.store();
+    if install_ended {
+        let _ = std::fs::remove_file(install_pid_path(&data));
+    }
+    let failures = seen
+        .failures
+        .saturating_add(silent)
+        .saturating_add(settled.book.failures);
     let input = TickInput {
         crawl_state: &seen.state,
         bulk_job: seen.bulk,
         crawler_alive,
         last_completed_ms: seen.last_completed_ms,
+        backfill_pending: backfill_pending(&seen),
         updated_at_ms: seen.updated_at_ms,
         now_ms: now,
         failures,
-        failure_backoff_ms: backoff_cap_ms(),
+        failure_backoff_ms: cap_ms,
         staged: crate::index::staged_batches(),
         last_spawn_ms: last_spawn_ms(),
         blocked_reason: seen.reason.as_deref(),
@@ -1313,14 +1991,52 @@ fn tick() -> Tick {
         return Tick::Stopped;
     }
 
-    let mut detail = serde_json::Map::new();
     let mut crawl_pid: Option<u32> = None;
     let mut crawl_left = false;
     let mut stopped_early = false;
-    let mut error: Option<String> = None;
     let mut crawl_started_ms = last_spawn_ms();
 
-    if plan.spawn {
+    // Two crawls side by side rest on process state, never on the clock
+    // (int-gmrvvh#ac2): `decide` never spawns beside a crawler the pidfile
+    // names and the process table shows alive, and `spawn_crawl` looks
+    // again under `.spawn.lock`, an flock one spawner holds at a time. A
+    // clock step moves only the gates that space crawls one after another.
+    //
+    // The one window left: a daemon killed between `spawn_crawl`'s
+    // `Command::spawn` and its write of `crawl.pid`. The worker runs on,
+    // in a process group of its own, but nothing names it; the kernel
+    // drops the spawn lock with the dead daemon, so the next daemon finds
+    // no pidfile and starts a second crawl beside it. Closing it needs the
+    // worker to hold a lock of its own (asm-hhcsx2).
+    //
+    // The worker a crawl runs must be the one this bite builds: when it is
+    // missing or another bite's, the tick starts `bite install-helper
+    // --force` instead (when the ladder lets it), and no crawl until a
+    // later tick finds the worker ready.
+    let mut install = install_step(
+        worker,
+        install_alive,
+        false,
+        plan.spawn,
+        settled.book,
+        now,
+        cap_ms,
+    );
+    if install.start {
+        if let Err(e) = start_install(&data) {
+            install.book = InstallBook {
+                failures: install.book.failures.saturating_add(1),
+                last_ms: Some(now),
+            };
+            install.word = Some("failed");
+            error = Some(e);
+        }
+    }
+    install.book.store();
+    if let Some(word) = install.word {
+        detail.insert("install".into(), json!(word));
+    }
+    if plan.spawn && worker == crate::helper::WorkerState::Ready {
         match crate::index::spawn_crawl(&json!({})) {
             Ok(started) if started["started"].as_bool() == Some(true) => {
                 let pid = started["pid"].as_u64().unwrap_or(0) as u32;
@@ -1409,6 +2125,9 @@ fn tick() -> Tick {
             silent_failures: silent,
             detail: Value::Object(detail),
             by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
+            install_failures: install.book.failures,
+            install_last_ms: install.book.last_ms,
+            unreadable_since_ms: unreadable_since_ms(),
         },
         clean: error.is_none(),
         stopped_early,
@@ -1550,6 +2269,9 @@ fn step_aside(path: &std::path::Path, count: u64) -> Value {
             },
         }),
         by_launchd: Some(BY_LAUNCHD.load(Ordering::SeqCst)),
+        install_failures: InstallBook::load().failures,
+        install_last_ms: InstallBook::load().last_ms,
+        unreadable_since_ms: unreadable_since_ms(),
     };
     if let Err(e) = write_heartbeat(&beat) {
         // The reason to go stands whatever this says.
@@ -1851,6 +2573,8 @@ mod tests {
         staged: usize,
         /// When this process last started a crawl, as ms before NOW.
         started_ago: Option<i64>,
+        /// The Mail backfill has windows left (dec-0s3jhm).
+        backfill_pending: bool,
         spawn: bool,
         ingest: bool,
     }
@@ -1874,9 +2598,15 @@ mod tests {
                 backoff_cap_ms: DAY_MS,
                 staged: 0,
                 started_ago: None,
+                backfill_pending: false,
                 spawn,
                 ingest: false,
             }
+        }
+
+        fn backfill_pending(mut self) -> Self {
+            self.backfill_pending = true;
+            self
         }
 
         fn bulk(mut self) -> Self {
@@ -1916,6 +2646,10 @@ mod tests {
     /// completed watermark, the time and the consecutive failures, with
     /// the staged batch count, the backoff cap and this process's last
     /// start beside them, and with no process, clock or data dir.
+    ///
+    /// int-gmrvvh#ac6: a pending backfill starts one crawl after another,
+    /// spaced like any other and never held by the watermark; the failure
+    /// backoff, the own start and a block still hold it.
     #[test]
     fn decide_table() {
         let cases = [
@@ -2365,6 +3099,92 @@ mod tests {
                 false,
             )
             .staged(1),
+            // The backfill (dec-0s3jhm). The stamps are set apart so the
+            // gates can be told apart: the watermark younger than the last
+            // word.
+            Case::new(
+                "done, watermark five minutes old, last word 15 minutes ago, backfill pending: crawl, the watermark does not hold it",
+                "done",
+                Some(5 * MIN),
+                Some(15 * MIN),
+                true,
+            )
+            .backfill_pending(),
+            Case::new(
+                "done, watermark five minutes old, last word 15 minutes ago, backfill complete: the watermark holds, as before",
+                "done",
+                Some(5 * MIN),
+                Some(15 * MIN),
+                false,
+            ),
+            Case::new(
+                "done a minute ago with a fresh watermark, backfill pending: the spacing holds",
+                "done",
+                Some(MIN),
+                Some(MIN),
+                false,
+            )
+            .backfill_pending(),
+            Case::new(
+                "done 15 minutes less a millisecond ago, backfill pending: still spaced",
+                "done",
+                Some(MIN),
+                Some(15 * MIN - 1),
+                false,
+            )
+            .backfill_pending(),
+            Case::new(
+                "backfill pending, a crawl started here a minute ago died before writing: the own start holds",
+                "done",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .backfill_pending()
+            .started(MIN),
+            Case::new(
+                "six failures, the last 20 minutes ago, backfill pending: the backoff still holds",
+                "failed",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .failures(6)
+            .backfill_pending(),
+            Case::new(
+                "six failures, the last exactly 30 minutes ago, backfill pending: retry",
+                "failed",
+                Some(5 * MIN),
+                Some(30 * MIN),
+                true,
+            )
+            .failures(6)
+            .backfill_pending(),
+            Case::new(
+                "blocked a minute ago, backfill pending: held for the block, as before",
+                "blocked",
+                Some(5 * MIN),
+                Some(MIN),
+                false,
+            )
+            .backfill_pending(),
+            Case::new(
+                "blocked 15 minutes ago, backfill pending: probed again, as before",
+                "blocked",
+                Some(5 * MIN),
+                Some(15 * MIN),
+                true,
+            )
+            .backfill_pending(),
+            Case::new(
+                "a crawler is alive, backfill pending: never a second crawl",
+                "running",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .alive()
+            .backfill_pending(),
             Case::new(
                 "nothing alive, nothing due, nothing staged: none",
                 "done",
@@ -2379,6 +3199,7 @@ mod tests {
                 bulk_job: c.bulk,
                 crawler_alive: c.alive,
                 last_completed_ms: c.completed_ago.and_then(stamp),
+                backfill_pending: c.backfill_pending,
                 updated_at_ms: c.updated_ago.and_then(stamp),
                 now_ms: NOW,
                 failures: c.failures,
@@ -2414,6 +3235,7 @@ mod tests {
             bulk_job: false,
             crawler_alive: false,
             last_completed_ms,
+            backfill_pending: false,
             updated_at_ms,
             now_ms: 100_000_000,
             failures: 0,
@@ -2423,6 +3245,103 @@ mod tests {
             blocked_reason: None,
             access_granted_ms: None,
         }
+    }
+
+    /// int-gmrvvh#ac6: the crawl state says whether the backfill is pending
+    /// the way the worker leaves it (dec-0s3jhm, asm-703mbm), and a pending
+    /// one is held by the spacing alone where a complete one waits for the
+    /// watermark, which `indexer.next.held_by` names.
+    #[test]
+    fn a_pending_backfill_is_read_from_the_crawl_state_and_never_waits_for_the_watermark() {
+        let now: u64 = 400 * 86_400_000;
+        let horizon = now - crate::index::MAIL_HORIZON_MS;
+        let state = |extra: Value| {
+            let mut state = json!({ "state": "done", "mail_completed_at": now - 60_000 });
+            for (key, value) in extra.as_object().expect("an object") {
+                state[key] = value.clone();
+            }
+            state
+        };
+        let rows: [(&str, Value, bool); 8] = [
+            (
+                "the worker says complete",
+                state(json!({ "backfill_edge_ms": horizon, "backfill_complete": true })),
+                true,
+            ),
+            (
+                "an edge above the horizon, the flag false",
+                state(
+                    json!({ "backfill_edge_ms": now - 20 * 86_400_000_u64, "backfill_complete": false }),
+                ),
+                false,
+            ),
+            (
+                "an edge above the horizon, no flag",
+                state(json!({ "backfill_edge_ms": now - 20 * 86_400_000_u64 })),
+                false,
+            ),
+            (
+                "an older worker's state: a watermark and no edge key at all",
+                state(json!({})),
+                true,
+            ),
+            (
+                "an edge at the horizon: nothing left to walk",
+                state(json!({ "backfill_edge_ms": horizon - 60_000, "backfill_complete": false })),
+                true,
+            ),
+            (
+                "an edge that is not a number",
+                state(json!({ "backfill_edge_ms": null })),
+                false,
+            ),
+            (
+                "no watermark: a first crawl, whatever the flag says",
+                json!({ "state": "running", "backfill_complete": true }),
+                false,
+            ),
+            (
+                "no watermark and no keys: a first crawl",
+                json!({ "state": "running" }),
+                false,
+            ),
+        ];
+        for (name, file, complete) in rows {
+            let seen = seen_from_state(Some(&file));
+            assert_eq!(seen.backfill_complete, complete, "{name}");
+            assert_eq!(backfill_pending(&seen), !complete, "{name}");
+            assert_eq!(
+                seen.backfill_edge_ms,
+                file.get("backfill_edge_ms").and_then(Value::as_u64),
+                "{name}"
+            );
+        }
+        assert!(backfill_pending(&seen_from_state(None)), "never crawled");
+        assert!(backfill_pending(&Seen::unknown()), "unreadable");
+
+        // The gate: a watermark younger than the last word.
+        let mut input = reading("done", Some(now - CRAWL_DUE_MS), Some(now - 5 * 60_000));
+        input.now_ms = now;
+        assert_eq!(
+            crawl_due_at(&input),
+            CrawlDue::At {
+                at_ms: now - 5 * 60_000 + CRAWL_DUE_MS,
+                gate: Gate::Watermark
+            },
+            "complete: the watermark holds"
+        );
+        input.backfill_pending = true;
+        assert_eq!(crawl_due_at(&input), CrawlDue::Now, "pending: due now");
+        input.updated_at_ms = Some(now - 60_000);
+        assert_eq!(
+            crawl_due_at(&input),
+            CrawlDue::At {
+                at_ms: now - 60_000 + CRAWL_DUE_MS,
+                gate: Gate::Spacing
+            },
+            "pending: the spacing still holds"
+        );
+        assert_eq!(next_json(&input, now)["held_by"], "spacing");
     }
 
     const SECOND: u64 = 1_000;
@@ -2970,6 +3889,118 @@ mod tests {
         }
     }
 
+    /// int-gmrvvh#ac5: no failure stops the indexer for good. A crawl state
+    /// that cannot be read is moved aside once it has been unreadable for a
+    /// whole interval and nothing has written it for as long, so a worker
+    /// mid-write never loses its file and nobody has to move it by hand
+    /// (dec-bj7vt1).
+    #[test]
+    fn an_unreadable_crawl_state_is_moved_aside_after_one_interval() {
+        use UnreadableAction::{MoveAside, Wait};
+        let now = 1_800_000_000_000;
+        let i = CRAWL_DUE_MS;
+        let cases = [
+            ("young file, just seen", now, Some(now - 1_000), Wait),
+            (
+                "young file, seen long ago",
+                now - 2 * i,
+                Some(now - 60_000),
+                Wait,
+            ),
+            ("old file, just seen", now, Some(now - 2 * i), Wait),
+            (
+                "old file, seen an interval ago",
+                now - i,
+                Some(now - i),
+                MoveAside,
+            ),
+            (
+                "old file, seen long ago",
+                now - 3 * i,
+                Some(now - 5 * i),
+                MoveAside,
+            ),
+            (
+                "mtime a little ahead of the clock",
+                now - 2 * i,
+                Some(now + 60_000),
+                Wait,
+            ),
+            (
+                "mtime far ahead of the clock",
+                now - 2 * i,
+                Some(now + 2 * i),
+                MoveAside,
+            ),
+            ("mtime far ahead, just seen", now, Some(now + 2 * i), Wait),
+            ("no mtime, seen an interval ago", now - i, None, MoveAside),
+            ("no mtime, just seen", now - 1_000, None, Wait),
+            (
+                "first sighting ahead of the clock",
+                now + 60_000,
+                Some(now - 2 * i),
+                Wait,
+            ),
+        ];
+        for (what, first_seen, mtime, expected) in cases {
+            assert_eq!(
+                unreadable_action(first_seen, mtime, now),
+                expected,
+                "{what}"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac5: the move keeps the newest three crawl states moved
+    /// aside and deletes only older files of that name.
+    #[test]
+    fn only_the_newest_three_unreadable_crawl_states_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        for ms in [10, 40, 20, 30, 50] {
+            std::fs::write(data.join(format!("{UNREADABLE_PREFIX}{ms}")), b"x").unwrap();
+        }
+        std::fs::write(data.join("crawl-state.json.unreadable-old"), b"x").unwrap();
+        std::fs::write(data.join("index.lance.corrupt-1"), b"x").unwrap();
+        prune_unreadable(data);
+        let mut left: Vec<String> = std::fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "crawl-state.json.unreadable-30",
+                "crawl-state.json.unreadable-40",
+                "crawl-state.json.unreadable-50",
+                "crawl-state.json.unreadable-old",
+                "index.lance.corrupt-1",
+            ]
+        );
+    }
+
+    /// A heartbeat from before `unreadable_since_ms` reads with none, and a
+    /// heartbeat with none leaves the key out.
+    #[test]
+    fn the_first_sighting_of_an_unreadable_crawl_state_rides_the_heartbeat() {
+        let old: Heartbeat = serde_json::from_value(json!({
+            "last_tick_ms": 1, "action": "none", "pid": 2, "version": "0.5.0",
+            "crawl_started_ms": null,
+        }))
+        .unwrap();
+        assert_eq!(old.unreadable_since_ms, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("unreadable_since_ms"));
+        let seen = Heartbeat {
+            unreadable_since_ms: Some(7),
+            ..old
+        };
+        let back: Heartbeat = serde_json::from_str(&serde_json::to_string(&seen).unwrap()).unwrap();
+        assert_eq!(back.unreadable_since_ms, Some(7));
+    }
+
     /// A state file that is a link, a directory or far larger than bite
     /// writes it is not read.
     #[test]
@@ -3071,6 +4102,9 @@ mod tests {
             silent_failures: 0,
             detail,
             by_launchd: Some(false),
+            install_failures: 0,
+            install_last_ms: None,
+            unreadable_since_ms: None,
         }
     }
 
@@ -3179,15 +4213,266 @@ mod tests {
             trusted_crawl_started(&b, 3 * CRAWL_DUE_MS),
             Some(2 * CRAWL_DUE_MS)
         );
-        // exactly one interval ahead: kept, the clock may have stepped
-        assert_eq!(
-            trusted_crawl_started(&b, CRAWL_DUE_MS),
-            Some(2 * CRAWL_DUE_MS)
-        );
+        // exactly one interval ahead: kept, the clock may have stepped, and
+        // read as now so it holds one interval from here (dec-1gx129)
+        assert_eq!(trusted_crawl_started(&b, CRAWL_DUE_MS), Some(CRAWL_DUE_MS));
         // further: written by a clock that was ahead
         assert_eq!(trusted_crawl_started(&b, CRAWL_DUE_MS - 1), None);
         b.crawl_started_ms = None;
         assert_eq!(trusted_crawl_started(&b, 3 * CRAWL_DUE_MS), None);
+    }
+
+    /// A fake wall clock for `sleep_until`: each sleep advances it by what
+    /// was asked, plus a jump after a given slice. Returns the outcome and
+    /// the sleeps asked for, counted, never timed.
+    fn sleep_on_a_fake_clock(
+        start_ms: u64,
+        deadline_ms: u64,
+        max_slices: u64,
+        jump: Option<(usize, i64)>,
+        stop_after: Option<usize>,
+    ) -> (WaitOutcome, Vec<u64>) {
+        let clock = std::cell::Cell::new(start_ms);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = sleep_until(
+            deadline_ms,
+            &|| clock.get(),
+            &mut |ms| {
+                asked.borrow_mut().push(ms);
+                let mut at = clock.get() + ms;
+                if let Some((slice, by)) = jump {
+                    if asked.borrow().len() == slice {
+                        at = at.saturating_add_signed(by);
+                    }
+                }
+                clock.set(at);
+            },
+            &|| stop_after.is_some_and(|after| asked.borrow().len() >= after),
+            max_slices,
+        );
+        (out, asked.into_inner())
+    }
+
+    /// int-gmrvvh#ac2: ticks are scheduled by wall-clock time, so after a
+    /// wake from sleep the next tick runs within one interval (here: at the
+    /// end of the slice the wake landed in), and a clock stepped back never
+    /// makes the wait longer than one interval of slices. A stop ends it
+    /// within one slice; a tick that overran its interval does not sleep.
+    #[test]
+    fn the_next_tick_keeps_to_the_wall_clock() {
+        let start = 1_000_000;
+        let interval = 1_000;
+        let slices = slices_in(interval);
+        assert_eq!(slices, 10);
+        assert_eq!(slices_in(250), 3, "a part slice is a slice");
+        let at_most_slices = |asked: &[u64]| asked.iter().all(|ms| *ms <= WAIT_SLICE_MS);
+
+        // normal: ten slices of 100 ms and the deadline is reached
+        let (out, asked) = sleep_on_a_fake_clock(start, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![100; 10]));
+        // what is left of the interval after a tick that took 950 ms: the
+        // last slice is cut to the deadline
+        let (out, asked) = sleep_on_a_fake_clock(start + 950, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![50]));
+
+        // a wake: the wall clock jumps an hour during the third slice, and
+        // the next tick runs at its end, not seven slices later
+        let (out, asked) =
+            sleep_on_a_fake_clock(start, start + interval, slices, Some((3, 3_600_000)), None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![100; 3]));
+
+        // a clock stepped back an hour during the second slice: the deadline
+        // is an hour away again, and the wait still ends after one
+        // interval's worth of slices
+        let (out, asked) =
+            sleep_on_a_fake_clock(start, start + interval, slices, Some((2, -3_600_000)), None);
+        assert_eq!(out, WaitOutcome::TimedOut);
+        assert_eq!(asked.len() as u64, slices);
+        assert!(at_most_slices(&asked));
+        assert!(asked.iter().sum::<u64>() <= interval);
+
+        // a stop raised during the fourth slice ends the wait at its end,
+        // and one asked for before the wait sleeps not at all
+        let (out, asked) = sleep_on_a_fake_clock(start, start + interval, slices, None, Some(4));
+        assert_eq!((out, asked), (WaitOutcome::Stopped, vec![100; 4]));
+        let (out, asked) = sleep_on_a_fake_clock(start, start + interval, slices, None, Some(0));
+        assert_eq!((out, asked), (WaitOutcome::Stopped, vec![]));
+
+        // a tick that took longer than the interval: the next one is due
+        let (out, asked) =
+            sleep_on_a_fake_clock(start + 5 * interval, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![]));
+        // the deadline exactly: due, no sleep
+        let (out, asked) =
+            sleep_on_a_fake_clock(start + interval, start + interval, slices, None, None);
+        assert_eq!((out, asked), (WaitOutcome::Satisfied, vec![]));
+    }
+
+    /// int-gmrvvh#ac2: the daemon's own crawl-start stamp is read with the
+    /// wrong-clock rule of the other stamps. Further than one interval
+    /// ahead of now it counts as nothing recorded; nearer, it holds one
+    /// interval from now and no more; at or behind now it is what it says.
+    /// The hold `crawl_due_at` names follows, so a clock stepped back
+    /// stalls a crawl for one interval at most.
+    #[test]
+    fn an_own_start_ahead_of_the_clock_holds_at_most_one_interval() {
+        let now: u64 = 100_000_000;
+        let interval = CRAWL_DUE_MS;
+        // (stamp relative to now, what it reads as, relative to now)
+        for (stamp, read_as) in [
+            (None, None),
+            (Some(-(interval as i64) * 4), Some(-(interval as i64) * 4)),
+            (Some(-60_000), Some(-60_000)),
+            (Some(0), Some(0)),
+            (Some(1), Some(0)),
+            (Some(60_000), Some(0)),
+            (Some(interval as i64), Some(0)),
+            (Some(interval as i64 + 1), None),
+            (Some(3 * 3_600_000), None),
+        ] {
+            let on = |rel: i64| now.saturating_add_signed(rel);
+            assert_eq!(
+                own_start_on_clock(stamp.map(on), now),
+                read_as.map(on),
+                "stamp {stamp:?}"
+            );
+            // what holds a crawl that is otherwise due
+            let mut input = reading("done", Some(now - 2 * interval), None);
+            input.last_spawn_ms = own_start_on_clock(stamp.map(on), now);
+            let held_until = match crawl_due_at(&input) {
+                CrawlDue::Now => now,
+                CrawlDue::At { at_ms, gate } => {
+                    assert_eq!(gate, Gate::OwnStart, "stamp {stamp:?}");
+                    at_ms
+                }
+                CrawlDue::Never => panic!("a readable state is never Never"),
+            };
+            assert!(
+                held_until <= now + interval,
+                "stamp {stamp:?} holds until {held_until}, past one interval"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac2: a tick settles the in-process stamp on the clock
+    /// before anything reads it, and stores it back: a start from before a
+    /// step back reads as now, and a start already counted as silent stays
+    /// counted under its new stamp (or is forgotten with it).
+    #[test]
+    fn a_tick_settles_its_own_start_on_the_clock() {
+        struct Forgotten;
+        impl Drop for Forgotten {
+            fn drop(&mut self) {
+                forget_starts();
+            }
+        }
+        let _forgotten = Forgotten;
+        let now = 100_000_000;
+
+        forget_starts();
+        remember_start(Some(now + 60_000));
+        *SILENT_COUNTED_FOR.lock().unwrap() = Some(now + 60_000);
+        settle_own_start(now);
+        assert_eq!(last_spawn_ms(), Some(now));
+        assert_eq!(*SILENT_COUNTED_FOR.lock().unwrap(), Some(now));
+        // the next start is no longer outweighed by the stamp from before
+        remember_start(Some(now + 1_000));
+        assert_eq!(last_spawn_ms(), Some(now + 1_000));
+
+        // further than one interval ahead: forgotten, and so is its count
+        forget_starts();
+        remember_start(Some(now + 2 * CRAWL_DUE_MS));
+        *SILENT_COUNTED_FOR.lock().unwrap() = Some(now + 2 * CRAWL_DUE_MS);
+        settle_own_start(now);
+        assert_eq!(last_spawn_ms(), None);
+        assert_eq!(*SILENT_COUNTED_FOR.lock().unwrap(), None);
+
+        // behind the clock: untouched, and so is a count for another start
+        forget_starts();
+        remember_start(Some(now - 60_000));
+        *SILENT_COUNTED_FOR.lock().unwrap() = Some(now - 120_000);
+        settle_own_start(now);
+        assert_eq!(last_spawn_ms(), Some(now - 60_000));
+        assert_eq!(*SILENT_COUNTED_FOR.lock().unwrap(), Some(now - 120_000));
+    }
+
+    /// int-gmrvvh#ac2: a clock step in either direction never starts two
+    /// crawls. Tick one starts a crawl at `t`; before tick two the clock
+    /// steps by `shift` (back or forward, small or days), and every stamp
+    /// the first crawl left is where it was. While the pidfile names a
+    /// live crawler, tick two starts nothing, whatever the clock says:
+    /// that gate is process state (the pidfile, the process table and
+    /// `.spawn.lock`, an flock in `spawn_crawl`), and no stamp enters it.
+    /// `spawn_crawl` has no clock seam to test it at, so `decide` is
+    /// tested: it is where the clock could get in. Once the crawl has
+    /// ended, a step back holds the next start no longer than its gate
+    /// would past the stamps it left (`own_start_on_clock`,
+    /// `sane_updated_at`), and a step forward lets the next one start: one
+    /// after another, never two side by side.
+    #[test]
+    fn a_clock_step_never_starts_a_second_crawl() {
+        let t: u64 = 1_000_000_000_000;
+        let interval = CRAWL_DUE_MS as i64;
+        let hour = 3_600_000_i64;
+        let shifts = [
+            -3 * 24 * hour,
+            -25 * hour,
+            -2 * hour,
+            -2 * interval,
+            -interval - 1,
+            -interval,
+            -60_000,
+            -1,
+            0,
+            1,
+            60_000,
+            interval,
+            2 * hour,
+            3 * 24 * hour,
+        ];
+        for state in [
+            "running",
+            "done",
+            "failed",
+            "cancelled",
+            "blocked",
+            "never_run",
+        ] {
+            for failures in [0, MAX_EAGER_FAILURES + 3] {
+                for shift in shifts {
+                    let now = t.saturating_add_signed(shift);
+                    let input = |alive: bool| TickInput {
+                        crawl_state: state,
+                        bulk_job: false,
+                        crawler_alive: alive,
+                        last_completed_ms: Some(t - 2 * CRAWL_DUE_MS),
+                        backfill_pending: false,
+                        updated_at_ms: (state != "never_run").then_some(t),
+                        now_ms: now,
+                        failures,
+                        failure_backoff_ms: 24 * 3_600_000,
+                        staged: 0,
+                        last_spawn_ms: own_start_on_clock(Some(t), now),
+                        blocked_reason: None,
+                        access_granted_ms: Some(t),
+                    };
+                    let case = format!("{state} failures {failures} shift {shift}");
+                    assert!(
+                        !decide(&input(true)).spawn,
+                        "{case}: a second crawl beside a live one"
+                    );
+                    // the crawl has ended: a step back holds the next start
+                    // no longer than its gate would past the stamps it left
+                    // (one interval, or the backoff of a failing crawl)
+                    if shift <= 0 {
+                        if let CrawlDue::At { at_ms, .. } = crawl_due_at(&input(false)) {
+                            let longest = backoff_ms(failures, 24 * 3_600_000).max(CRAWL_DUE_MS);
+                            assert!(at_ms <= t.max(now) + longest, "{case}: held until {at_ms}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// int-ahed10#ac4: `indexer` in `bite index status` carries the
@@ -3476,6 +4761,9 @@ mod tests {
             silent_failures: 2,
             detail: serde_json::json!({ "crawl_pid": 11 }),
             by_launchd: Some(true),
+            install_failures: 0,
+            install_last_ms: None,
+            unreadable_since_ms: None,
         };
         let text = serde_json::to_string(&beat).unwrap();
         assert_eq!(
@@ -3496,6 +4784,20 @@ mod tests {
         assert!(!serde_json::to_string(&older)
             .unwrap()
             .contains("by_launchd"));
+        // failed installs of the worker are written only while there are
+        // some, and read back as written
+        let failing = Heartbeat {
+            install_failures: 2,
+            install_last_ms: Some(6),
+            unreadable_since_ms: None,
+            ..beat
+        };
+        let text = serde_json::to_string(&failing).unwrap();
+        assert!(
+            text.ends_with(",\"install_failures\":2,\"install_last_ms\":6}"),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Heartbeat>(&text).unwrap(), failing);
     }
 
     /// int-ahed10#ac2: with no crawler alive and the last completed crawl
@@ -3547,6 +4849,155 @@ mod tests {
         assert_eq!(seen.last_completed_ms, Some(stamp - 10_000));
     }
 
+    /// dec-bj7vt1: a crawl state is moved aside only for what is in it, never
+    /// for an error reading it. A table of what a read can find: the bad
+    /// contents read `unknown` and `BadContent`, every I/O error on a plain
+    /// file `unknown` and `ReadFailed`, a file gone mid-read `never_run`.
+    #[test]
+    fn a_crawl_state_read_tells_bad_content_from_a_failed_read() {
+        use std::io::{Error as Io, ErrorKind};
+        let oversize = vec![b' '; STATE_FILE_MAX_BYTES as usize + 1];
+        let cases: Vec<(&str, std::io::Result<Vec<u8>>, &str, CrawlStateRead)> = vec![
+            (
+                "a state",
+                Ok(br#"{"state":"done"}"#.to_vec()),
+                "done",
+                CrawlStateRead::Readable,
+            ),
+            (
+                "not JSON",
+                Ok(b"{ not json".to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "no state",
+                Ok(br#"{"job_id":"x"}"#.to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "a state that is no string",
+                Ok(br#"{"state":7}"#.to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "an empty state",
+                Ok(br#"{"state":""}"#.to_vec()),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "grown past the limit since the look",
+                Ok(oversize),
+                "unknown",
+                CrawlStateRead::BadContent,
+            ),
+            (
+                "gone mid-read",
+                Err(Io::from(ErrorKind::NotFound)),
+                "never_run",
+                CrawlStateRead::Missing,
+            ),
+        ];
+        // EACCES, EIO, EMFILE, ETIMEDOUT, EPERM, EINTR and a kind of no errno
+        let failed_reads = [
+            Io::from_raw_os_error(libc::EACCES),
+            Io::from_raw_os_error(libc::EIO),
+            Io::from_raw_os_error(libc::EMFILE),
+            Io::from_raw_os_error(libc::ETIMEDOUT),
+            Io::from_raw_os_error(libc::EPERM),
+            Io::from_raw_os_error(libc::EINTR),
+            Io::from(ErrorKind::Other),
+        ];
+        let cases = cases.into_iter().chain(failed_reads.into_iter().map(|e| {
+            (
+                "an I/O error",
+                Err(e),
+                "unknown",
+                CrawlStateRead::ReadFailed,
+            )
+        }));
+        for (what, read, state, want) in cases {
+            let shown = format!("{read:?}");
+            let (seen, got) = crawl_state_of_read(read);
+            assert_eq!(seen.state, state, "{what}: {shown}");
+            assert_eq!(got, want, "{what}: {shown}");
+        }
+
+        // What is not a plain file is bad content, through the file read.
+        let dir = tempfile::Builder::new()
+            .prefix("bite-test-crawl-read-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("crawl-state.json");
+        let read = || read_crawl_state_file(dir.path()).1;
+        assert_eq!(read(), CrawlStateRead::Missing);
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(read(), CrawlStateRead::BadContent, "a directory");
+        std::fs::remove_dir(&path).unwrap();
+        let real = dir.path().join("elsewhere.json");
+        std::fs::write(&real, br#"{"state":"done"}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(read(), CrawlStateRead::BadContent, "a link");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, vec![b' '; STATE_FILE_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(read(), CrawlStateRead::BadContent, "oversize");
+        std::fs::write(&path, br#"{"state":"done"}"#).unwrap();
+        assert_eq!(read(), CrawlStateRead::Readable);
+    }
+
+    /// dec-bj7vt1: a crawl state the system would not read is never moved
+    /// aside, however long it has been so, and the read error ends the count
+    /// of it being unreadable; one whose content is bad is moved once an
+    /// interval has passed. (The only test that sets the count.)
+    #[test]
+    fn only_bad_content_moves_the_crawl_state_aside() {
+        let dir = tempfile::Builder::new()
+            .prefix("bite-test-crawl-aside-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("crawl-state.json");
+        std::fs::write(&path, br#"{"state":"done"}"#).unwrap();
+        let now = 1_791_566_600_000_u64;
+        let long_ago = now - 10 * CRAWL_DUE_MS;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(long_ago),
+                ),
+            )
+            .unwrap();
+        UNREADABLE_SINCE_MS.store(long_ago, Ordering::SeqCst);
+        assert!(!look_after_unreadable(
+            dir.path(),
+            CrawlStateRead::ReadFailed,
+            now
+        ));
+        assert!(path.exists(), "a file that could not be read stays");
+        assert_eq!(unreadable_since_ms(), None, "and the count starts over");
+
+        // Bad content: first seen now, held for an interval, then moved.
+        assert!(!look_after_unreadable(
+            dir.path(),
+            CrawlStateRead::BadContent,
+            now
+        ));
+        assert_eq!(unreadable_since_ms(), Some(now));
+        assert!(path.exists());
+        assert!(look_after_unreadable(
+            dir.path(),
+            CrawlStateRead::BadContent,
+            now + CRAWL_DUE_MS
+        ));
+        assert!(!path.exists(), "moved aside");
+        assert_eq!(unreadable_since_ms(), None);
+    }
+
     /// What a tick concludes about the last crawl a daemon started, at the
     /// granularity the worker writes: whole seconds. A crawl that fails
     /// inside the same second it started wrote its ending, and must not
@@ -3561,6 +5012,8 @@ mod tests {
             bulk: false,
             terminal: matches!(state, "done" | "failed" | "cancelled" | "blocked"),
             last_completed_ms: None,
+            backfill_edge_ms: None,
+            backfill_complete: false,
             updated_at_ms,
             failures: 0,
             reason: None,
@@ -3657,5 +5110,269 @@ mod tests {
             account_last_start(&older, false, Some(start), false),
             LastStart::Silent
         );
+    }
+
+    /// int-gmrvvh#ac5: a failed install of the crawl worker climbs the
+    /// failure ladder from its first rung, 15 minutes, doubling up to the
+    /// cap, so a missing toolchain is not tried every minute.
+    #[test]
+    fn install_hold_climbs_the_failure_ladder() {
+        const MIN_MS: u64 = 60_000;
+        for (failures, want) in [
+            (1, 15 * MIN_MS),
+            (2, 30 * MIN_MS),
+            (3, 60 * MIN_MS),
+            (4, 2 * 3_600_000),
+            (6, 8 * 3_600_000),
+            (8, DAY_MS),
+            (60, DAY_MS),
+        ] {
+            assert_eq!(
+                install_hold_ms(failures, DAY_MS),
+                want,
+                "failures {failures}"
+            );
+        }
+        assert_eq!(install_hold_ms(3, 20 * MIN_MS), 20 * MIN_MS, "the cap wins");
+    }
+
+    /// int-gmrvvh#ac3, int-gmrvvh#ac5: when a tick starts an install of the
+    /// crawl worker.
+    #[test]
+    fn install_due_waits_for_the_ladder_and_never_runs_two() {
+        use crate::helper::WorkerState::{Missing, Ready, Stale};
+        const MIN_MS: u64 = 60_000;
+        let now = 1_000 * DAY_MS;
+        let cap = DAY_MS;
+        for (state, alive, failures, last, want, why) in [
+            (Ready, false, 0, None, false, "the worker is this bite's"),
+            (
+                Ready,
+                false,
+                3,
+                Some(now - DAY_MS),
+                false,
+                "ready wins over the book",
+            ),
+            (Missing, true, 0, None, false, "an install is alive"),
+            (
+                Stale,
+                true,
+                2,
+                Some(now - DAY_MS),
+                false,
+                "an install is alive",
+            ),
+            (Missing, false, 0, None, true, "no failure yet: at once"),
+            (
+                Stale,
+                false,
+                0,
+                None,
+                true,
+                "another bite's worker: at once",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now - 14 * MIN_MS),
+                false,
+                "inside 15 min",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now - 15 * MIN_MS),
+                true,
+                "15 min passed",
+            ),
+            (
+                Missing,
+                false,
+                2,
+                Some(now - 29 * MIN_MS),
+                false,
+                "inside 30 min",
+            ),
+            (
+                Missing,
+                false,
+                2,
+                Some(now - 30 * MIN_MS),
+                true,
+                "30 min passed",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                None,
+                true,
+                "a failure with no time holds nothing",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now + 5 * MIN_MS),
+                false,
+                "a step back holds",
+            ),
+            (
+                Missing,
+                false,
+                1,
+                Some(now + 2 * DAY_MS),
+                true,
+                "a wrong clock holds nothing",
+            ),
+        ] {
+            assert_eq!(
+                install_due(state, alive, failures, last, now, cap),
+                want,
+                "{why}: {state:?} alive {alive} failures {failures} last {last:?}"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac3, int-gmrvvh#ac5: one tick's install rule: an install
+    /// that ended with no worker is a failure on the ladder, `failed` stays
+    /// on the heartbeat until the worker is ready, and a ready worker
+    /// resets it.
+    #[test]
+    fn install_step_books_failures_and_resets_on_success() {
+        use crate::helper::WorkerState::{Missing, Ready, Stale};
+        const MIN_MS: u64 = 60_000;
+        let now = 1_000 * DAY_MS;
+        let cap = DAY_MS;
+        let clean = InstallBook {
+            failures: 0,
+            last_ms: None,
+        };
+        let one = InstallBook {
+            failures: 1,
+            last_ms: Some(now - MIN_MS),
+        };
+        let old_one = InstallBook {
+            failures: 1,
+            last_ms: Some(now - 20 * MIN_MS),
+        };
+        // (state, alive, ended, crawl due, book) → (book, start, word)
+        let cases = [
+            (
+                Missing,
+                false,
+                false,
+                true,
+                clean,
+                clean,
+                true,
+                Some("installing"),
+            ),
+            (Missing, false, false, false, clean, clean, false, None),
+            (
+                Stale,
+                true,
+                false,
+                true,
+                clean,
+                clean,
+                false,
+                Some("installing"),
+            ),
+            (
+                Missing,
+                false,
+                true,
+                true,
+                clean,
+                InstallBook {
+                    failures: 1,
+                    last_ms: Some(now),
+                },
+                false,
+                Some("failed"),
+            ),
+            (Missing, false, false, true, one, one, false, Some("failed")),
+            (
+                Missing,
+                false,
+                false,
+                false,
+                one,
+                one,
+                false,
+                Some("failed"),
+            ),
+            (
+                Missing,
+                false,
+                false,
+                true,
+                old_one,
+                old_one,
+                true,
+                Some("installing"),
+            ),
+            (Ready, false, true, true, one, clean, false, None),
+            (Ready, true, false, true, old_one, clean, false, None),
+        ];
+        for (state, alive, ended, due, book, want_book, want_start, want_word) in cases {
+            let step = install_step(state, alive, ended, due, book, now, cap);
+            assert_eq!(
+                step,
+                InstallStep {
+                    book: want_book,
+                    start: want_start,
+                    word: want_word,
+                },
+                "{state:?} alive {alive} ended {ended} due {due} {book:?}"
+            );
+        }
+    }
+
+    /// The install a daemon started is known by its `ps` lines: the bite
+    /// binary with `install-helper` among its arguments, and not a zombie.
+    #[test]
+    fn an_install_process_is_bite_install_helper_and_not_a_zombie() {
+        let args = "/opt/bite/bin/bite install-helper --force";
+        assert!(is_install_process("S    /opt/bite/bin/bite", args));
+        assert!(is_install_process("R+ /Applications/My Tools/bite", args));
+        assert!(
+            !is_install_process("Z    /opt/bite/bin/bite", args),
+            "exited"
+        );
+        assert!(!is_install_process(
+            "S /opt/bite/bin/bite",
+            "/opt/bite/bin/bite daemon run"
+        ));
+        assert!(!is_install_process(
+            "S /usr/bin/swift",
+            "swift build install-helper"
+        ));
+        assert!(!is_install_process("", args), "no process");
+    }
+
+    /// The heartbeat before this field reads as no failed install, and one
+    /// with none recorded leaves its time out.
+    #[test]
+    fn a_heartbeat_without_install_fields_reads_as_none() {
+        let old: Heartbeat = serde_json::from_value(json!({
+            "last_tick_ms": 1, "action": "none", "pid": 2, "version": "0.5.0",
+            "crawl_started_ms": null,
+        }))
+        .unwrap();
+        assert_eq!(old.install_failures, 0);
+        assert_eq!(old.install_last_ms, None);
+        let written = serde_json::to_value(&old).unwrap();
+        assert!(written.get("install_last_ms").is_none(), "{written}");
+        let back: Heartbeat = serde_json::from_value(json!({
+            "last_tick_ms": 1, "action": "none", "pid": 2, "version": "0.6.0",
+            "crawl_started_ms": null, "install_failures": 2, "install_last_ms": 9,
+        }))
+        .unwrap();
+        assert_eq!((back.install_failures, back.install_last_ms), (2, Some(9)));
     }
 }

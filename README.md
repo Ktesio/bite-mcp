@@ -151,7 +151,13 @@ bite daemon run (Rust): ticks every minute, starts a crawl when one is
    (`bite doctor --json` for scripts — same report, same exit codes).
 4. The indexer runs on its own from here: `bite daemon status` shows
    whether it is installed and alive, and `bite daemon uninstall` removes
-   it — see [docs/configuration.md](docs/configuration.md).
+   it — see [docs/configuration.md](docs/configuration.md). It keeps going
+   through what a Mac does to it: it ticks by the wall clock (a wake from
+   sleep ticks at once), installs its own crawl worker when it is missing
+   or from another bite, resumes Mail's 365-day backfill where it stopped,
+   rebuilds an index it cannot open (keeping the old one aside), and moves
+   a crawl state it cannot read out of the way; `bite index status` says
+   when any of that happened.
 
 ## Development
 

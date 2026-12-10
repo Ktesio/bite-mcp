@@ -198,6 +198,185 @@ pub enum IndexError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Other(String),
+    /// The store's own files could not be loaded at all: the storage
+    /// library gave up on them with a panic, as it does on a manifest that
+    /// is not one (see `EntityIndex::open`).
+    #[error("the index store could not be loaded: {0}")]
+    Corrupt(String),
+}
+
+/// Why `EntityIndex::open` failed, for the one caller that may act on it:
+/// the resident indexer moves a corrupt store aside and starts an empty
+/// one (dec-sp347e), and leaves the rest alone, since moving the store
+/// would not help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOpenFailure {
+    /// The store says something about its own contents that only a new
+    /// store fixes: a manifest that is not one (the storage library's
+    /// panic), cut short, or gone from a table that is listed, or a schema
+    /// this build's own table cannot have.
+    Corrupt,
+    /// Anything else, unknown errors included: a permission, a lock another
+    /// process holds, a full disk or a quota, a folder missing or not
+    /// writable, a network volume gone, a system out of files or memory, a
+    /// store a newer bite wrote. The same store may open once that is
+    /// fixed, so it is left where it is.
+    Environment,
+}
+
+/// The `io::ErrorKind`s that are about the place the store lives in, not
+/// about what it holds. `NotFound` is among them: a file listed a moment
+/// ago and gone now is a writer pruning beside this open, and a folder
+/// that is not there is not the store's to fix.
+fn io_kind_is_environment(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        PermissionDenied
+            | ReadOnlyFilesystem
+            | StorageFull
+            | QuotaExceeded
+            | WouldBlock
+            | ResourceBusy
+            | OutOfMemory
+            | Interrupted
+            | TimedOut
+            | NotFound
+    )
+}
+
+/// The errnos that say the same where no `io::Error` survived the layers
+/// above it, read from the `(os error N)` its text keeps, as macOS and
+/// Linux number them: EPERM 1, EINTR 4, EIO 5, ENXIO 6, EAGAIN (35 / 11),
+/// ENOMEM 12, EACCES 13, EBUSY 16, ENODEV 19, ENFILE 23, EMFILE 24,
+/// ENOSPC 28, EROFS 30, ENOTCONN (57 / 107), ETIMEDOUT (60 / 110),
+/// EHOSTDOWN (64 / 112), ENETDOWN (50 / 100), EDQUOT (69 / 122), ESTALE
+/// (70 / 116) and ENOLCK (77 / 37). The table is a floor, not the rule:
+/// an error it does not name is the environment as well.
+const ENVIRONMENT_ERRNOS: [u32; 27] = [
+    1, 4, 5, 6, 11, 12, 13, 16, 19, 23, 24, 28, 30, 35, 37, 50, 57, 60, 64, 69, 70, 77, 100, 107,
+    110, 112, 116,
+];
+
+/// The words the same errnos print as, for an error that kept the words
+/// and dropped the number.
+const ENVIRONMENT_WORDS: [&str; 19] = [
+    "permission denied",
+    "operation not permitted",
+    "no space left on device",
+    "disk quota exceeded",
+    "read-only file system",
+    "resource temporarily unavailable",
+    "resource busy",
+    "too many open files",
+    "cannot allocate memory",
+    "stale file handle",
+    "stale nfs file handle",
+    "timed out",
+    "i/o error",
+    "input/output error",
+    "device not configured",
+    "no such device",
+    "not connected",
+    "host is down",
+    "no locks available",
+];
+
+/// Words a store written by a newer bite (a newer storage library) is
+/// refused with. Such a store is valid: a daemon about to step aside for
+/// the newer bite must never move it.
+const VERSION_SKEW_WORDS: [&str; 5] = [
+    "cannot be read by this version",
+    "upgrade",
+    "newer version",
+    "not supported",
+    "unsupported",
+];
+
+/// What the storage library says, in its own words, about a file of the
+/// store that is cut short: a manifest read past its end.
+const TRUNCATED_WORDS: [&str; 2] = ["does not have sufficient data", "invalid range"];
+
+/// Does `text` (lowercase) name an environment errno, by number or words?
+fn text_names_environment(text: &str) -> bool {
+    let by_number = text.split("os error ").skip(1).any(|rest| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits
+            .parse::<u32>()
+            .is_ok_and(|errno| ENVIRONMENT_ERRNOS.contains(&errno))
+    });
+    by_number || ENVIRONMENT_WORDS.iter().any(|words| text.contains(words))
+}
+
+/// Classify a failed `EntityIndex::open`. Corrupt only for what the store
+/// says about its own contents, and only in the forms it is known to say
+/// it: the storage library's panic on a manifest that is not one
+/// (`IndexError::Corrupt`), a manifest cut short, a table that is listed
+/// with no versions, a schema this build's own table cannot have.
+/// Everything else is the environment and leaves the store alone, unknown
+/// errors included: moving a store aside costs the whole index, and an
+/// error nobody has seen yet is no reason to. Anything in the error's chain
+/// that names the environment (an `io::Error` of such a kind or errno, or
+/// text naming one) or a store a newer bite wrote wins over a marker.
+pub fn classify_open_error(e: &IndexError) -> StoreOpenFailure {
+    let mut text = String::new();
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = next {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            let errno = io.raw_os_error().and_then(|n| u32::try_from(n).ok());
+            if io_kind_is_environment(io.kind())
+                || errno.is_some_and(|n| ENVIRONMENT_ERRNOS.contains(&n))
+            {
+                return StoreOpenFailure::Environment;
+            }
+        }
+        text.push_str(&err.to_string().to_lowercase());
+        text.push('\n');
+        next = err.source();
+    }
+    if text_names_environment(&text) || VERSION_SKEW_WORDS.iter().any(|w| text.contains(w)) {
+        return StoreOpenFailure::Environment;
+    }
+    let says_corrupt = match e {
+        IndexError::Corrupt(_) => true,
+        IndexError::Lance(lancedb::Error::TableNotFound { .. } | lancedb::Error::Schema { .. }) => {
+            true
+        }
+        IndexError::Lance(_) => TRUNCATED_WORDS.iter().any(|w| text.contains(w)),
+        _ => false,
+    };
+    if says_corrupt {
+        StoreOpenFailure::Corrupt
+    } else {
+        StoreOpenFailure::Environment
+    }
+}
+
+/// The writer lock of the store at `dir` (`<dir>/.writer.lock`), taken
+/// without waiting: what `EntityIndex::lock_writer` takes, for a caller
+/// that holds no open store. The resident indexer takes it on a store that
+/// cannot be opened before it moves the store aside, since the lock file
+/// moves with the folder: a writer in another process that holds it is
+/// left to finish (`LockError::Busy`).
+pub fn lock_store_writer(dir: &Path) -> Result<WriteGuard, LockError> {
+    let path = dir.join(".writer.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|_| LockError::Busy)?;
+    bite_core::fsops::tighten_file(&path)?;
+    Ok(WriteGuard { _file: file })
+}
+
+/// A panic's message, for the error it turns into.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| text.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no message".to_string())
 }
 
 /// Held only for the duration of a write. Multiple bite processes (MCP
@@ -344,21 +523,36 @@ impl EntityIndex {
             conn,
         };
         index.rt.block_on(async { index.ensure_table().await })?;
+        index.load_table()?;
         Ok(index)
+    }
+
+    /// Load the table's latest manifest once, so a store whose own files
+    /// cannot be read fails here, at open, and not at the first query. A
+    /// manifest that is not one makes the storage library panic, which is
+    /// caught and reported as `IndexError::Corrupt`. A table listed and then
+    /// gone (an `index wipe` beside this open drops and creates it again)
+    /// is looked for once more.
+    fn load_table(&self) -> Result<(), IndexError> {
+        let attempt = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.rt.block_on(async { self.table().await.map(|_| ()) })
+            }))
+            .unwrap_or_else(|panic| Err(IndexError::Corrupt(panic_text(panic.as_ref()))))
+        };
+        match attempt() {
+            Err(IndexError::Lance(lancedb::Error::TableNotFound { .. })) => {
+                self.rt.block_on(async { self.ensure_table().await })?;
+                attempt()
+            }
+            loaded => loaded,
+        }
     }
 
     /// Acquire the short-lived writer lock (non-blocking). Callers treat
     /// LockError::Busy as "skip this round, retry later".
     pub fn lock_writer(&self) -> Result<WriteGuard, LockError> {
-        let path = self.dir.join(".writer.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| LockError::Busy)?;
-        bite_core::fsops::tighten_file(&path)?;
-        Ok(WriteGuard { _file: file })
+        lock_store_writer(&self.dir)
     }
 
     /// Make sure the table is there. Two bite processes can reach a fresh
@@ -1088,6 +1282,335 @@ mod tests {
         assert!(
             failures.is_empty(),
             "{openers} openers of one fresh store; these failed: {failures:?}"
+        );
+    }
+
+    /// int-gmrvvh#ac4: the indexer moves a store aside only when it is the
+    /// store's own contents that cannot be read. A table of errors as the
+    /// layers below hand them over: whatever names the environment, at any
+    /// depth of the chain or only in its text, leaves the store alone, and
+    /// so do a store a newer bite wrote and every error no marker names.
+    #[test]
+    fn an_open_failure_is_corrupt_only_when_the_store_says_so_about_itself() {
+        use std::io::{Error as Io, ErrorKind};
+        use StoreOpenFailure::{Corrupt, Environment};
+
+        let boxed = |e: Io| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) };
+        let other = |message: &str, source: Option<Box<dyn std::error::Error + Send + Sync>>| {
+            IndexError::Lance(lancedb::Error::Other {
+                message: message.to_string(),
+                source,
+            })
+        };
+        let cases: Vec<(&str, IndexError, StoreOpenFailure)> = vec![
+            // the folder and the runtime: always the environment
+            (
+                "permission denied on the folder",
+                IndexError::Io(Io::from(ErrorKind::PermissionDenied)),
+                Environment,
+            ),
+            (
+                "the store's path is a file",
+                IndexError::Io(Io::from(ErrorKind::NotADirectory)),
+                Environment,
+            ),
+            (
+                "no threads for the runtime",
+                IndexError::Io(Io::from(ErrorKind::Other)),
+                Environment,
+            ),
+            (
+                "the library cannot create the folder",
+                IndexError::Lance(lancedb::Error::CreateDir {
+                    path: "x".into(),
+                    source: Io::from(ErrorKind::Other),
+                }),
+                Environment,
+            ),
+            (
+                "a runtime error",
+                IndexError::Lance(lancedb::Error::Runtime {
+                    message: "worker gone".into(),
+                }),
+                Environment,
+            ),
+            (
+                "a timeout",
+                IndexError::Lance(lancedb::Error::Timeout {
+                    message: "slow disk".into(),
+                }),
+                Environment,
+            ),
+            // an io::Error deep in the chain decides by its kind or errno
+            (
+                "a lock another process holds",
+                other("cannot lock", Some(boxed(Io::from(ErrorKind::WouldBlock)))),
+                Environment,
+            ),
+            (
+                "a full disk",
+                other("write", Some(boxed(Io::from(ErrorKind::StorageFull)))),
+                Environment,
+            ),
+            (
+                "a quota",
+                other("write", Some(boxed(Io::from(ErrorKind::QuotaExceeded)))),
+                Environment,
+            ),
+            (
+                "a read-only volume",
+                other(
+                    "write",
+                    Some(boxed(Io::from(ErrorKind::ReadOnlyFilesystem))),
+                ),
+                Environment,
+            ),
+            (
+                "too many open files, by errno",
+                other("open", Some(boxed(Io::from_raw_os_error(24)))),
+                Environment,
+            ),
+            (
+                "a file pruned beside the open",
+                other("read", Some(boxed(Io::from(ErrorKind::NotFound)))),
+                Environment,
+            ),
+            // only the text is left
+            (
+                "permission denied, as text",
+                IndexError::Other("Unable to walk dir: Permission denied (os error 13)".into()),
+                Environment,
+            ),
+            (
+                "a full disk, as text",
+                other("Generic LocalFileSystem error: (os error 28)", None),
+                Environment,
+            ),
+            (
+                "EPERM, as words",
+                other("Operation not permitted", None),
+                Environment,
+            ),
+            // the errnos and words a network volume, a full system or a
+            // flaky disk gives, by number and by words
+            (
+                "a stale file handle, as text",
+                other("read manifest: Stale NFS file handle (os error 70)", None),
+                Environment,
+            ),
+            (
+                "a timeout, as words",
+                other("Operation timed out", None),
+                Environment,
+            ),
+            (
+                "an I/O error, as words",
+                IndexError::Other("read: Input/output error".into()),
+                Environment,
+            ),
+            (
+                "a volume gone, by errno",
+                other("open", Some(boxed(Io::from_raw_os_error(6)))),
+                Environment,
+            ),
+            (
+                "no locks available, by errno",
+                other("lock", Some(boxed(Io::from_raw_os_error(77)))),
+                Environment,
+            ),
+            // what the store says about itself
+            (
+                "a manifest that is not one",
+                IndexError::Corrupt("attempt to subtract with overflow".into()),
+                Corrupt,
+            ),
+            (
+                "a table listed with no versions",
+                IndexError::Lance(lancedb::Error::TableNotFound {
+                    name: "entities".into(),
+                    source: "Dataset at path index.lance/entities.lance was not found".into(),
+                }),
+                Corrupt,
+            ),
+            (
+                "a schema this build's table cannot have",
+                IndexError::Lance(lancedb::Error::Schema {
+                    message: "field `title` mismatches the table".into(),
+                }),
+                Corrupt,
+            ),
+            (
+                "a manifest cut short",
+                other(
+                    "does not have sufficient data, len: 3, bytes: b\"\\xf8\\0\\0\"",
+                    None,
+                ),
+                Corrupt,
+            ),
+            (
+                "a truncated file",
+                other("Invalid range 0..2906 for object of size 2 bytes", None),
+                Corrupt,
+            ),
+            // a store a newer bite wrote is valid: never moved
+            (
+                "a version this build cannot read",
+                other(
+                    "This dataset cannot be read by this version of Lance. Please upgrade Lance to read this dataset. Flags: 262144",
+                    None,
+                ),
+                Environment,
+            ),
+            (
+                "an unsupported manifest version",
+                other("unsupported manifest version 9", None),
+                Environment,
+            ),
+            (
+                "a version this build cannot read, beside a truncation marker",
+                other("invalid range: unsupported file version 3.0", None),
+                Environment,
+            ),
+            // and whatever nobody has seen yet leaves the store alone
+            (
+                "a folder where a file should be",
+                other("walk", Some(boxed(Io::from(ErrorKind::NotADirectory)))),
+                Environment,
+            ),
+            (
+                "an arrow mismatch, not the table's",
+                IndexError::Other("arrow schema mismatch: expected Utf8".into()),
+                Environment,
+            ),
+            (
+                "an error nobody has seen",
+                other("the object store said no", None),
+                Environment,
+            ),
+            (
+                "a JSON error",
+                IndexError::Json(serde_json::from_str::<u8>("x").unwrap_err()),
+                Environment,
+            ),
+        ];
+        for (what, error, expected) in cases {
+            assert_eq!(classify_open_error(&error), expected, "{what}: {error}");
+        }
+    }
+
+    /// int-gmrvvh#ac4: the lock a store's folder is taken by, without an
+    /// open store, is the one every writer takes: one held by a writer is
+    /// busy, and free again once the writer lets go.
+    #[test]
+    fn the_store_writer_lock_without_a_store_is_the_writers_lock() {
+        let dir = temp_dir("writer-lock");
+        let idx = EntityIndex::open(&dir).expect("a store");
+        let held = idx.lock_writer().expect("the writer's lock");
+        assert!(matches!(lock_store_writer(&dir), Err(LockError::Busy)));
+        drop(held);
+        let taken = lock_store_writer(&dir).expect("free once the writer lets go");
+        assert!(matches!(idx.lock_writer(), Err(LockError::Busy)));
+        drop(taken);
+    }
+
+    /// Every file under `dir`, at any depth.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    /// A store with two rows in it, written and closed.
+    fn store_with_rows(dir: &Path) {
+        let idx = EntityIndex::open(dir).expect("a fresh store");
+        idx.ingest(&[
+            record("mail", "1", "one", "first", None),
+            record("mail", "2", "two", "second", None),
+        ])
+        .expect("rows");
+    }
+
+    /// int-gmrvvh#ac4: a real store whose own files are broken fails at
+    /// `open` (not at the first query), and the classifier calls it
+    /// corrupt: manifests overwritten with garbage, manifests cut short,
+    /// and a table whose versions are gone.
+    #[test]
+    fn a_store_with_broken_files_fails_to_open_as_corrupt() {
+        type Break = fn(&Path);
+        let breaks: [(&str, Break); 3] = [
+            ("manifests overwritten", |table| {
+                for file in files_under(&table.join("_versions")) {
+                    std::fs::write(file, b"not a manifest, not at all").expect("overwrite");
+                }
+            }),
+            ("manifests cut short", |table| {
+                for file in files_under(&table.join("_versions")) {
+                    let whole = std::fs::read(&file).expect("manifest");
+                    std::fs::write(&file, &whole[..whole.len().min(3)]).expect("truncate");
+                }
+            }),
+            ("versions gone", |table| {
+                std::fs::remove_dir_all(table.join("_versions")).expect("remove versions");
+            }),
+        ];
+        for (what, break_it) in breaks {
+            let dir = temp_dir("corrupt");
+            store_with_rows(&dir);
+            break_it(&dir.join("entities.lance"));
+            let error = match EntityIndex::open(&dir) {
+                Ok(_) => panic!("{what}: a broken store opened"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                classify_open_error(&error),
+                StoreOpenFailure::Corrupt,
+                "{what}: {error}"
+            );
+        }
+    }
+
+    /// int-gmrvvh#ac4: a store the process may not read is the environment's
+    /// to fix, not corrupt: the table's folder at mode 000. (Root reads it
+    /// anyway, so the case cannot be made there.)
+    #[test]
+    fn a_store_this_process_may_not_read_fails_to_open_as_environment() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("denied");
+        // The scratch dir is this process's own: its owner is our uid.
+        if std::fs::metadata(&dir).expect("scratch dir").uid() == 0 {
+            eprintln!("skipped: root reads a folder at mode 000");
+            return;
+        }
+        store_with_rows(&dir);
+        let table = dir.join("entities.lance");
+        std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        // Put the mode back however the test ends, so the scratch dir can go.
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(table);
+        let error = match EntityIndex::open(&dir) {
+            Ok(_) => panic!("a store this process may not read opened"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            classify_open_error(&error),
+            StoreOpenFailure::Environment,
+            "{error}"
         );
     }
 

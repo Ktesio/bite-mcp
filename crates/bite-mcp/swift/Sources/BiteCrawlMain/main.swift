@@ -6,7 +6,10 @@
 //                               (Calendar, Reminders, Contacts, Notes,
 //                               Messages)
 //                               (delta window since the last completed crawl
-//                               when fresh; --full forces the full schedule)
+//                               when fresh, then the backfill resumed from
+//                               its cursor until it reaches the horizon;
+//                               --full resets the cursor and forces the full
+//                               schedule)
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
 //   --probe-mail [--ask]        doctor diagnostic (one-shot Mail OSA probe;
 //                               only --ask may show the automation dialog,

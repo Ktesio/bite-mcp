@@ -147,17 +147,402 @@ pub(crate) fn staged_batch_count_in(dir: &std::path::Path) -> usize {
 /// lazy initialization — one thread opens the store, everyone else clones
 /// the `Arc`. It is deliberately never held across queries or maintenance.
 fn shared_index() -> Result<Arc<bite_index::EntityIndex>, BiteError> {
+    shared_index_raw().map_err(|e| {
+        BiteError::from(BridgeError::new(
+            "index_unavailable",
+            format!("cannot open entity index: {e}"),
+        ))
+    })
+}
+
+/// `shared_index` with the store's own error, which the daemon classifies
+/// (see `daemon_store_check`).
+fn shared_index_raw() -> Result<Arc<bite_index::EntityIndex>, bite_index::IndexError> {
     let mut guard = INDEX.lock().unwrap();
     if guard.is_none() {
-        let index = bite_index::EntityIndex::open(&dir()).map_err(|e| {
-            BridgeError::new(
-                "index_unavailable",
-                format!("cannot open entity index: {e}"),
-            )
-        })?;
-        *guard = Some(Arc::new(index));
+        *guard = Some(Arc::new(bite_index::EntityIndex::open(&dir())?));
     }
     Ok(Arc::clone(guard.as_ref().unwrap()))
+}
+
+// ── a store that cannot be opened (dec-sp347e, int-gmrvvh#ac4) ──
+
+/// What a store moved aside is renamed to, in the same folder, followed by
+/// the epoch ms of the move.
+pub(crate) const CORRUPT_STORE_PREFIX: &str = "index.lance.corrupt-";
+
+/// The record of the last rebuild, in the data dir: `{"at_ms": N,
+/// "kept_as": "index.lance.corrupt-N", "crawl_state_cleared": bool}`, a
+/// file name and never a path.
+const REBUILT_FILE: &str = "index-rebuilt.json";
+
+/// How long `bite index status` shows `rebuilt` after a rebuild.
+pub(crate) const REBUILT_SHOWN_MS: u64 = 30 * 86_400_000;
+
+/// The crawl state's keys a rebuild clears, so the next crawl is a full
+/// one: Mail's watermark, its backfill cursor and verdict, and the mirrors
+/// record. Every other key (the failures, the job, the state) is kept.
+const CLEARED_BY_REBUILD: [&str; 4] = [
+    "mail_completed_at",
+    "backfill_edge_ms",
+    "backfill_complete",
+    "mirrors",
+];
+
+/// Is `name` a store moved aside: the prefix and the digits of its ms?
+pub(crate) fn is_corrupt_store_name(name: &str) -> bool {
+    name.strip_prefix(CORRUPT_STORE_PREFIX)
+        .is_some_and(|ms| (1..=20).contains(&ms.len()) && ms.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The stores moved aside in `data`, newest first, as file names.
+fn corrupt_stores_in(data: &std::path::Path) -> Vec<String> {
+    let mut kept: Vec<(u64, String)> = std::fs::read_dir(data)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| is_corrupt_store_name(name))
+                .filter_map(|name| {
+                    let ms = name[CORRUPT_STORE_PREFIX.len()..].parse().ok()?;
+                    Some((ms, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    kept.sort_by(|a, b| b.cmp(a));
+    kept.into_iter().map(|(_, name)| name).collect()
+}
+
+/// What a daemon tick found when it looked at the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoreCheck {
+    /// The store is open, or there is none yet to look at.
+    Ready,
+    /// It could not be opened and its own files were at fault: it was
+    /// moved aside under `kept_as` and an empty one opened.
+    Rebuilt { kept_as: String },
+    /// It could not be opened for a reason around it (a permission, a
+    /// lock, a full disk): left as it is, and the steps that need it say
+    /// why.
+    Unavailable,
+    /// Its own files are at fault, and a writer in another process (a
+    /// `bite mcp` server, the CLI) holds its writer lock: left for a later
+    /// tick, since the lock file moves with the folder and that writer
+    /// would go on writing into the store moved aside.
+    Busy,
+    /// Its own files are at fault, and the last rebuild is less than
+    /// `REBUILD_EVERY_MS` old: left as it is, so a store that keeps failing
+    /// is not moved aside again on every tick.
+    RebuiltRecently,
+}
+
+/// At most one rebuild in this long: a store that fails again soon after
+/// one is left where it is, and the heartbeat says so.
+pub(crate) const REBUILD_EVERY_MS: u64 = 6 * 3_600_000;
+
+/// How long a tick waits before it looks again at a store that read as
+/// corrupt, before it acts on that.
+const STORE_SECOND_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// For the daemon's tick only: open the store the way every index call
+/// does, and when that fails because the store's own files cannot be read,
+/// move it aside (kept, never deleted) and open an empty one in its place.
+/// A `bite mcp` server never does this: it reports `index_unavailable`.
+/// An error is a rebuild that could not be finished, reported with nothing
+/// left half done.
+pub(crate) fn daemon_store_check(now_ms: u64) -> Result<StoreCheck, String> {
+    let data = bite_core::config::data_dir();
+    let store = dir();
+    // A rebuild a killed daemon left half way is finished or undone first.
+    settle_pending_rebuild(&data);
+    // No store yet: the first index call creates one, and nothing can be
+    // wrong with what is not there. One already open is handed back as it
+    // is, at no cost.
+    if std::fs::symlink_metadata(&store).is_err() {
+        return Ok(StoreCheck::Ready);
+    }
+    let error = match shared_index_raw() {
+        Ok(_) => return Ok(StoreCheck::Ready),
+        Err(e) => e,
+    };
+    if bite_index::classify_open_error(&error) != bite_index::StoreOpenFailure::Corrupt {
+        return Ok(StoreCheck::Unavailable);
+    }
+    // A second look a moment later: a store another process is creating
+    // right now (its table listed, its first manifest not yet written)
+    // reads as a table with no versions, and is whole by then.
+    std::thread::sleep(STORE_SECOND_LOOK);
+    let error = match shared_index_raw() {
+        Ok(_) => return Ok(StoreCheck::Ready),
+        Err(e) if bite_index::classify_open_error(&e) == bite_index::StoreOpenFailure::Corrupt => e,
+        Err(_) => return Ok(StoreCheck::Unavailable),
+    };
+    if rebuilt_recently(read_rebuilt(&data).as_ref(), now_ms) {
+        eprintln!(
+            "bite daemon: the index store cannot be opened ({error}); it was rebuilt less than \
+             {} hours ago, so it is left as it is",
+            REBUILD_EVERY_MS / 3_600_000
+        );
+        return Ok(StoreCheck::RebuiltRecently);
+    }
+    eprintln!("bite daemon: the index store cannot be opened ({error}); moving it aside");
+    rebuild_store(
+        &data,
+        &store,
+        now_ms,
+        |from, to| std::fs::rename(from, to),
+        || shared_index_raw().map(|_| ()).map_err(|e| e.to_string()),
+    )
+}
+
+/// Was the store rebuilt less than `REBUILD_EVERY_MS` ago, by `record`? A
+/// stamp ahead of the clock counts as now: a wrong clock must not let the
+/// store be moved aside on every tick. Pure.
+pub(crate) fn rebuilt_recently(record: Option<&Value>, now_ms: u64) -> bool {
+    record
+        .and_then(|record| record["at_ms"].as_u64())
+        .is_some_and(|at_ms| now_ms.saturating_sub(at_ms.min(now_ms)) < REBUILD_EVERY_MS)
+}
+
+/// Move the store at `store` aside as `index.lance.corrupt-<ms>` in `data`,
+/// open an empty store in its place (`open`) and record the rebuild in
+/// `index-rebuilt.json`, in an order that never leaves half of it done:
+///
+/// 1. the store's writer lock is taken, without waiting; a writer that
+///    holds it is `Busy`, and nothing is touched;
+/// 2. the record is written, marked `pending`, with the name the store
+///    will be kept as and the record it replaces (`previous`);
+/// 3. the store is renamed (`rename`), still under its lock; when that
+///    fails the record is put back as it was;
+/// 4. the empty store is opened; when that fails the store is renamed back
+///    and the record put back, or, when an empty folder is already in the
+///    way, the rebuild stands as done and the error says so;
+/// 5. the record loses its `pending` mark.
+///
+/// A daemon killed between two steps leaves a `pending` record, which the
+/// next tick finishes or undoes by whether the kept name is on disk
+/// (`settle_pending_rebuild`). The crawl state is cleared by
+/// `clear_crawl_state_after_rebuild`, once no crawl is alive to write back
+/// what it read before. `purge-scopes.json` is not touched: it lives
+/// beside the store, so the scopes keep their rows out of the new one.
+fn rebuild_store(
+    data: &std::path::Path,
+    store: &std::path::Path,
+    now_ms: u64,
+    rename: impl Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    open: impl FnOnce() -> Result<(), String>,
+) -> Result<StoreCheck, String> {
+    let mut at_ms = now_ms;
+    let kept_as = loop {
+        let name = format!("{CORRUPT_STORE_PREFIX}{at_ms}");
+        if std::fs::symlink_metadata(data.join(&name)).is_err() {
+            break name;
+        }
+        at_ms += 1;
+    };
+    let kept = data.join(&kept_as);
+    let lock = match bite_index::lock_store_writer(store) {
+        Ok(lock) => lock,
+        Err(bite_index::LockError::Busy) => return Ok(StoreCheck::Busy),
+        Err(bite_index::LockError::Io(e)) => {
+            return Err(format!(
+                "cannot lock the index store to move it aside, so it is left where it is: {e}"
+            ))
+        }
+    };
+    let record_path = data.join(REBUILT_FILE);
+    let previous = read_rebuilt(data);
+    let done = json!({ "at_ms": now_ms, "kept_as": kept_as, "crawl_state_cleared": false });
+    let mut pending = done.clone();
+    pending["pending"] = json!(true);
+    pending["previous"] = previous.clone().unwrap_or(Value::Null);
+    bite_core::fsops::write_private(
+        &record_path,
+        &serde_json::to_vec(&pending).unwrap_or_default(),
+    )
+    .map_err(|e| {
+        format!("cannot record the rebuild of the index store, so it is left where it is: {e}")
+    })?;
+    if let Err(e) = rename(store, &kept) {
+        put_back_record(&record_path, previous.as_ref());
+        return Err(format!(
+            "cannot move the index store aside, so it is left where it is: {e}"
+        ));
+    }
+    drop(lock);
+    if let Err(e) = open() {
+        // Only an empty folder the open made goes; anything in it stays.
+        let _ = std::fs::remove_dir(store);
+        if rename(&kept, store).is_ok() {
+            put_back_record(&record_path, previous.as_ref());
+            return Err(format!(
+                "cannot open an empty index store, so the old one was put back: {e}"
+            ));
+        }
+        write_rebuilt(&record_path, &done);
+        return Err(format!(
+            "cannot open an empty index store; the old one is kept as `{kept_as}`: {e}"
+        ));
+    }
+    write_rebuilt(&record_path, &done);
+    Ok(StoreCheck::Rebuilt { kept_as })
+}
+
+/// Write the rebuild record, best effort: a record still marked `pending`
+/// is finished by the next tick (`settle_pending_rebuild`).
+fn write_rebuilt(path: &std::path::Path, record: &Value) {
+    if let Err(e) =
+        bite_core::fsops::write_private(path, &serde_json::to_vec(record).unwrap_or_default())
+    {
+        eprintln!("bite daemon: cannot record the rebuild of the index store: {e}");
+    }
+}
+
+/// Put the rebuild record back as it was before a rebuild that did not
+/// happen: the record it replaced, or none.
+fn put_back_record(path: &std::path::Path, previous: Option<&Value>) {
+    let undone = match previous {
+        Some(previous) => {
+            bite_core::fsops::write_private(path, &serde_json::to_vec(previous).unwrap_or_default())
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(e) = undone {
+        eprintln!("bite daemon: cannot undo the record of a rebuild that did not happen: {e}");
+    }
+}
+
+/// A rebuild record still marked `pending` was left by a daemon killed in
+/// the middle of `rebuild_store`: when the store was moved (its kept name
+/// is on disk) the rebuild stands and the mark goes; when it was not, the
+/// record goes back to the one it replaced.
+fn settle_pending_rebuild(data: &std::path::Path) {
+    let Some(mut record) = read_rebuilt(data) else {
+        return;
+    };
+    if record.get("pending").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let path = data.join(REBUILT_FILE);
+    let moved = record["kept_as"]
+        .as_str()
+        .filter(|name| is_corrupt_store_name(name))
+        .is_some_and(|name| std::fs::symlink_metadata(data.join(name)).is_ok());
+    if moved {
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("pending");
+            fields.remove("previous");
+        }
+        write_rebuilt(&path, &record);
+    } else {
+        let previous = record
+            .get("previous")
+            .filter(|previous| previous.is_object())
+            .cloned();
+        put_back_record(&path, previous.as_ref());
+    }
+}
+
+/// The rebuild record in `data`, read as a plain file of a sane size.
+fn read_rebuilt(data: &std::path::Path) -> Option<Value> {
+    serde_json::from_slice(&crate::daemon::read_state_file(&data.join(REBUILT_FILE)).ok()?).ok()
+}
+
+/// The rebuild record in `data` when it is one that happened: not one a
+/// rebuild under way (or killed half way) marked `pending`.
+fn read_rebuilt_done(data: &std::path::Path) -> Option<Value> {
+    read_rebuilt(data).filter(|record| record.get("pending").and_then(Value::as_bool) != Some(true))
+}
+
+/// After a rebuild, clear the crawl state's watermark, backfill cursor and
+/// mirrors record, so the next crawl is a full one into the empty store.
+/// Waits for a tick with no crawl alive: a live worker writes back what it
+/// read when it started. Under the spawn lock, so no crawl starts between
+/// the look and the write; a lock another spawner holds is the next tick's
+/// turn. Every other key is kept, and the file is replaced atomically. A
+/// crawl state that cannot be read is left: it is moved aside on its own,
+/// and then the next crawl is a full one anyway. True when it cleared
+/// something this tick.
+pub(crate) fn clear_crawl_state_after_rebuild() -> Result<bool, String> {
+    let data = bite_core::config::data_dir();
+    let Some(mut record) = read_rebuilt_done(&data) else {
+        return Ok(false);
+    };
+    if record["crawl_state_cleared"].as_bool() != Some(false) {
+        return Ok(false);
+    }
+    let Some(_spawn_lock) = take_spawn_lock().map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if crawl_running() {
+        return Ok(false);
+    }
+    let path = data.join("crawl-state.json");
+    let mut cleared = false;
+    if let Ok(text) = crate::daemon::read_state_file(&path) {
+        if let Ok(Value::Object(mut state)) = serde_json::from_slice::<Value>(&text) {
+            for key in CLEARED_BY_REBUILD {
+                cleared |= state.remove(key).is_some();
+            }
+            if cleared {
+                bite_core::fsops::write_private(
+                    &path,
+                    &serde_json::to_vec(&state).unwrap_or_default(),
+                )
+                .map_err(|e| format!("cannot clear the crawl state after a rebuild: {e}"))?;
+            }
+        }
+    }
+    record["crawl_state_cleared"] = json!(true);
+    bite_core::fsops::write_private(
+        &data.join(REBUILT_FILE),
+        &serde_json::to_vec(&record).unwrap_or_default(),
+    )
+    .map_err(|e| format!("cannot record the rebuild of the index store: {e}"))?;
+    Ok(cleared)
+}
+
+/// The last rebuild, as `bite index status` reads it: when, the name the
+/// store was kept as, and every store moved aside in the data dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rebuilt {
+    pub(crate) at_ms: u64,
+    /// The name the last rebuild moved the store to, when it is one.
+    pub(crate) kept_as: Option<String>,
+    /// Every store moved aside that is still in the data dir, newest
+    /// first: none is ever deleted, so a person removes them.
+    pub(crate) kept: Vec<String>,
+}
+
+/// The last rebuild in the data dir, when there was one.
+fn rebuilt_now() -> Option<Rebuilt> {
+    let data = bite_core::config::data_dir();
+    let record = read_rebuilt_done(&data)?;
+    Some(Rebuilt {
+        at_ms: record["at_ms"].as_u64()?,
+        kept_as: record["kept_as"]
+            .as_str()
+            .filter(|name| is_corrupt_store_name(name))
+            .map(str::to_string),
+        kept: corrupt_stores_in(&data),
+    })
+}
+
+/// `rebuilt` in `bite index status`: shown for 30 days after a rebuild. A
+/// stamp more than one crawl interval ahead of the clock was written by a
+/// wrong clock and is not shown. Pure.
+fn rebuilt_json(rebuilt: Option<&Rebuilt>, now_ms: u64) -> Option<Value> {
+    let rebuilt = rebuilt?;
+    if rebuilt.at_ms > now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS) {
+        return None;
+    }
+    let age_ms = now_ms.saturating_sub(rebuilt.at_ms);
+    (age_ms <= REBUILT_SHOWN_MS)
+        .then(|| json!({ "at_ms": rebuilt.at_ms, "age_ms": age_ms, "kept": rebuilt.kept }))
 }
 
 /// Open (or reuse) the entity index and run `f`. Opportunistically ingests
@@ -618,6 +1003,12 @@ const SOURCES: [&str; 6] = [
 /// (the worker's `fullCrawlHorizonDays`).
 pub const MAIL_HORIZON_MS: u64 = 365 * 86_400_000;
 
+/// How long a complete index stays complete while its next pass runs
+/// (dec-5av4k8): four refresh intervals, one hour. A Mail watermark and a
+/// mirror's last sync younger than this count as current during a live
+/// pass that follows a complete one; past it, a pass has been missed.
+pub const COMPLETE_HOLD_MS: u64 = 4 * crate::daemon::CRAWL_DUE_MS;
+
 /// The states a worker writes while it is alive. Every other state in the
 /// file is one a crawl ended with, or a label a mirror's skip leaves for a
 /// moment.
@@ -674,6 +1065,7 @@ pub fn status() -> Result<Value, BiteError> {
                 &crate::daemon::access_granted_path(),
             ),
             uid: crate::login_item::euid(),
+            rebuilt: rebuilt_now(),
             now_ms: now_ms(),
         });
         // Recorded purge scopes: an agent wondering why a container never
@@ -728,6 +1120,9 @@ struct StatusParts<'a> {
     access_granted_ms: Option<u64>,
     /// The account's uid, for the line that asks launchd why.
     uid: u32,
+    /// The last time the daemon rebuilt a store it could not open, when
+    /// it ever did (`index-rebuilt.json`).
+    rebuilt: Option<Rebuilt>,
     now_ms: u64,
 }
 
@@ -760,6 +1155,9 @@ fn status_json(parts: StatusParts<'_>) -> Value {
     if let Some(last) = last_crawl {
         base["last_crawl"] = last;
     }
+    if let Some(rebuilt) = rebuilt_json(parts.rebuilt.as_ref(), parts.now_ms) {
+        base["rebuilt"] = rebuilt;
+    }
     if let Some(hint) = status_hint(&parts, &seen, &input, &base) {
         base["hint"] = json!(hint);
     }
@@ -786,12 +1184,16 @@ fn tick_input<'a>(
         bulk_job: seen.bulk,
         crawler_alive: parts.alive,
         last_completed_ms: seen.last_completed_ms,
+        backfill_pending: crate::daemon::backfill_pending(seen),
         updated_at_ms: seen.updated_at_ms,
         now_ms: parts.now_ms,
-        // The state's counter, with the attempts only the heartbeat heard of.
+        // The state's counter, with the attempts only the heartbeat heard
+        // of: silent endings and failed installs of the worker.
         failures: seen
             .failures
-            .saturating_add(parts.beat.as_ref().map_or(0, |beat| beat.silent_failures)),
+            .saturating_add(parts.beat.as_ref().map_or(0, |beat| {
+                beat.silent_failures.saturating_add(beat.install_failures)
+            })),
         failure_backoff_ms: parts.failure_backoff_ms,
         staged: parts.staged,
         last_spawn_ms: parts
@@ -892,9 +1294,17 @@ fn crawl_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen) -> (Value, Op
 
 /// `coverage`: each source with its rows, whether it is synced and, when
 /// it is not, the one reason why (int-6e1r07#ac2), and `complete`, true
-/// only when every source is synced (int-6e1r07#ac3). Mail is synced when
-/// its watermark is within the refresh interval of now; a mirror when its
-/// entry in the latest pass's `mirrors` record says so.
+/// when every source is synced (int-6e1r07#ac3). Mail is synced when its
+/// watermark is within the refresh interval of now and its backfill has
+/// reached the horizon; a mirror when its entry in the latest pass's
+/// `mirrors` record says so.
+///
+/// `complete` alone is held across a delta pass (dec-5av4k8,
+/// int-gmrvvh#ac7): while `complete_pass_held` says a live crawl follows a
+/// complete pass, Mail counts as current, and a mirror that reads
+/// `pending` counts as the state it had in the last pass that finished
+/// (`synced_before_this_pass`). Each source's own `synced` and `reason`
+/// still say the present (`crawling`, `pending`).
 fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Option<&str>) -> Value {
     let rows = |source: &str| {
         parts
@@ -909,17 +1319,19 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
         .as_ref()
         .and_then(|file| file.get("mirrors"))
         .and_then(Value::as_object);
+    let held = complete_pass_held(parts.alive, seen, parts.now_ms);
     let mail = mail_coverage(parts.stats, seen, parts.now_ms, live, rows("mail"));
-    let mut complete = mail["synced"].as_bool() == Some(true);
+    let mut complete = held || mail["synced"].as_bool() == Some(true);
     let mut coverage = serde_json::Map::new();
     coverage.insert("mail".to_string(), mail);
     for source in &SOURCES[1..] {
-        let reason = mirror_reason(
-            record.and_then(|record| record.get(*source)),
-            parts.alive,
-            parts.now_ms,
-        );
-        complete &= reason.is_none();
+        let entry = record.and_then(|record| record.get(*source));
+        let reason = mirror_reason(entry, parts.alive, parts.now_ms);
+        complete &= match reason.as_deref() {
+            None => true,
+            Some("pending") if held => synced_before_this_pass(entry, parts.now_ms),
+            Some(_) => false,
+        };
         coverage.insert(
             source.to_string(),
             json!({ "rows": rows(source), "synced": reason.is_none(), "reason": reason }),
@@ -929,16 +1341,59 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
     Value::Object(coverage)
 }
 
+/// Is `at_ms` under `COMPLETE_HOLD_MS` old? A stamp further ahead of now
+/// than one interval was written by a wrong clock and says nothing
+/// (dec-cr94ew); a nearer one is read as now.
+fn within_complete_hold(at_ms: Option<u64>, now_ms: u64) -> bool {
+    at_ms.is_some_and(|at| {
+        at <= now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
+            && now_ms.saturating_sub(at) < COMPLETE_HOLD_MS
+    })
+}
+
+/// Whether `complete` is held across the pass that is running
+/// (dec-5av4k8): a crawler is alive, the pass before it completed (a Mail
+/// watermark, with the backfill at the horizon) and that watermark is
+/// under an hour old. A live crawl inside that hour is the next pass, or
+/// the one that stamped the watermark finishing its mirrors: Mail is caught
+/// up to the watermark either way, so no start stamp is read for it (a
+/// crawl a server or `index rebuild` started leaves none in the heartbeat).
+/// Past the hour with no completed pass, or with nothing alive, nothing is
+/// held. Pure: a function of the crawl state, the liveness and the clock.
+fn complete_pass_held(alive: bool, seen: &crate::daemon::Seen, now_ms: u64) -> bool {
+    alive
+        && !crate::daemon::backfill_pending(seen)
+        && within_complete_hold(seen.last_completed_ms, now_ms)
+}
+
+/// Whether a mirror whose entry reads `pending` during a held pass synced
+/// in the pass before it. The worker's `begin` writes `pending` over every
+/// entry when a pass starts, so the last finished entry is gone; what
+/// survives is its `watermark_ms`, the start of the last pass in which the
+/// mirror synced, carried unchanged across the `pending` (dec-agt5y6). A
+/// `watermark_ms` under an hour old says it synced within the hour that
+/// holds `complete`; none, or an older one, says it did not, and
+/// `complete` turns false. (`at_ms` of a `pending` entry is this pass's
+/// start, and dates nothing before it.)
+fn synced_before_this_pass(entry: Option<&Value>, now_ms: u64) -> bool {
+    let watermark_ms = entry
+        .and_then(|entry| entry.get("watermark_ms"))
+        .and_then(Value::as_u64);
+    within_complete_hold(watermark_ms, now_ms)
+}
+
 /// `coverage.mail`: synced when the watermark is within the refresh
-/// interval of now, and else the one reason why: a crawl that is alive
-/// (`crawling`, or `waiting_mail`), a crawl left `blocked` (its reason,
-/// `needs_permission` or `mail_not_running`, or `unknown` when it names no
-/// token), a dead crawl left waiting for Mail
-/// (`waiting_mail`) or failed (`crawl_failed`; a bulk job's failed state
-/// says nothing about crawls), no watermark (`never_crawled`), and
-/// anything else `stale`. The cause comes before
-/// `never_crawled`: a first crawl waiting for Mail says so. The oldest and newest indexed time and the
-/// horizon are for the reader: whether the index reaches back that far.
+/// interval of now and the backfill has reached the horizon (dec-0s3jhm),
+/// and else the one reason why: a crawl that is alive (`crawling`, or
+/// `waiting_mail`), a crawl left `blocked` (its reason, `needs_permission`
+/// or `mail_not_running`, or `unknown` when it names no token), a dead
+/// crawl left waiting for Mail (`waiting_mail`) or failed (`crawl_failed`;
+/// a bulk job's failed state says nothing about crawls), no watermark
+/// (`never_crawled`), a fresh watermark over a backfill that has windows
+/// left (`backfill_pending`), and anything else `stale`. The cause comes
+/// before `never_crawled`: a first crawl waiting for Mail says so. The
+/// oldest and newest indexed time, the backfill's edge and the horizon are
+/// for the reader: whether the index reaches back that far.
 fn mail_coverage(
     stats: &bite_index::IndexStats,
     seen: &crate::daemon::Seen,
@@ -947,7 +1402,8 @@ fn mail_coverage(
     rows: usize,
 ) -> Value {
     let watermark_ms = seen.last_completed_ms;
-    let synced = crate::daemon::watermark_fresh(now_ms, watermark_ms);
+    let fresh = crate::daemon::watermark_fresh(now_ms, watermark_ms);
+    let synced = fresh && !crate::daemon::backfill_pending(seen);
     let reason = if synced {
         None
     } else if live.is_some() {
@@ -964,6 +1420,8 @@ fn mail_coverage(
         Some("crawl_failed")
     } else if watermark_ms.is_none() {
         Some("never_crawled")
+    } else if fresh {
+        Some("backfill_pending")
     } else {
         Some("stale")
     };
@@ -976,6 +1434,8 @@ fn mail_coverage(
         "newest_ms": stats.mail_newest_updated_ms,
         "oldest_ms": stats.mail_oldest_updated_ms,
         "horizon_ms": now_ms.saturating_sub(MAIL_HORIZON_MS),
+        "backfill_edge_ms": seen.backfill_edge_ms,
+        "backfill_complete": seen.backfill_complete,
     })
 }
 
@@ -1055,21 +1515,48 @@ fn indexer_status_json(parts: &StatusParts<'_>, input: &crate::daemon::TickInput
         let error = scrub(error, 240);
         indexer["detail"]["error"] = json!(error);
     }
+    // The crawl worker's install (dec-2bv5fr), a word only: anything else a
+    // heartbeat holds there reads `unknown`.
+    let install = install_word(beat);
+    if let Some(word) = install {
+        indexer["detail"]["install"] = json!(word);
+    }
     indexer["installed"] = json!(agent.installed);
     indexer["by_hand"] = json!(crate::login_item::run_by_hand(agent.alive, beat));
+    // An install that failed is a block: no crawl starts until a worker
+    // this bite builds is in place, which `bite install-helper` says how.
+    let install_failed = install == Some("failed");
     indexer["state"] = match agent.state {
         State::Unavailable => json!("unavailable"),
         State::NotInstalled => json!("not_installed"),
         State::Starting => json!("starting"),
         State::NotRunning => json!("not_running"),
-        State::Running => json!(crate::daemon::daemon_state(input, tick_failed)),
+        State::Running => json!(crate::daemon::daemon_state(
+            input,
+            tick_failed || install_failed
+        )),
     };
-    indexer["next"] = if agent.alive {
+    // While the worker is being installed, or could not be, no crawl is
+    // scheduled: the next one waits for the worker. `installing` is that
+    // wait, not a block (the state reads as the gates say, `idle` when a
+    // crawl is due), and `detail.install` names it.
+    indexer["next"] = if agent.alive && install.is_none() {
         crate::daemon::next_json(input, parts.now_ms)
     } else {
         crate::daemon::nothing_scheduled()
     };
     indexer
+}
+
+/// `detail.install` of the heartbeat: `installing`, `failed`, or `unknown`
+/// for any other value; None when the heartbeat has none.
+fn install_word(beat: Option<&crate::daemon::Heartbeat>) -> Option<&'static str> {
+    match beat?.detail.get("install")? {
+        Value::Null => None,
+        Value::String(word) if word == "installing" => Some("installing"),
+        Value::String(word) if word == "failed" => Some("failed"),
+        _ => Some("unknown"),
+    }
 }
 
 /// Text from a worker, a store or an OS error, made fit for every client
@@ -1153,6 +1640,16 @@ fn status_hint(
         }
         State::Running => {}
     }
+    // The crawl worker cannot be installed (dec-2bv5fr): no crawl starts
+    // until it is, and a person can see why from the install's own output.
+    if agent.alive && install_word(parts.beat.as_ref()) == Some("failed") {
+        return Some(
+            "the crawl worker cannot be installed, so no crawl starts: run `bite install-helper \
+             --force` and read its output; the indexer tries again by itself, waiting longer \
+             after each failure"
+                .to_string(),
+        );
+    }
     // What a source is missing. Mail's own waits and refusals have their
     // own words below, so it is not named here.
     let missing = |reasons: &[&str]| -> Vec<&'static str> {
@@ -1207,11 +1704,14 @@ fn status_hint(
     }
     // What the crawls ran into.
     if !parts.alive && seen.state == "unknown" {
-        return Some(
-            "the crawl state cannot be read: move `crawl-state.json` out of the data dir \
-             (`bite config path` names the folder) and run `bite index rebuild --full`"
-                .to_string(),
-        );
+        return Some(format!(
+            "the crawl state cannot be read: the indexer moves `crawl-state.json` aside by \
+             itself once it has stayed unreadable for {} minutes, then crawls from scratch; if it \
+             is still there after that, the data dir is not writable: move `crawl-state.json` out \
+             of the data dir (`bite config path` names the folder) and run `bite index rebuild \
+             --full`",
+            crate::daemon::CRAWL_DUE_MS / 60_000
+        ));
     }
     let waiting_for_mail = out["crawl"]["state"] == "waiting_mail"
         || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
@@ -1285,6 +1785,36 @@ fn status_hint(
     if out["indexer"]["state"] == "blocked" {
         return Some(
             "the indexer is blocked and needs a person: `bite doctor` says what is missing"
+                .to_string(),
+        );
+    }
+    // The store could not be opened and was rebuilt from scratch
+    // (dec-sp347e): said after everything a person can act on, and only
+    // until the index is complete again, so a person who wonders why it is
+    // filling up again learns why, and that the old one is kept.
+    if let Some(rebuilt) = parts.rebuilt.as_ref().filter(|rebuilt| {
+        rebuilt.at_ms <= parts.now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
+            && parts.now_ms.saturating_sub(rebuilt.at_ms) <= REBUILT_SHOWN_MS
+            && out["coverage"]["complete"] != true
+    }) {
+        let kept_as = rebuilt
+            .kept_as
+            .clone()
+            .unwrap_or_else(|| format!("{CORRUPT_STORE_PREFIX}<ms>"));
+        return Some(format!(
+            "the index was rebuilt from scratch after it could not be opened, and the old one is \
+             kept as `{kept_as}` in the data dir, safe to delete when it is not needed"
+        ));
+    }
+    // The Mail backfill has windows left (dec-0s3jhm): the indexer walks
+    // them one crawl after another by itself. A mailbox that fails on every
+    // pass holds the edge where it is, which no rebuild helps with.
+    if out["coverage"]["mail"]["reason"] == "backfill_pending" {
+        return Some(
+            "the index is catching up on older Mail by itself, up to 365 days back; if \
+             `coverage.mail.backfill_edge_ms` has not moved for a day, a mailbox may be skipped \
+             every time: `last_errors` in `bite index status` says which, and `bite doctor` is \
+             the next step"
                 .to_string(),
         );
     }
@@ -1508,7 +2038,7 @@ fn parent_is_bite(pid: i32) -> Option<bool> {
 
 /// Was the pidfile written inside the last `window_ms`? A missing or
 /// unreadable stamp is not "just written".
-fn pidfile_is_starting(written_at_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
+pub(crate) fn pidfile_is_starting(written_at_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
     match written_at_ms {
         // A stamp ahead of now is the clock's doing, not a fresh write.
         Some(written) if written <= now_ms => now_ms - written < window_ms,
@@ -2073,6 +2603,7 @@ fn blocked_probe_due(
         bulk_job: seen.bulk,
         crawler_alive: false,
         last_completed_ms: seen.last_completed_ms,
+        backfill_pending: crate::daemon::backfill_pending(&seen),
         updated_at_ms: seen.updated_at_ms,
         now_ms,
         failures: seen.failures,
@@ -2911,7 +3442,7 @@ mod tests {
         assert_eq!(
             lock_sites.len(),
             1,
-            "the global INDEX mutex must have exactly one lock site (shared_index)"
+            "the global INDEX mutex must have exactly one lock site (shared_index_raw)"
         );
 
         let body = |marker: &str, known_line: &str| {
@@ -2937,12 +3468,15 @@ mod tests {
             slice
         };
 
-        // the single lock site lives inside shared_index, which does no
-        // maintenance of its own
-        let shared = body("fn shared_index(", "Arc::clone(guard.as_ref().unwrap())");
+        // the single lock site lives inside shared_index_raw (the open
+        // behind shared_index), which does no maintenance of its own
+        let shared = body(
+            "fn shared_index_raw(",
+            "Arc::clone(guard.as_ref().unwrap())",
+        );
         assert!(
             !shared.contains("ingest") && !shared.contains("refresh_fts"),
-            "shared_index must only open-or-clone — no maintenance under the lock"
+            "shared_index_raw must only open-or-clone — no maintenance under the lock"
         );
 
         // and with_index runs the maintenance + query WITHOUT touching the
@@ -4480,6 +5014,9 @@ mod tests {
                 silent_failures: 0,
                 detail: json!({}),
                 by_launchd: Some(by_launchd),
+                install_failures: 0,
+                install_last_ms: None,
+                unreadable_since_ms: None,
             }
         }
 
@@ -4534,6 +5071,7 @@ mod tests {
             purge_scopes: Vec<bite_index::PurgeScope>,
             jobs: Value,
             access_granted_ms: Option<u64>,
+            rebuilt: Option<Rebuilt>,
         }
 
         impl Situation {
@@ -4550,6 +5088,7 @@ mod tests {
                     purge_scopes: Vec::new(),
                     jobs: json!({ "jobs": [], "pending_batches": 0 }),
                     access_granted_ms: None,
+                    rebuilt: None,
                 }
             }
 
@@ -4569,6 +5108,7 @@ mod tests {
                         failure_backoff_ms: 24 * 60 * MINUTE,
                         access_granted_ms: self.access_granted_ms,
                         uid: 501,
+                        rebuilt: self.rebuilt.clone(),
                         now_ms: NOW,
                     }),
                     &self.purge_scopes,
@@ -4813,6 +5353,8 @@ mod tests {
             assert_eq!(
                 sorted_keys(mail),
                 [
+                    "backfill_complete",
+                    "backfill_edge_ms",
                     "horizon_ms",
                     "newest_ms",
                     "oldest_ms",
@@ -5296,6 +5838,98 @@ mod tests {
                 ])),
             ));
 
+            // 3b. the store was rebuilt: every hint a person can act on
+            // comes first, so a refused permission is not hidden behind it
+            let kept_as = format!("index.lance.corrupt-{}", NOW - DAY);
+            s.rebuilt = Some(Rebuilt {
+                at_ms: NOW - DAY,
+                kept_as: Some(kept_as.clone()),
+                kept: vec![kept_as.clone()],
+            });
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(false, Some("needs_permission"))),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            assert!(
+                s.hint()
+                    .starts_with("Reminders did not sync in the last pass"),
+                "{}",
+                s.hint()
+            );
+            // ... and with nothing to act on, while the index is not complete
+            // again, it is said by the name the store was kept as, no path
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            assert_eq!(s.status()["coverage"]["complete"], false);
+            assert_eq!(
+                s.hint(),
+                format!(
+                    "the index was rebuilt from scratch after it could not be opened, and the old one is kept as `{kept_as}` in the data dir, safe to delete when it is not needed"
+                )
+            );
+            // a record whose name is not one of ours (`rebuilt_now` reads
+            // only `index.lance.corrupt-<digits>`) names none
+            assert!(!is_corrupt_store_name(
+                "/Users/someone/index.lance.corrupt-1"
+            ));
+            assert!(!is_corrupt_store_name("index.lance.corrupt-"));
+            assert!(!is_corrupt_store_name("index.lance.corrupt-12a"));
+            s.rebuilt.as_mut().unwrap().kept_as = None;
+            assert!(
+                s.hint().contains("kept as `index.lance.corrupt-<ms>`"),
+                "{}",
+                s.hint()
+            );
+            // past a week it is still said while the index is not complete
+            s.rebuilt.as_mut().unwrap().at_ms = NOW - 8 * DAY;
+            assert!(
+                s.hint().starts_with("the index was rebuilt"),
+                "{}",
+                s.hint()
+            );
+            assert_eq!(s.status()["rebuilt"]["age_ms"], 8 * DAY);
+            // once the index is complete again there is nothing to say, and
+            // `rebuilt` stays for 30 days
+            s.file = Some(passed(MINUTE, Some(five_synced())));
+            let v = s.status();
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+            assert_eq!(v["rebuilt"]["age_ms"], 8 * DAY);
+            // and is gone after them, or when a wrong clock wrote it
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[
+                    ("calendar", entry(true, None)),
+                    ("reminders", entry(true, None)),
+                    ("contacts", entry(true, None)),
+                ])),
+            ));
+            s.rebuilt.as_mut().unwrap().at_ms = NOW - 31 * DAY;
+            assert!(s.status().get("rebuilt").is_none());
+            assert!(
+                !s.hint().starts_with("the index was rebuilt"),
+                "{}",
+                s.hint()
+            );
+            s.rebuilt.as_mut().unwrap().at_ms = NOW + DAY;
+            assert!(s.status().get("rebuilt").is_none());
+            assert!(
+                !s.hint().starts_with("the index was rebuilt"),
+                "{}",
+                s.hint()
+            );
+            s.rebuilt = None;
+
             // 4. a mirror was refused access: doctor opens the pane to grant it
             s.file = Some(passed(
                 MINUTE,
@@ -5382,11 +6016,20 @@ mod tests {
             );
             assert!(hint.contains(DOCTOR), "{hint}");
 
-            // 5. the crawl state cannot be read
+            // 5. the crawl state cannot be read: the indexer moves it aside
+            // itself, and the person's step is for when it cannot
             s.file = Some(json!({ "state": "unknown" }));
             let hint = s.hint();
             assert!(
-                hint.starts_with("the crawl state cannot be read: move `crawl-state.json`"),
+                hint.starts_with(
+                    "the crawl state cannot be read: the indexer moves `crawl-state.json` aside by itself once it has stayed unreadable for 15 minutes, then crawls from scratch"
+                ),
+                "{hint}"
+            );
+            assert!(
+                hint.contains(
+                    "the data dir is not writable: move `crawl-state.json` out of the data dir"
+                ),
                 "{hint}"
             );
             assert!(hint.contains(REBUILD), "{hint}");
@@ -5557,6 +6200,61 @@ mod tests {
             s.beat = None;
             s.file = None;
             assert!(s.status().get("hint").is_none(), "{}", s.status());
+        }
+
+        /// int-gmrvvh#ac3: an install of the crawl worker that failed is in
+        /// the heartbeat and shown in status: the indexer reads `blocked`,
+        /// the hint names `bite install-helper` (after a daemon run by hand,
+        /// before what a source is missing), and no crawl is scheduled. An
+        /// install that is running is a wait, not a block.
+        #[test]
+        fn a_failed_install_of_the_worker_blocks_and_names_install_helper() {
+            let mut s = Situation::new(Some(done(NOW - 20 * MINUTE)));
+            s.agent = agent(State::Running, true, 4242);
+            let mut failed = beat(NOW - MINUTE, true);
+            failed.detail = json!({ "install": "failed" });
+            failed.install_failures = 1;
+            failed.install_last_ms = Some(NOW - MINUTE);
+            s.beat = Some(failed);
+            let v = s.status();
+            assert_eq!(v["indexer"]["state"], "blocked", "{v}");
+            assert_eq!(v["indexer"]["detail"]["install"], "failed", "{v}");
+            assert_eq!(v["indexer"]["next"]["action"], "wait", "{v}");
+            let hint = v["hint"].as_str().expect("a hint");
+            assert!(hint.contains("`bite install-helper --force`"), "{hint}");
+            assert!(!hint.contains('/'), "no path: {hint}");
+
+            // It comes before what a source is missing.
+            s.file = Some(passed(
+                MINUTE,
+                Some(record(&[(
+                    "calendar",
+                    entry(false, Some("needs_permission")),
+                )])),
+            ));
+            let hint = s.status()["hint"].as_str().unwrap().to_string();
+            assert!(hint.contains("bite install-helper"), "{hint}");
+            // And after a daemon run by hand.
+            s.beat.as_mut().unwrap().by_launchd = Some(false);
+            let hint = s.status()["hint"].as_str().unwrap().to_string();
+            assert!(hint.contains("started by hand"), "{hint}");
+
+            // Installing: a wait, not a block.
+            let mut s = Situation::new(Some(done(NOW - 20 * MINUTE)));
+            s.agent = agent(State::Running, true, 4242);
+            let mut installing = beat(NOW - MINUTE, true);
+            installing.detail = json!({ "install": "installing" });
+            s.beat = Some(installing);
+            let v = s.status();
+            assert_eq!(v["indexer"]["state"], "idle", "{v}");
+            assert_eq!(v["indexer"]["detail"]["install"], "installing", "{v}");
+            assert_eq!(v["indexer"]["next"]["action"], "wait", "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+
+            // Any other word is no word of ours.
+            s.beat.as_mut().unwrap().detail = json!({ "install": "/Users/x/bin" });
+            let v = s.status();
+            assert_eq!(v["indexer"]["detail"]["install"], "unknown", "{v}");
         }
 
         /// `last_errors` surfaces exactly when non-empty; the rest of the
@@ -6083,6 +6781,266 @@ mod tests {
             );
         }
 
+        /// Every mirror synced a minute ago, in a pass that began then.
+        fn five_synced() -> Value {
+            let mut five = record(&[
+                ("calendar", entry(true, None)),
+                ("reminders", entry(true, None)),
+                ("contacts", entry(true, None)),
+                ("notes", entry(true, None)),
+                ("messages", entry(true, None)),
+            ]);
+            for source in &SOURCES[1..] {
+                five[*source]["watermark_ms"] = json!(NOW - MINUTE);
+            }
+            five
+        }
+
+        /// A finished crawl written `age_ms` ago, watermark as old, every
+        /// mirror synced, with the backfill cursor the worker writes.
+        fn backfilled(age_ms: u64, edge_ms: u64, complete: bool) -> Value {
+            let mut file = passed(age_ms, Some(five_synced()));
+            file["backfill_edge_ms"] = json!(edge_ms);
+            file["backfill_complete"] = json!(complete);
+            file
+        }
+
+        /// int-gmrvvh#ac6: a fresh watermark over a backfill that has not
+        /// reached the horizon is not synced: `coverage.mail` reads
+        /// `backfill_pending` with its edge, `complete` is false, the hint
+        /// says the indexer goes on by itself, and `indexer.next` is a crawl
+        /// held by the spacing alone, never by the watermark. A complete
+        /// backfill, or an older worker's state with no cursor, is synced.
+        #[test]
+        fn a_pending_backfill_reads_backfill_pending_and_is_not_complete() {
+            let edge = NOW - 100 * DAY;
+            let mut s = Situation::new(Some(backfilled(MINUTE, edge, false)));
+            s.agent = agent(State::Running, true, 4242);
+            s.beat = Some(beat(NOW - MINUTE, true));
+            let v = s.status();
+            let mail = &v["coverage"]["mail"];
+            assert_eq!(mail["synced"], false, "{v}");
+            assert_eq!(mail["reason"], "backfill_pending", "{v}");
+            assert_eq!(mail["backfill_edge_ms"], edge);
+            assert_eq!(mail["backfill_complete"], false);
+            assert_eq!(v["coverage"]["complete"], false);
+            for source in &SOURCES[1..] {
+                assert_eq!(v["coverage"][*source]["synced"], true, "{source}: {v}");
+            }
+            let hint = v["hint"].as_str().unwrap_or_default();
+            assert!(
+                hint.contains("catching up on older Mail by itself")
+                    && hint.contains("a mailbox may be skipped every time")
+                    && hint.contains("`last_errors` in `bite index status`")
+                    && hint.contains("`bite doctor`")
+                    && !hint.contains("rebuild"),
+                "{v}"
+            );
+            // The crawl that walks the next windows: held by the spacing
+            // after the state's last word, a minute ago.
+            assert_eq!(v["indexer"]["next"]["action"], "crawl", "{v}");
+            assert_eq!(v["indexer"]["next"]["held_by"], "spacing", "{v}");
+            assert_eq!(
+                v["indexer"]["next"]["at_ms"],
+                NOW - MINUTE + crate::daemon::CRAWL_DUE_MS
+            );
+            // The last word a whole interval old, the watermark a minute:
+            // due now, where a complete backfill waits for the watermark.
+            let mut file = backfilled(MINUTE, edge, false);
+            file["updated_at"] = json!(rfc3339(NOW - crate::daemon::CRAWL_DUE_MS));
+            s.file = Some(file.clone());
+            let next = s.status()["indexer"]["next"].clone();
+            assert_eq!(next["held_by"], Value::Null, "{next}");
+            assert_eq!(next["in_ms"], 0, "{next}");
+            file["backfill_complete"] = json!(true);
+            s.file = Some(file);
+            assert_eq!(s.status()["indexer"]["next"]["held_by"], "watermark");
+
+            // The backfill at the horizon: synced, complete, nothing to say.
+            s.file = Some(backfilled(MINUTE, NOW - MAIL_HORIZON_MS, true));
+            let v = s.status();
+            assert_eq!(v["coverage"]["mail"]["synced"], true, "{v}");
+            assert_eq!(v["coverage"]["mail"]["reason"], Value::Null);
+            assert_eq!(v["coverage"]["mail"]["backfill_complete"], true);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+
+            // An older worker's state: a watermark and no cursor at all
+            // reads as complete (asm-703mbm).
+            s.file = Some(passed(MINUTE, Some(five_synced())));
+            let v = s.status();
+            assert_eq!(v["coverage"]["mail"]["backfill_edge_ms"], Value::Null);
+            assert_eq!(v["coverage"]["mail"]["backfill_complete"], true);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+
+            // A crawler alive still says `crawling`; a stale watermark still
+            // says `stale`; a failed crawl still says why.
+            s.file = Some(backfilled(MINUTE, edge, false));
+            s.alive = true;
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "crawling");
+            s.alive = false;
+            s.file = Some(backfilled(2 * crate::daemon::CRAWL_DUE_MS, edge, false));
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "stale");
+            let mut failed = backfilled(MINUTE, edge, false);
+            failed["state"] = json!("failed");
+            s.file = Some(failed);
+            assert_eq!(s.status()["coverage"]["mail"]["reason"], "crawl_failed");
+            // No watermark: never crawled, whatever the cursor says.
+            let mut first = backfilled(MINUTE, edge, true);
+            first.as_object_mut().unwrap().remove("mail_completed_at");
+            s.file = Some(first);
+            let mail = s.status()["coverage"]["mail"].clone();
+            assert_eq!(mail["reason"], "never_crawled");
+            assert_eq!(mail["backfill_complete"], false);
+        }
+
+        /// int-gmrvvh#ac6: mirrors are retried on every pass until each is
+        /// synced: a mirror refused in one pass reads synced once a later
+        /// pass's entry says so, and nothing in the status latches the
+        /// failure (the worker runs every mirror after every `done` Mail
+        /// pass, whatever its last outcome).
+        #[test]
+        fn a_mirror_refused_in_one_pass_reads_synced_after_a_later_pass_syncs_it() {
+            let pass = |reminders: Value, age_ms: u64| {
+                let mut mirrors = five_synced();
+                mirrors["reminders"] = reminders;
+                backfilled(age_ms, NOW - MAIL_HORIZON_MS, true)
+                    .as_object()
+                    .cloned()
+                    .map(|mut file| {
+                        file.insert("mirrors".to_string(), mirrors);
+                        Value::Object(file)
+                    })
+                    .expect("a state")
+            };
+            // The first pass: Reminders refused.
+            let mut s = Situation::new(Some(pass(
+                entry(false, Some("needs_permission")),
+                20 * MINUTE,
+            )));
+            let v = s.status();
+            assert_eq!(v["coverage"]["reminders"]["synced"], false);
+            assert_eq!(v["coverage"]["reminders"]["reason"], "needs_permission");
+            assert_eq!(v["coverage"]["complete"], false);
+            // The next pass begins: every mirror pending while it runs.
+            let mut pending = entry(false, Some("pending"));
+            pending["watermark_ms"] = Value::Null;
+            s.file = Some(pass(pending, 20 * MINUTE));
+            s.alive = true;
+            assert_eq!(s.status()["coverage"]["reminders"]["reason"], "pending");
+            // It ends with Reminders synced: synced, and complete again.
+            s.alive = false;
+            s.file = Some(pass(entry(true, None), MINUTE));
+            let v = s.status();
+            assert_eq!(
+                v["coverage"]["reminders"],
+                json!({ "rows": 0, "synced": true, "reason": null }),
+                "{v}"
+            );
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+        }
+
+        /// A mirror's `pending` entry, as a pass's `begin` writes it over the
+        /// entry of the pass before: this pass's start in `at_ms`, and the
+        /// start of the last pass in which it synced in `watermark_ms`.
+        fn pending_since(watermark_ms: Option<u64>) -> Value {
+            json!({
+                "synced": false, "reason": "pending", "at_ms": NOW - MINUTE,
+                "rows": null, "watermark_ms": watermark_ms,
+            })
+        }
+
+        /// A live delta pass that began a minute ago, after a complete pass
+        /// whose watermark is `watermark_age_ms` old; each mirror `pending`
+        /// with its last sync as old.
+        fn delta_pass(watermark_age_ms: u64) -> Value {
+            let mut mirrors = json!({ "job_id": "crawl-3" });
+            for source in &SOURCES[1..] {
+                mirrors[*source] = pending_since(Some(NOW - watermark_age_ms));
+            }
+            json!({
+                "job_id": "crawl-3", "state": "running", "processed": 0, "found": 0,
+                "window": "delta", "failures": 0,
+                "updated_at": rfc3339(NOW - MINUTE),
+                "mail_completed_at": NOW - watermark_age_ms,
+                "backfill_edge_ms": NOW - MAIL_HORIZON_MS,
+                "backfill_complete": true,
+                "mirrors": mirrors,
+            })
+        }
+
+        /// int-gmrvvh#ac7: once complete, the index stays `complete: true`
+        /// while its next delta crawl runs (dec-5av4k8): with a crawler alive
+        /// after a complete pass whose watermark is under an hour old, Mail
+        /// counts as current and a `pending` mirror as the sync of its last
+        /// pass, while each source still says the present (`crawling`,
+        /// `pending`). It turns false when a pass has been missed: the hour
+        /// gone with no completed pass, a mirror that did not sync in its
+        /// last finished pass, or nothing alive.
+        #[test]
+        fn complete_stays_complete_across_a_delta_pass_until_a_pass_is_missed() {
+            assert_eq!(COMPLETE_HOLD_MS, 4 * crate::daemon::CRAWL_DUE_MS);
+            assert_eq!(COMPLETE_HOLD_MS, 60 * MINUTE);
+            let complete = |file: Value, alive: bool| {
+                let mut s = Situation::new(Some(file));
+                s.alive = alive;
+                s.stats = stats(&[("mail", 12), ("calendar", 3)]);
+                s.status()
+            };
+            // Twenty minutes after the last pass, the next one running.
+            let v = complete(delta_pass(20 * MINUTE), true);
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert_eq!(v["coverage"]["mail"]["synced"], false);
+            assert_eq!(v["coverage"]["mail"]["reason"], "crawling");
+            assert_eq!(v["coverage"]["calendar"]["reason"], "pending");
+            assert_eq!(v["coverage"]["calendar"]["synced"], false);
+            // Up to the hour, not at it.
+            assert_eq!(
+                complete(delta_pass(COMPLETE_HOLD_MS - 1), true)["coverage"]["complete"],
+                true
+            );
+            assert_eq!(
+                complete(delta_pass(COMPLETE_HOLD_MS), true)["coverage"]["complete"],
+                false,
+                "an hour with no completed pass: one was missed"
+            );
+            // Nothing alive: the pass ended before the mirrors, and nothing is
+            // held.
+            let v = complete(delta_pass(20 * MINUTE), false);
+            assert_eq!(v["coverage"]["complete"], false, "{v}");
+            assert_eq!(v["coverage"]["calendar"]["reason"], "not_reached");
+            // A mirror whose last sync is older than the hour did not sync in
+            // its last finished pass.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["contacts"] = pending_since(Some(NOW - 2 * COMPLETE_HOLD_MS));
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // …or never synced at all.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["notes"] = pending_since(None);
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // A mirror this pass has already run reads as it ended: refused
+            // is not complete, synced is.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["reminders"] = entry(false, Some("needs_permission"));
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            let mut file = delta_pass(20 * MINUTE);
+            file["mirrors"]["reminders"] = entry(true, None);
+            assert_eq!(complete(file, true)["coverage"]["complete"], true);
+            // A pending backfill was never complete, live or not.
+            let mut file = delta_pass(20 * MINUTE);
+            file["backfill_complete"] = json!(false);
+            file["backfill_edge_ms"] = json!(NOW - 100 * DAY);
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // No watermark: no pass to hold.
+            let mut file = delta_pass(20 * MINUTE);
+            file.as_object_mut().unwrap().remove("mail_completed_at");
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+            // A watermark from a clock far ahead says nothing.
+            let mut file = delta_pass(20 * MINUTE);
+            file["mail_completed_at"] = json!(NOW + 2 * crate::daemon::CRAWL_DUE_MS);
+            assert_eq!(complete(file, true)["coverage"]["complete"], false);
+        }
+
         /// int-6e1r07#ac6: `status_json` is a pure function of its inputs.
         /// The assembly reads no file, starts no process and reads no clock,
         /// so every rule of the shape is a table test, and the same parts
@@ -6206,6 +7164,13 @@ mod tests {
                 container: Some("Archive".to_string()),
                 recorded_ms: Some(1_733_600_000_000),
             });
+            // Rebuilt ten days ago: shown, and the hint names what a person can
+            // act on before it.
+            s.rebuilt = Some(Rebuilt {
+                at_ms: NOW - 10 * DAY,
+                kept_as: Some(format!("index.lance.corrupt-{}", NOW - 10 * DAY)),
+                kept: vec![format!("index.lance.corrupt-{}", NOW - 10 * DAY)],
+            });
             let live = s.status();
             assert!(
                 live.get("last_crawl").is_some(),
@@ -6280,5 +7245,258 @@ mod tests {
         // empty subdirectories with jsonl-ish names don't fool the scan
         std::fs::create_dir_all(base.join("weird.jsonl")).unwrap();
         assert_eq!(staged_batch_count_in(base), 3, "directories must not count");
+    }
+
+    /// A data dir with a store in it (`index.lance`, holding `marker`),
+    /// for the rebuild's steps.
+    fn data_with_store() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let root = tempfile::Builder::new()
+            .prefix("bite-test-rebuild-")
+            .tempdir()
+            .unwrap();
+        let data = root.path().to_path_buf();
+        let store = data.join("index.lance");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("marker"), b"the old store").unwrap();
+        (root, data, store)
+    }
+
+    fn record_in(data: &std::path::Path) -> Option<Value> {
+        std::fs::read(data.join(REBUILT_FILE))
+            .ok()
+            .map(|bytes| serde_json::from_slice(&bytes).expect("JSON"))
+    }
+
+    fn old_store_in_place(store: &std::path::Path) -> bool {
+        std::fs::read(store.join("marker")).ok().as_deref() == Some(&b"the old store"[..])
+    }
+
+    /// int-gmrvvh#ac4: a rebuild that fails at any of its steps leaves no
+    /// half of it done: either the store is where it was and the record as
+    /// it was, or the store is moved and the record says so. A record that
+    /// is missing while the store is moved would leave the crawl state's
+    /// watermark in place over an empty store, read as complete.
+    #[test]
+    fn a_rebuild_that_fails_at_any_step_leaves_nothing_half_done() {
+        const AT: u64 = 1_791_566_600_000;
+        let rename = |from: &std::path::Path, to: &std::path::Path| std::fs::rename(from, to);
+        let make_empty = |store: std::path::PathBuf| {
+            move || std::fs::create_dir(&store).map_err(|e| e.to_string())
+        };
+
+        // 1. the record cannot be written: nothing is moved
+        let (_root, data, store) = data_with_store();
+        std::fs::create_dir(data.join(REBUILT_FILE)).unwrap();
+        let err = rebuild_store(&data, &store, AT, rename, make_empty(store.clone()))
+            .expect_err("no record, no rebuild");
+        assert!(err.contains("cannot record the rebuild"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert!(corrupt_stores_in(&data).is_empty());
+
+        // 2. the store cannot be moved: the record is put back as it was
+        let (_root, data, store) = data_with_store();
+        let previous = json!({
+            "at_ms": AT - 30 * 86_400_000_u64,
+            "kept_as": format!("index.lance.corrupt-{}", AT - 30 * 86_400_000_u64),
+            "crawl_state_cleared": true,
+        });
+        std::fs::write(
+            data.join(REBUILT_FILE),
+            serde_json::to_vec(&previous).unwrap(),
+        )
+        .unwrap();
+        let refuse = |_: &std::path::Path, _: &std::path::Path| {
+            Err(std::io::Error::other("the folder refused"))
+        };
+        let err = rebuild_store(&data, &store, AT, refuse, make_empty(store.clone()))
+            .expect_err("not moved");
+        assert!(err.contains("cannot move the index store aside"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert_eq!(
+            record_in(&data),
+            Some(previous.clone()),
+            "the record as it was"
+        );
+        // ... and with no record before, none after
+        std::fs::remove_file(data.join(REBUILT_FILE)).unwrap();
+        rebuild_store(&data, &store, AT, refuse, make_empty(store.clone())).unwrap_err();
+        assert_eq!(record_in(&data), None);
+
+        // 3. the empty store cannot be opened, and made no folder: the old
+        // store is put back, and the record with it
+        let (_root, data, store) = data_with_store();
+        let err = rebuild_store(&data, &store, AT, rename, || Err("no runtime".to_string()))
+            .expect_err("no empty store");
+        assert!(err.contains("the old one was put back"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert!(corrupt_stores_in(&data).is_empty());
+        assert_eq!(record_in(&data), None);
+        // ... nor an empty folder it made, which goes first
+        let made = store.clone();
+        let err = rebuild_store(&data, &store, AT, rename, move || {
+            std::fs::create_dir(&made).unwrap();
+            Err("no table".to_string())
+        })
+        .expect_err("no empty store");
+        assert!(err.contains("the old one was put back"), "{err}");
+        assert!(old_store_in_place(&store));
+        assert_eq!(record_in(&data), None);
+
+        // 4. the open failed after writing into the new folder: the old
+        // store cannot go back, so the rebuild stands, recorded as done
+        let (_root, data, store) = data_with_store();
+        let made = store.clone();
+        let err = rebuild_store(&data, &store, AT, rename, move || {
+            std::fs::create_dir(&made).unwrap();
+            std::fs::write(made.join("half"), b"").unwrap();
+            Err("cut short".to_string())
+        })
+        .expect_err("no empty store");
+        let kept_as = format!("{CORRUPT_STORE_PREFIX}{AT}");
+        assert!(err.contains(&format!("kept as `{kept_as}`")), "{err}");
+        assert!(old_store_in_place(&data.join(&kept_as)));
+        assert_eq!(
+            record_in(&data),
+            Some(json!({ "at_ms": AT, "kept_as": kept_as, "crawl_state_cleared": false }))
+        );
+
+        // 5. every step done: moved, opened, recorded with no `pending`
+        let (_root, data, store) = data_with_store();
+        std::fs::create_dir(data.join(&kept_as)).unwrap(); // a name taken
+        let done =
+            rebuild_store(&data, &store, AT, rename, make_empty(store.clone())).expect("rebuilt");
+        let kept_as = format!("{CORRUPT_STORE_PREFIX}{}", AT + 1);
+        assert_eq!(
+            done,
+            StoreCheck::Rebuilt {
+                kept_as: kept_as.clone()
+            }
+        );
+        assert!(old_store_in_place(&data.join(&kept_as)));
+        assert!(store.is_dir() && !store.join("marker").exists());
+        assert_eq!(
+            record_in(&data),
+            Some(json!({ "at_ms": AT, "kept_as": kept_as, "crawl_state_cleared": false }))
+        );
+    }
+
+    /// int-gmrvvh#ac4: the store's writer lock moves with its folder, so a
+    /// store whose lock a writer holds (here another thread, which takes it
+    /// as a `bite mcp` server would) is not moved: `Busy`, and nothing
+    /// touched. The rebuild holds the lock itself until the rename is done.
+    #[test]
+    fn a_rebuild_leaves_a_store_whose_writer_lock_is_held() {
+        let (_root, data, store) = data_with_store();
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let guard = bite_index::lock_store_writer(&store).expect("the lock");
+                taken_tx.send(()).unwrap();
+                release_rx.recv().ok();
+                drop(guard);
+            })
+        };
+        taken_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the holder took the lock");
+        let opened = std::cell::Cell::new(false);
+        let check = rebuild_store(
+            &data,
+            &store,
+            1,
+            |from, to| std::fs::rename(from, to),
+            || {
+                opened.set(true);
+                Ok(())
+            },
+        )
+        .expect("no error");
+        assert_eq!(check, StoreCheck::Busy);
+        assert!(!opened.get());
+        assert!(old_store_in_place(&store));
+        assert!(corrupt_stores_in(&data).is_empty());
+        assert_eq!(record_in(&data), None);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Let go: the rebuild takes the lock, and the rename happens under it.
+        let check = rebuild_store(
+            &data,
+            &store,
+            1,
+            |from, to| {
+                assert!(
+                    matches!(
+                        bite_index::lock_store_writer(from),
+                        Err(bite_index::LockError::Busy)
+                    ),
+                    "the lock is held through the rename"
+                );
+                std::fs::rename(from, to)
+            },
+            || std::fs::create_dir(&store).map_err(|e| e.to_string()),
+        )
+        .expect("rebuilt");
+        assert!(matches!(check, StoreCheck::Rebuilt { .. }), "{check:?}");
+    }
+
+    /// int-gmrvvh#ac4: a rebuild a daemon was killed in the middle of is
+    /// finished when the store was moved, and undone (the record it
+    /// replaced put back) when it was not.
+    #[test]
+    fn a_pending_rebuild_is_finished_or_undone_by_what_is_on_disk() {
+        let (_root, data, _store) = data_with_store();
+        let previous =
+            json!({ "at_ms": 5, "kept_as": "index.lance.corrupt-5", "crawl_state_cleared": true });
+        let pending = |kept_as: &str, previous: &Value| {
+            json!({
+                "at_ms": 9, "kept_as": kept_as, "crawl_state_cleared": false,
+                "pending": true, "previous": previous,
+            })
+        };
+        let write = |record: &Value| {
+            std::fs::write(data.join(REBUILT_FILE), serde_json::to_vec(record).unwrap()).unwrap()
+        };
+        // Pending records are no rebuild to the status or the crawl state.
+        write(&pending("index.lance.corrupt-9", &previous));
+        assert_eq!(read_rebuilt_done(&data), None);
+        // Not moved: the record it replaced comes back.
+        settle_pending_rebuild(&data);
+        assert_eq!(record_in(&data), Some(previous.clone()));
+        // Not moved, with none before it: no record.
+        write(&pending("index.lance.corrupt-9", &Value::Null));
+        settle_pending_rebuild(&data);
+        assert_eq!(record_in(&data), None);
+        // Moved: the rebuild stands.
+        std::fs::create_dir(data.join("index.lance.corrupt-9")).unwrap();
+        write(&pending("index.lance.corrupt-9", &previous));
+        settle_pending_rebuild(&data);
+        let done =
+            json!({ "at_ms": 9, "kept_as": "index.lance.corrupt-9", "crawl_state_cleared": false });
+        assert_eq!(record_in(&data), Some(done.clone()));
+        assert_eq!(read_rebuilt_done(&data), Some(done.clone()));
+        // A record that is done is left as it is.
+        settle_pending_rebuild(&data);
+        assert_eq!(record_in(&data), Some(done));
+    }
+
+    /// int-gmrvvh#ac4: at most one rebuild in six hours, by the record's
+    /// stamp; one ahead of the clock counts as now.
+    #[test]
+    fn a_rebuild_is_recent_for_six_hours_and_a_stamp_ahead_counts_as_now() {
+        const NOW: u64 = 1_791_566_600_000;
+        let at = |at_ms: u64| json!({ "at_ms": at_ms });
+        assert!(!rebuilt_recently(None, NOW));
+        assert!(!rebuilt_recently(Some(&json!({})), NOW), "no stamp");
+        assert!(rebuilt_recently(Some(&at(NOW)), NOW));
+        assert!(rebuilt_recently(Some(&at(NOW - REBUILD_EVERY_MS + 1)), NOW));
+        assert!(!rebuilt_recently(Some(&at(NOW - REBUILD_EVERY_MS)), NOW));
+        assert!(!rebuilt_recently(Some(&at(0)), NOW));
+        assert!(
+            rebuilt_recently(Some(&at(NOW + 86_400_000)), NOW),
+            "ahead of the clock"
+        );
     }
 }

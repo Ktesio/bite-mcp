@@ -105,6 +105,41 @@ pub fn ensure_fake_helper(candidate: &Path) {
     );
 }
 
+/// Install `worker` as the crawl worker in the data dir `data`
+/// (`bin/bite-crawl`, runnable) and stamp it as `install-helper` does, with
+/// this bite's version, so a daemon's tick takes it for the worker this bite
+/// builds and starts no install.
+pub fn install_worker(data: &Path, worker: &Path) {
+    let bin = data.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let path = bin.join("bite-crawl");
+    std::fs::copy(worker, &path).expect("install the stand-in crawl worker");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in runnable");
+    stamp_worker(data, env!("CARGO_PKG_VERSION"));
+}
+
+/// Stamp the crawl worker in `data` as installed by the bite of `version`.
+pub fn stamp_worker(data: &Path, version: &str) {
+    let bin = data.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    std::fs::write(
+        bin.join("bite-crawl.stamp"),
+        format!("{{\"bite_version\":\"{version}\"}}"),
+    )
+    .expect("stamp the crawl worker");
+}
+
+/// Keep `cmd` from ever running a real Swift build: an install it starts
+/// finds no toolchain at once (no Swift on PATH but the stock shim, and a
+/// developer dir that does not exist, so the shim and `xcrun` fail fast),
+/// and no baked helper unless the test names one.
+pub fn no_toolchain(cmd: &mut Command) {
+    cmd.env("PATH", "/usr/bin:/bin")
+        .env("DEVELOPER_DIR", "/nonexistent-bite-test-developer-dir")
+        .env_remove("BITE_HELPER_BUILT");
+}
+
 /// `target/<profile>/` from the directory the test binary runs from
 /// (Cargo ≤1.99: `deps/`; Cargo 1.100: `build/<package>/<hash>/out/`).
 fn profile_dir_from(dir: &Path) -> PathBuf {

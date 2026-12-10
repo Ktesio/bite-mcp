@@ -1985,6 +1985,8 @@ mod tests {
             bulk: false,
             terminal: true,
             last_completed_ms: None,
+            backfill_edge_ms: None,
+            backfill_complete: false,
             updated_at_ms: Some(1_000),
             failures: 0,
             reason: reason.map(str::to_string),

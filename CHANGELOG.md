@@ -13,6 +13,29 @@ it can ship.
 
 ### Added
 
+- The indexer keeps going through failures until every source is complete,
+  with nobody moving a file. Its ticks keep to the wall clock, so a wake
+  from sleep ticks at once and a clock step starts at most one crawl; a
+  killed daemon is relaunched by launchd and its first tick resumes beside
+  a crawl that is still alive instead of starting a second. When the crawl
+  worker is missing or was installed by another bite, a tick installs it
+  (`bite install-helper --force`, as a child it watches, so a Swift build
+  never stops the heartbeat); a failed install is in the heartbeat, on the
+  retry ladder (15 minutes doubling to the cap) and shown by `bite index
+  status` with the command to run. An index store that cannot be opened
+  is moved aside and kept as `index.lance.corrupt-<ms>`, an empty one is
+  built, forgotten scopes stay forgotten and the status says `rebuilt`; a
+  crawl state whose contents are bad (not JSON, no state, a link or a
+  folder, far too large) is moved aside after one interval and a full
+  crawl follows; a read that fails for another reason is never moved. Mail's backfill resumes from a cursor in the crawl
+  state (`backfill_edge_ms`) and reaches the 365-day horizon on its own,
+  with no `bite index rebuild --full`; the status says `backfill_pending`
+  until it has, and `coverage.complete` now stays true through the next
+  delta crawl and turns false only when a pass has been missed for an
+  hour. An end-to-end test walks a 48-hour timeline of stalls, denials,
+  crashes, wakes and a corrupt store with the stand-in worker, and ends
+  complete with never more than one crawl alive (#119).
+
 - Notes and Messages are indexed and kept current by the same pass that
   crawls Mail, Calendar, Reminders and Contacts, so `search` finds them
   from the index and `bite index status` counts them under `per_app` and

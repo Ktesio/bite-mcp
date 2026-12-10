@@ -52,7 +52,21 @@ impl Drop for Home {
         if let Some(pid) = self.crawl_pid() {
             kill(pid);
         }
+        // And whatever install of the worker they started, known by its
+        // command line, never by its pid alone.
+        if let Some(pid) = self.install_pid().filter(|pid| is_install_helper(*pid)) {
+            kill(pid);
+        }
     }
+}
+
+/// Is `pid` a `bite install-helper`, by its command line?
+fn is_install_helper(pid: i32) -> bool {
+    Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("install-helper"))
+        .unwrap_or(false)
 }
 
 impl Home {
@@ -60,12 +74,7 @@ impl Home {
         let home = Home {
             dir: tempfile::tempdir().expect("temp HOME"),
         };
-        std::fs::create_dir_all(home.data().join("bin")).expect("bin dir");
-        std::fs::copy(
-            fake_helper_path(),
-            home.data().join("bin").join("bite-crawl"),
-        )
-        .expect("install the stand-in crawl worker");
+        common::install_worker(&home.data(), &fake_helper_path());
         home
     }
 
@@ -82,13 +91,15 @@ impl Home {
     }
 
     /// `bite` against this HOME. The fake helper stands in for the real one,
-    /// so no verb compiles or starts it.
+    /// so no verb compiles or starts it, and an install of the worker a
+    /// tick starts finds no toolchain: no test runs a real Swift build.
     fn bite(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
         cmd.env("HOME", self.path())
             .env("BITE_HELPER_BIN", fake_helper_path())
             .env_remove("BITE_FAKE_SCENARIO")
             .stdin(Stdio::null());
+        common::no_toolchain(&mut cmd);
         cmd
     }
 
@@ -117,6 +128,7 @@ impl Home {
             .arg("daemon")
             .arg("run")
             .args(args);
+        common::no_toolchain(&mut cmd);
         cmd
     }
 
@@ -140,6 +152,16 @@ impl Home {
     /// be read.
     fn first_crawl_pid(&self) -> Option<i32> {
         first_crawl_pid_in(&self.data())
+    }
+
+    /// The pid of the install of the worker a tick started, while its
+    /// pidfile is there.
+    fn install_pid(&self) -> Option<i32> {
+        std::fs::read_to_string(self.data().join("install.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     fn crawl_pid(&self) -> Option<i32> {
@@ -418,6 +440,79 @@ fn one_crawl_at_a_time() {
     home.end_the_crawl();
 }
 
+/// int-gmrvvh#ac1: a killed indexer is relaunched by launchd, and its first
+/// tick resumes from on-disk state without starting a second crawl beside a
+/// live one. The relaunch is launchd's `KeepAlive`, which the agent's plist
+/// carries and `login_item::tests::the_plist_holds_the_label_the_program_and_how_to_run_it`
+/// pins (and `plutil_reads_the_plist_as_launchd_will` reads back); here the
+/// relaunched daemon is a fresh `bite daemon run --once`, as launchd starts
+/// it, after the daemon before it was SIGKILLed mid-crawl.
+///
+/// The crawl outlives the killed daemon (a process group of its own) and
+/// keeps its pidfile; the new daemon's tick starts no second crawl, keeps
+/// the start stamp the heartbeat left (the spacing goes on from it) and
+/// counts no silent failure for a crawl that is still running. When that
+/// crawl ends, a later tick ingests what it staged and starts nothing.
+#[test]
+fn a_relaunched_daemon_resumes_beside_the_live_crawl_it_left() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    // Thirty seconds: the first tick waits ten on it before its heartbeat,
+    // and the kill, the relaunch and its tick come well inside the rest.
+    let first = Daemon::start(home.daemon("sleep:30", &["--interval-secs", "60"]));
+    home.wait_for("the first tick to start a crawl", 90, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["crawl_started_ms"].is_u64())
+    });
+    let before = last_heartbeat(&home.data()).expect("the first tick's heartbeat");
+    assert_eq!(before["action"], "spawned", "beat: {before}");
+    assert_eq!(home.calls(), 1);
+    let crawl = home.crawl_pid().expect("the crawl's pidfile");
+    let started = before["crawl_started_ms"].as_u64().expect("a start stamp");
+    let silent = before["silent_failures"].as_u64().expect("a silent count");
+
+    // SIGKILL the daemon, not the crawl: a crash, no clean exit.
+    let mut killed = first.end();
+    // SAFETY: a signal to a process this test started.
+    unsafe {
+        libc::kill(killed.id() as i32, libc::SIGKILL);
+    }
+    assert!(!killed.wait().expect("reap the killed daemon").success());
+    assert!(
+        pid_alive(crawl),
+        "the crawl outlives the daemon that started it"
+    );
+    assert_eq!(home.crawl_pid(), Some(crawl), "and keeps its pidfile");
+
+    // The relaunched daemon's first tick: no second crawl beside the live
+    // one, and what the heartbeat held carries on.
+    let resumed = tick(&home, "sleep:30", "the relaunched daemon's first tick");
+    assert_eq!(resumed["action"], "waited", "tick: {resumed}");
+    assert_eq!(home.calls(), 1, "no second crawl beside the live one");
+    assert_eq!(home.crawl_pid(), Some(crawl));
+    assert_eq!(
+        resumed["crawl_started_ms"].as_u64(),
+        Some(started),
+        "the start stamp is inherited, not reset: {resumed}"
+    );
+    assert_eq!(
+        resumed["silent_failures"].as_u64(),
+        Some(silent),
+        "a crawl still running is no silent failure: {resumed}"
+    );
+
+    // The crawl ends on its own; a later tick ingests what it staged and
+    // goes on, starting nothing (its `done` is younger than the spacing).
+    home.wait_for("the crawl to end", 90, |_| !pid_alive(crawl));
+    let after = tick(&home, "sleep:30", "a tick after the crawl ended");
+    assert_eq!(after["action"], "ingested", "tick: {after}");
+    assert_eq!(home.calls(), 1, "nothing more was started: {after}");
+    assert_eq!(after["crawl_started_ms"].as_u64(), Some(started));
+    assert_eq!(after["silent_failures"].as_u64(), Some(silent));
+    let status = home.status();
+    assert_eq!(status["total"], 3, "status: {status}");
+    assert_eq!(status["pending_batches"], 0, "status: {status}");
+}
+
 /// int-ahed10#ac5: `bite daemon run` stops within 2 s of SIGTERM or SIGINT,
 /// also mid-tick, leaving no half-written heartbeat.
 #[test]
@@ -568,13 +663,15 @@ fn the_lock_is_released_when_the_holder_dies() {
     );
 }
 
-/// A tick that cannot do what it decided says so and exits 1: with no crawl
-/// worker installed there is nothing to start.
+/// A tick that cannot do what it decided says so and exits 1: the crawl
+/// worker in place is this bite's, by its stamp, but cannot be started. (A
+/// worker that is missing is installed instead: see
+/// `a_missing_or_stale_worker_is_installed_before_any_crawl`.)
 #[test]
 fn a_tick_that_cannot_crawl_reports_it() {
     let home = Home::new();
     home.seed_done(Duration::from_secs(20 * 60));
-    std::fs::remove_file(home.data().join("bin").join("bite-crawl")).expect("no worker");
+    break_worker(&home.data());
 
     let out = home
         .daemon("done", &["--once", "--json"])
@@ -586,8 +683,8 @@ fn a_tick_that_cannot_crawl_reports_it() {
     assert!(
         beat["detail"]["error"]
             .as_str()
-            .is_some_and(|e| e.contains("bite-crawl")),
-        "the error names what is missing: {beat}"
+            .is_some_and(|e| e.contains("crawler")),
+        "the error names what could not start: {beat}"
     );
     let status = home.status();
     assert_eq!(
@@ -601,7 +698,7 @@ fn a_tick_that_cannot_crawl_reports_it() {
     // first tick above recorded does not space this one's first tick.
     let looped = Home::new();
     looped.seed_done(Duration::from_secs(20 * 60));
-    std::fs::remove_file(looped.data().join("bin").join("bite-crawl")).expect("no worker");
+    break_worker(&looped.data());
     let child = Daemon::start(looped.daemon("done", &["--interval-secs", "1"]));
     looped.wait_for("the failed tick on disk", 90, |data| {
         last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(child.id())))
@@ -615,6 +712,19 @@ fn a_tick_that_cannot_crawl_reports_it() {
         stop(child, 2).success(),
         "a stop exits 0 whatever the ticks ran into"
     );
+}
+
+/// Make the crawl worker in `data` one that cannot start (its interpreter
+/// does not exist), still stamped as this bite's.
+fn break_worker(data: &Path) {
+    let worker = data.join("bin").join("bite-crawl");
+    std::fs::remove_file(&worker).expect("the worker");
+    std::fs::write(&worker, "#!/nonexistent/bite-test-interpreter\n").expect("a broken worker");
+    std::fs::set_permissions(
+        &worker,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("runnable");
 }
 
 /// A crawl that finishes while the daemon lives is let go: it must not
@@ -1277,4 +1387,957 @@ fn a_forgotten_chat_or_folder_stays_out_of_later_crawls() {
         ],
         "nothing of chat-a or Private came back"
     );
+}
+
+// ── installing the crawl worker (dec-2bv5fr) ──
+
+impl Home {
+    /// A stand-in for what `swift build` leaves: a folder with the helper
+    /// and the crawl worker beside it, which `BITE_HELPER_BUILT` names.
+    fn stand_in_build(&self) -> PathBuf {
+        let built = self.path().join("built");
+        std::fs::create_dir_all(&built).expect("the stand-in build");
+        for name in ["bite-helper", "bite-crawl"] {
+            std::fs::copy(fake_helper_path(), built.join(name)).expect("a stand-in binary");
+        }
+        built.join("bite-helper")
+    }
+
+    /// One tick, with `BITE_HELPER_BUILT` naming `built` when given: what an
+    /// install the tick starts installs from.
+    fn tick_with(&self, built: Option<&Path>, what: &str) -> Value {
+        let mut cmd = self.daemon("done", &["--once", "--json"]);
+        if let Some(built) = built {
+            cmd.env("BITE_HELPER_BUILT", built);
+        }
+        json_of(&cmd.output().expect("run one tick"), what)
+    }
+
+    /// Wait until the install a tick started has ended, and its pidfile is
+    /// still there for the next tick to judge.
+    fn wait_for_the_install(&self) {
+        let pid = self.install_pid().expect("the install's pidfile");
+        self.wait_for("the install to end", 120, |_| !pid_alive(pid));
+    }
+
+    /// The version the crawl worker's stamp names.
+    fn worker_stamp(&self) -> Option<String> {
+        let stamp: Value = serde_json::from_slice(
+            &std::fs::read(self.data().join("bin").join("bite-crawl.stamp")).ok()?,
+        )
+        .ok()?;
+        stamp["bite_version"].as_str().map(str::to_string)
+    }
+
+    /// Move the last failed install back, as if `ago` had passed since.
+    fn age_install(&self, ago: Duration) {
+        let path = self.heartbeat();
+        let mut beat: Value = serde_json::from_slice(&std::fs::read(&path).expect("heartbeat"))
+            .expect("heartbeat JSON");
+        beat["install_last_ms"] = json!(now_ms() - ago.as_millis() as u64);
+        std::fs::write(&path, serde_json::to_vec(&beat).expect("heartbeat JSON"))
+            .expect("heartbeat");
+    }
+
+    /// Register the indexer as launchd would find it: the agent's plist in
+    /// this HOME. Nothing asks launchd.
+    fn register_agent(&self) {
+        let agents = self.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).expect("LaunchAgents");
+        std::fs::write(
+            agents.join(format!("{}.plist", common::LABEL)),
+            "<plist version=\"1.0\"><dict></dict></plist>\n",
+        )
+        .expect("the agent's plist");
+    }
+}
+
+/// int-gmrvvh#ac3: a crawl worker another bite installed (its stamp names
+/// another version) is installed before any crawl: the tick that finds it
+/// starts `bite install-helper --force` and no crawl, and the tick after
+/// the install sees the worker ready and starts exactly one crawl.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_missing_or_stale_worker_is_installed_before_any_crawl() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    common::stamp_worker(&home.data(), "0.0.1-another-bite");
+    let built = home.stand_in_build();
+
+    let beat = home.tick_with(Some(&built), "the tick that finds another bite's worker");
+    assert_eq!(beat["action"], "none", "no crawl: {beat}");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    assert!(home.crawl_pid().is_none(), "no crawl was started: {beat}");
+    assert_eq!(home.calls(), 0);
+    home.wait_for_the_install();
+    assert_eq!(
+        home.worker_stamp().as_deref(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "the install stamped the worker as this bite's"
+    );
+
+    let beat = home.tick_with(Some(&built), "the tick after the install");
+    assert_eq!(beat["action"], "spawned", "the worker is ready: {beat}");
+    assert!(beat["detail"].get("install").is_none(), "{beat}");
+    assert!(beat.get("install_failures").is_none(), "{beat}");
+    assert!(
+        !home.data().join("install.pid").exists(),
+        "the ended install was judged"
+    );
+    home.wait_for("the crawl's record", 30, |_| home.calls() == 1);
+    let beat = home.tick_with(Some(&built), "a tick after the crawl");
+    assert_ne!(beat["action"], "spawned", "{beat}");
+    assert_eq!(home.calls(), 1, "exactly one crawl");
+    assert!(
+        std::fs::read_to_string(home.data().join("install-helper.log")).is_ok(),
+        "the install's output is kept in the data dir"
+    );
+}
+
+/// int-gmrvvh#ac3, int-gmrvvh#ac5: an install that cannot succeed (no
+/// worker to copy, no toolchain) is written to the heartbeat
+/// (`detail.install` `failed`, `install_failures` 1) and shown in
+/// `bite index status` (`blocked`, a hint naming `bite install-helper`). It
+/// goes on the failure ladder: no second install inside its hold, another
+/// after it (the count climbs to 2), and one success resets it.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_impossible_install_is_shown_and_climbs_the_ladder_until_one_succeeds() {
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    std::fs::remove_file(home.data().join("bin").join("bite-crawl")).expect("no worker");
+    std::fs::remove_file(home.data().join("bin").join("bite-crawl.stamp")).expect("no stamp");
+
+    let beat = home.tick_with(None, "the tick that finds no worker");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    assert_eq!(beat["action"], "none", "{beat}");
+    home.wait_for_the_install();
+    let beat = home.tick_with(None, "the tick after the failed install");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+    assert_eq!(beat["install_failures"], 1, "{beat}");
+    assert!(beat["install_last_ms"].is_u64(), "{beat}");
+    assert!(
+        !home.data().join("install.pid").exists(),
+        "a judged install leaves no pidfile"
+    );
+    assert_eq!(home.calls(), 0, "no crawl without a worker");
+
+    // Inside the hold: no second install. The spawner truncates the log
+    // and writes the pidfile before it answers, so neither may change.
+    let log = home.data().join("install-helper.log");
+    let logged = std::fs::metadata(&log)
+        .expect("the install log")
+        .modified()
+        .ok();
+    let beat = home.tick_with(None, "a tick inside the hold");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+    assert_eq!(beat["install_failures"], 1, "{beat}");
+    assert!(
+        !home.data().join("install.pid").exists(),
+        "no install started"
+    );
+    assert_eq!(
+        std::fs::metadata(&log)
+            .expect("the install log")
+            .modified()
+            .ok(),
+        logged,
+        "no install started"
+    );
+
+    // Shown in status, with a registered agent and a daemon launchd started.
+    home.register_agent();
+    let mut cmd = home.daemon("done", &["--interval-secs", "1"]);
+    cmd.env("XPC_SERVICE_NAME", common::LABEL);
+    let child = Daemon::start(cmd);
+    home.wait_for("the daemon's first tick", 60, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(u64::from(child.id())))
+    });
+    let status = home.status();
+    let indexer = &status["indexer"];
+    assert_eq!(indexer["state"], "blocked", "status: {status}");
+    assert_eq!(indexer["detail"]["install"], "failed", "status: {status}");
+    assert_eq!(indexer["next"]["action"], "wait", "status: {status}");
+    let hint = status["hint"].as_str().expect("a hint");
+    assert!(hint.contains("`bite install-helper --force`"), "{hint}");
+    assert!(
+        !status
+            .to_string()
+            .contains(&home.path().display().to_string()),
+        "no local path: {status}"
+    );
+    assert_eq!(
+        last_heartbeat(&home.data()).expect("heartbeat")["install_failures"],
+        1,
+        "a restarted daemon keeps the count and its hold"
+    );
+    assert!(stop(child, 5).success());
+
+    // After the hold, it tries again, and the count climbs.
+    home.age_install(Duration::from_secs(16 * 60));
+    let beat = home.tick_with(None, "a tick after the hold");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    home.wait_for_the_install();
+    let beat = home.tick_with(None, "the tick after the second failure");
+    assert_eq!(beat["install_failures"], 2, "{beat}");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+
+    // A second failure holds 30 minutes, and one success resets it all.
+    let built = home.stand_in_build();
+    home.age_install(Duration::from_secs(20 * 60));
+    let beat = home.tick_with(Some(&built), "a tick inside the longer hold");
+    assert_eq!(beat["detail"]["install"], "failed", "{beat}");
+    home.age_install(Duration::from_secs(31 * 60));
+    let beat = home.tick_with(Some(&built), "a tick after the longer hold");
+    assert_eq!(beat["detail"]["install"], "installing", "{beat}");
+    home.wait_for_the_install();
+    let beat = home.tick_with(Some(&built), "the tick after a good install");
+    assert!(
+        beat.get("install_failures").is_none(),
+        "one success resets it: {beat}"
+    );
+    assert!(beat.get("install_last_ms").is_none(), "{beat}");
+    assert!(beat["detail"].get("install").is_none(), "{beat}");
+    assert_eq!(beat["action"], "spawned", "and the crawl starts: {beat}");
+}
+
+// ── failures that must not stop the indexer for good (int-gmrvvh) ──
+
+/// Every file under `dir`, at any depth.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// The names in `data` that start with `prefix`.
+fn names_with(data: &Path, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(data)
+        .expect("the data dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Does the process own `path` as root? Root reads a folder at mode 000.
+fn owned_by_root(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).expect("metadata").uid() == 0
+}
+
+/// Puts a folder's mode back however the test ends, so its HOME can go.
+struct Mode(PathBuf, u32);
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(
+            &self.0,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(self.1),
+        );
+    }
+}
+
+impl Home {
+    /// Break the store's own files: every manifest of its table overwritten
+    /// with bytes that are not one, as a crash mid-write or a bad disk
+    /// leaves them.
+    fn break_store(&self) {
+        let versions = self.data().join("index.lance/entities.lance/_versions");
+        let manifests = files_under(&versions);
+        assert!(!manifests.is_empty(), "a store with manifests to break");
+        for manifest in manifests {
+            std::fs::write(manifest, b"not a manifest, not at all").expect("break a manifest");
+        }
+    }
+
+    /// Edit the crawl state on disk.
+    fn edit_crawl_state(&self, edit: impl FnOnce(&mut Value)) {
+        let path = self.data().join("crawl-state.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("crawl state")).expect("JSON");
+        edit(&mut state);
+        std::fs::write(&path, serde_json::to_vec(&state).expect("JSON")).expect("crawl state");
+    }
+
+    /// Register an agent's plist a moment ago: the hint then speaks of the
+    /// index rather than of installing the indexer.
+    fn register_a_moment_ago(&self) {
+        let agents = self.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).expect("LaunchAgents");
+        std::fs::write(agents.join("dev.ktesio.bite.indexer.plist"), "").expect("the plist");
+    }
+}
+
+/// int-gmrvvh#ac4: when the index store cannot be opened, the indexer moves
+/// it aside (kept, not deleted), starts an empty one and crawls from
+/// scratch; recorded purge scopes survive and status shows `rebuilt`.
+///
+/// One tick finds the store's manifests broken: it renames `index.lance`
+/// to `index.lance.corrupt-<ms>` beside it, opens an empty one, ingests the
+/// staged notes and messages into it (a forgotten chat's rows stay out),
+/// clears the crawl state's watermark, backfill cursor and mirrors record
+/// and nothing else, and records the rebuild by name. The status shows it,
+/// and the next crawl the gates allow is a full one.
+#[test]
+fn a_store_that_cannot_be_opened_is_kept_aside_and_rebuilt_empty() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.edit_crawl_state(|state| {
+        state["failures"] = json!(2);
+        state["backfill_edge_ms"] = json!(at - 86_400_000);
+        state["backfill_complete"] = json!(true);
+    });
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[
+            message_record("G-1", "chat-a", "+15550100", "saffron at noon", at),
+            message_record("G-2", "chat-b", "friend@example.com", "saffron later", at),
+            note_record("N-1", "Recipes", "Rice", "saffron rice", at),
+        ],
+    );
+    assert_eq!(home.status()["total"], 3, "the store before it broke");
+    assert_eq!(home.forget("messages", "chat-a")["deleted"], 1);
+
+    home.break_store();
+    assert!(
+        !home
+            .bite()
+            .args(["index", "status", "--json"])
+            .output()
+            .expect("status")
+            .status
+            .success(),
+        "a store that cannot be opened is unavailable to everything but the daemon"
+    );
+    home.stage(
+        "crawl-1733800000",
+        0,
+        &[
+            message_record("G-1", "chat-a", "+15550100", "saffron at noon", at),
+            message_record("G-4", "chat-a", "+15550100", "saffron news", at + 1),
+            message_record(
+                "G-5",
+                "chat-b",
+                "friend@example.com",
+                "saffron soon",
+                at + 1,
+            ),
+            note_record("N-2", "Recipes", "Paella", "saffron paella", at + 1),
+        ],
+    );
+
+    let beat = tick(&home, "done", "the tick that finds the store broken");
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+    assert_eq!(beat["action"], "ingested", "{beat}");
+    assert_eq!(beat["detail"]["ingest"]["rows"], 2, "{beat}");
+    assert_eq!(beat["detail"]["ingest"]["skipped_purged"], 2, "{beat}");
+
+    // Kept, not deleted, under its new name in the same folder.
+    let kept = names_with(&home.data(), "index.lance.corrupt-");
+    assert_eq!(kept.len(), 1, "one store kept aside: {kept:?}");
+    let kept_dir = home.data().join(&kept[0]);
+    assert!(
+        files_under(&kept_dir.join("entities.lance/_versions"))
+            .iter()
+            .all(|f| std::fs::read(f).unwrap() == b"not a manifest, not at all"),
+        "the old store is kept as it was"
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(home.data().join("index-rebuilt.json")).expect("the rebuild's record"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        record["kept_as"], kept[0],
+        "a file name, not a path: {record}"
+    );
+    let rebuilt_at = record["at_ms"].as_u64().expect("at_ms");
+
+    // Only the watermark, the backfill and the mirrors are cleared.
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(home.data().join("crawl-state.json")).expect("crawl state"),
+    )
+    .expect("JSON");
+    for cleared in [
+        "mail_completed_at",
+        "backfill_edge_ms",
+        "backfill_complete",
+        "mirrors",
+    ] {
+        assert!(state.get(cleared).is_none(), "{cleared} cleared: {state}");
+    }
+    assert_eq!(state["failures"], 2, "everything else kept: {state}");
+    assert_eq!(state["job_id"], "crawl-1", "{state}");
+    assert_eq!(state["state"], "done", "{state}");
+    assert!(home.data().join("purge-scopes.json").exists());
+
+    let status = home.status();
+    assert_eq!(status["total"], 2, "{status}");
+    assert_eq!(per_app_rows(&status, "messages"), 1, "{status}");
+    assert_eq!(status["rebuilt"]["at_ms"], rebuilt_at, "{status}");
+    assert_eq!(status["rebuilt"]["kept"], json!(kept), "{status}");
+    assert!(status["rebuilt"]["age_ms"].is_u64(), "{status}");
+    assert!(
+        status["coverage"]["mail"]["watermark_ms"].is_null(),
+        "{status}"
+    );
+    assert!(
+        status["purge_scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|s| s["container"] == "chat-a")),
+        "the purge scope survived: {status}"
+    );
+    let mut found = hit_ids(&home.search("saffron", None));
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("messages".to_string(), "G-5".to_string()),
+            ("notes".to_string(), "N-2".to_string()),
+        ],
+        "nothing of the forgotten chat came back"
+    );
+    home.register_a_moment_ago();
+    let hint = home.status()["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        hint,
+        format!(
+            "the index was rebuilt from scratch after it could not be opened, and the old one is kept as `{}` in the data dir, safe to delete when it is not needed",
+            kept[0]
+        )
+    );
+    assert!(!hint.contains(&home.path().display().to_string()), "{hint}");
+
+    // The next crawl the gates allow starts, with no watermark to hold it:
+    // a full one, into the empty store.
+    home.age_crawl_state(Duration::from_secs(20 * 60));
+    let beat = tick(&home, "done", "the tick after the rebuild");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert!(beat["detail"].get("rebuilt").is_none(), "{beat}");
+    assert_eq!(
+        names_with(&home.data(), "index.lance.corrupt-"),
+        kept,
+        "one rebuild, once"
+    );
+}
+
+/// One tick whose exit may be a failure (a store left broken cannot take
+/// what is staged): its heartbeat.
+fn tick_any(home: &Home) -> Value {
+    let out = home
+        .daemon("done", &["--once", "--json"])
+        .output()
+        .expect("run one tick");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not JSON ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+/// int-gmrvvh#ac4: the writer lock lives in the store's folder and moves
+/// with it, so a broken store whose lock another process holds (a `bite
+/// mcp` server writing, the CLI) is not moved: that writer would go on
+/// writing into the store moved aside. The tick says `store_busy`, touches
+/// nothing, and the first tick after the lock is let go rebuilds it.
+#[test]
+fn a_broken_store_whose_writer_lock_is_held_is_left_for_a_later_tick() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[note_record("N-1", "Recipes", "Rice", "saffron rice", at)],
+    );
+    assert_eq!(home.status()["total"], 1);
+    home.break_store();
+    // This test process is the other writer: it holds the store's lock.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.data().join("index.lance/.writer.lock"))
+        .expect("the writer lock");
+    fs2::FileExt::try_lock_exclusive(&lock).expect("held by this process");
+
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["store_busy"], true, "{beat}");
+    assert!(beat["detail"].get("rebuilt").is_none(), "{beat}");
+    assert!(
+        names_with(&home.data(), "index.lance.corrupt-").is_empty(),
+        "nothing moved aside while the lock is held"
+    );
+    assert!(!home.data().join("index-rebuilt.json").exists());
+    assert!(home.data().join("index.lance/.writer.lock").exists());
+
+    drop(lock);
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+    assert!(beat["detail"].get("store_busy").is_none(), "{beat}");
+    assert_eq!(names_with(&home.data(), "index.lance.corrupt-").len(), 1);
+}
+
+/// int-gmrvvh#ac4: at most one rebuild in six hours. A store broken again
+/// soon after a rebuild is left as it is (`rebuild_skipped: "recent"`), so
+/// one that keeps failing is not moved aside on every tick; one whose
+/// rebuild is six hours old is rebuilt again, and a record stamped ahead
+/// of the clock counts as now.
+#[test]
+fn a_store_broken_again_soon_after_a_rebuild_is_left_for_six_hours() {
+    const HOUR_MS: u64 = 3_600_000;
+    let home = Home::new();
+    let at = now_ms() - HOUR_MS;
+    home.seed_mirrors(&[]);
+    let note = |id: &str| note_record(id, "Recipes", id, "saffron", at);
+    home.stage("crawl-1733700000", 0, &[note("N-1")]);
+    assert_eq!(home.status()["total"], 1);
+    home.break_store();
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+
+    // The new store takes rows, and breaks too.
+    home.stage("crawl-1733800000", 0, &[note("N-2")]);
+    assert_eq!(home.status()["total"], 1);
+    home.break_store();
+    let record_path = home.data().join("index-rebuilt.json");
+    let set_at = |at_ms: u64| {
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(&record_path).expect("the record"))
+                .expect("JSON");
+        record["at_ms"] = json!(at_ms);
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).expect("write");
+    };
+    for (what, at_ms) in [
+        ("five hours ago", now_ms() - 5 * HOUR_MS),
+        ("ahead of the clock", now_ms() + 48 * HOUR_MS),
+    ] {
+        set_at(at_ms);
+        let beat = tick_any(&home);
+        assert_eq!(
+            beat["detail"]["rebuild_skipped"], "recent",
+            "{what}: {beat}"
+        );
+        assert!(beat["detail"].get("rebuilt").is_none(), "{what}: {beat}");
+        assert_eq!(
+            names_with(&home.data(), "index.lance.corrupt-").len(),
+            1,
+            "{what}: no second store moved aside"
+        );
+        assert!(home.data().join("index.lance").exists(), "{what}");
+    }
+
+    set_at(now_ms() - 6 * HOUR_MS - 60_000);
+    let beat = tick_any(&home);
+    assert_eq!(beat["detail"]["rebuilt"], true, "{beat}");
+    assert!(beat["detail"].get("rebuild_skipped").is_none(), "{beat}");
+    assert_eq!(names_with(&home.data(), "index.lance.corrupt-").len(), 2);
+}
+
+/// int-gmrvvh#ac4: a store that cannot be opened for a reason around it (a
+/// folder this process may not read) is not corrupt: the tick leaves it
+/// where it is, says why it could not ingest, and keeps nothing aside.
+#[test]
+fn a_store_this_process_may_not_read_is_left_where_it_is() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[note_record("N-1", "Recipes", "Rice", "saffron rice", at)],
+    );
+    assert_eq!(home.status()["total"], 1);
+    let table = home.data().join("index.lance/entities.lance");
+    if owned_by_root(&home.data()) {
+        eprintln!("skipped: root reads a folder at mode 000");
+        return;
+    }
+    let _mode = Mode(table.clone(), 0o700);
+    std::fs::set_permissions(
+        &table,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000),
+    )
+    .expect("chmod 000");
+    home.stage(
+        "crawl-1733800000",
+        0,
+        &[note_record(
+            "N-2",
+            "Recipes",
+            "Paella",
+            "saffron paella",
+            at,
+        )],
+    );
+
+    let out = home
+        .daemon("done", &["--once", "--json"])
+        .output()
+        .expect("run one tick");
+    let beat: Value = serde_json::from_slice(&out.stdout).expect("a heartbeat");
+    assert!(beat["detail"].get("rebuilt").is_none(), "{beat}");
+    assert!(
+        beat["detail"]["error"].is_string(),
+        "why it could not ingest: {beat}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the tick could not do what it decided"
+    );
+    assert!(
+        names_with(&home.data(), "index.lance.corrupt-").is_empty(),
+        "nothing moved aside"
+    );
+    assert!(table.exists(), "the store is where it was");
+    assert!(!home.data().join("index-rebuilt.json").exists());
+    assert_eq!(
+        names_with(&home.data().join("batches"), "crawl-1733800000"),
+        ["crawl-1733800000-0.jsonl"],
+        "the batch waits for a store it can write"
+    );
+}
+
+/// Set the file at `path`'s mtime `ago` back.
+fn age_mtime(path: &Path, ago: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open to age")
+        .set_modified(SystemTime::now() - ago)
+        .expect("set the mtime");
+}
+
+/// int-gmrvvh#ac5: no failure stops the indexer for good. A crawl state
+/// that cannot be read starts no crawl while it is young, and once it has
+/// been unreadable for a whole interval, by the daemon's first sighting and
+/// by its mtime, a tick moves it aside as
+/// `crawl-state.json.unreadable-<ms>` (kept) and the following tick starts
+/// a crawl. A daemon that starts again keeps counting from the first
+/// sighting, which the heartbeat carries.
+#[test]
+fn an_unreadable_crawl_state_is_moved_aside_after_an_interval_and_a_crawl_follows() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.data()).expect("data dir");
+    let path = home.data().join("crawl-state.json");
+    let garbage: &[u8] = b"\x00\xffnot json {";
+    std::fs::write(&path, garbage).expect("an unreadable crawl state");
+
+    // Young: left alone, and no crawl starts beside it.
+    let beat = tick(&home, "done", "the first sighting");
+    assert_eq!(beat["action"], "none", "{beat}");
+    assert!(
+        beat["detail"].get("crawl_state_moved_aside").is_none(),
+        "{beat}"
+    );
+    let first_seen = beat["unreadable_since_ms"]
+        .as_u64()
+        .expect("the first sighting");
+    let beat = tick(&home, "done", "a second look, still young");
+    assert_eq!(
+        beat["unreadable_since_ms"], first_seen,
+        "counted from the first: {beat}"
+    );
+    assert_eq!(std::fs::read(&path).expect("still there"), garbage);
+    assert_eq!(home.calls(), 0, "no crawl while it cannot be read");
+
+    // An old file seen only a moment ago is left alone too.
+    age_mtime(&path, Duration::from_secs(20 * 60));
+    let beat = tick(&home, "done", "an old file, seen a moment ago");
+    assert!(
+        beat["detail"].get("crawl_state_moved_aside").is_none(),
+        "{beat}"
+    );
+    assert!(path.exists());
+
+    // Unreadable for an interval, and written no later: moved aside.
+    let heartbeat = home.heartbeat();
+    let mut stored: Value =
+        serde_json::from_slice(&std::fs::read(&heartbeat).expect("heartbeat")).expect("JSON");
+    stored["unreadable_since_ms"] = json!(first_seen - 20 * 60_000);
+    std::fs::write(&heartbeat, serde_json::to_vec(&stored).expect("JSON")).expect("heartbeat");
+    let beat = tick(&home, "done", "the tick that moves it aside");
+    assert_eq!(beat["detail"]["crawl_state_moved_aside"], true, "{beat}");
+    assert_eq!(
+        beat["action"], "none",
+        "this tick still starts nothing: {beat}"
+    );
+    assert!(beat.get("unreadable_since_ms").is_none(), "{beat}");
+    assert!(!path.exists(), "moved aside");
+    let aside = names_with(&home.data(), "crawl-state.json.unreadable-");
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(
+        std::fs::read(home.data().join(&aside[0])).expect("kept"),
+        garbage,
+        "kept as it was"
+    );
+
+    // The following tick reads no crawl state: a full crawl.
+    let beat = tick(&home, "done", "the tick after");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(home.calls(), 1);
+}
+
+// ── the backfill and a complete index (int-gmrvvh#ac6, int-gmrvvh#ac7) ──
+
+/// Ends, when the test lets go of it however it ends, every stand-in crawl
+/// still running from this HOME's worker, found by its path: a crawl whose
+/// pidfile was rewritten or lost is stopped all the same.
+struct Strays(PathBuf);
+
+impl Drop for Strays {
+    fn drop(&mut self) {
+        let pattern = self.0.join("bin").join("bite-crawl");
+        let _ = Command::new("/usr/bin/pkill")
+            .arg("-f")
+            .arg("--")
+            .arg(pattern)
+            .status();
+    }
+}
+
+const MIN_MS: u64 = 60_000;
+const DAY_MS: u64 = 86_400_000;
+const HORIZON_MS: u64 = 365 * DAY_MS;
+const MIRRORS: [&str; 5] = ["calendar", "reminders", "contacts", "notes", "messages"];
+
+impl Home {
+    /// Write `state` as the crawl state.
+    fn seed_state(&self, state: &Value) {
+        std::fs::create_dir_all(self.data()).expect("data dir");
+        std::fs::write(
+            self.data().join("crawl-state.json"),
+            serde_json::to_vec(state).expect("state JSON"),
+        )
+        .expect("seed crawl state");
+    }
+
+    /// The crawl state on disk.
+    fn crawl_state(&self) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(self.data().join("crawl-state.json")).ok()?).ok()
+    }
+}
+
+/// A `mirrors` record: every mirror `synced` (its `at_ms` and its
+/// `watermark_ms` the pass's start) or every one `pending` with the
+/// watermark of the last pass in which it synced, as the worker's `begin`
+/// writes it.
+fn mirrors(job: &str, pass_start_ms: u64, last_sync_ms: u64, synced: bool) -> Value {
+    let mut record = json!({ "job_id": job });
+    for source in MIRRORS {
+        record[source] = if synced {
+            json!({ "synced": true, "reason": null, "at_ms": pass_start_ms, "rows": 0, "watermark_ms": pass_start_ms })
+        } else {
+            json!({ "synced": false, "reason": "pending", "at_ms": pass_start_ms, "rows": null, "watermark_ms": last_sync_ms })
+        };
+    }
+    record
+}
+
+/// A crawl state as the worker leaves it: `state` written `updated_ms`, the
+/// Mail watermark `watermark_ms`, the backfill cursor and `mirrors`.
+fn worker_state(
+    state: &str,
+    updated_ms: u64,
+    watermark_ms: u64,
+    edge_ms: u64,
+    complete: bool,
+    mirrors: Value,
+) -> Value {
+    json!({
+        "job_id": "crawl-seed", "state": state, "processed": 0, "found": 0,
+        "window": "seed", "skipped": 0, "failures": 0,
+        "updated_at": rfc3339(updated_ms),
+        "mail_completed_at": watermark_ms,
+        "backfill_edge_ms": edge_ms,
+        "backfill_complete": complete,
+        "mirrors": mirrors,
+    })
+}
+
+/// int-gmrvvh#ac6: backfill windows run one crawl after another with no
+/// `index rebuild --full`. A `done` crawl state whose Mail watermark is
+/// fresh and whose backfill is pending makes a tick start the next crawl as
+/// soon as the spacing lets it, and not before; the same state with the
+/// backfill complete waits for the watermark and starts none. (The last
+/// word is set older than the watermark so the two gates are told apart.)
+#[test]
+fn a_pending_backfill_starts_the_next_crawl_after_the_spacing_where_a_complete_one_waits() {
+    let now = now_ms();
+    let record = mirrors("crawl-seed", now - 2 * MIN_MS, now - 2 * MIN_MS, true);
+
+    // Pending: the spacing holds a crawl the moment after the last word…
+    let pending = Home::new();
+    let _strays = Strays(pending.data());
+    let edge = now - 100 * DAY_MS;
+    pending.seed_state(&worker_state(
+        "done",
+        now - MIN_MS,
+        now - 2 * MIN_MS,
+        edge,
+        false,
+        record.clone(),
+    ));
+    let beat = tick(&pending, "done", "a tick inside the spacing");
+    assert_eq!(beat["action"], "none", "{beat}");
+    assert_eq!(pending.calls(), 0, "the spacing holds a pending backfill");
+    // …and lets it go once the last word is an interval old, though the
+    // watermark is two minutes old.
+    pending.age_crawl_state(Duration::from_secs(16 * 60));
+    let beat = tick(&pending, "done", "a tick past the spacing");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(pending.calls(), 1, "the next backfill crawl, exactly one");
+    pending.end_the_crawl();
+
+    // Complete: the same stamps, and the watermark holds.
+    let complete = Home::new();
+    let _strays = Strays(complete.data());
+    complete.seed_state(&worker_state(
+        "done",
+        now - 16 * MIN_MS,
+        now - 2 * MIN_MS,
+        now - HORIZON_MS,
+        true,
+        record,
+    ));
+    let beat = tick(&complete, "done", "a tick over a complete backfill");
+    assert_eq!(beat["action"], "none", "{beat}");
+    assert_eq!(complete.calls(), 0, "a delta waits for the watermark");
+}
+
+/// int-gmrvvh#ac6: `bite index status` names a backfill that has not
+/// reached the horizon: `coverage.mail` reads `backfill_pending` with the
+/// edge, and `coverage.complete` is false though the watermark is fresh and
+/// every mirror synced. At the horizon it is complete.
+#[test]
+fn the_status_of_a_pending_backfill_says_backfill_pending_and_not_complete() {
+    let now = now_ms();
+    let home = Home::new();
+    let edge = now - 100 * DAY_MS;
+    let record = mirrors("crawl-seed", now - MIN_MS, now - MIN_MS, true);
+    home.seed_state(&worker_state(
+        "done",
+        now - MIN_MS,
+        now - MIN_MS,
+        edge,
+        false,
+        record.clone(),
+    ));
+    let status = home.status();
+    let mail = &status["coverage"]["mail"];
+    assert_eq!(mail["reason"], "backfill_pending", "status: {status}");
+    assert_eq!(mail["synced"], false, "status: {status}");
+    assert_eq!(mail["backfill_edge_ms"], edge, "status: {status}");
+    assert_eq!(mail["backfill_complete"], false, "status: {status}");
+    assert_eq!(status["coverage"]["complete"], false, "status: {status}");
+    for source in MIRRORS {
+        assert_eq!(
+            status["coverage"][source]["synced"], true,
+            "{source}: {status}"
+        );
+    }
+
+    home.seed_state(&worker_state(
+        "done",
+        now - MIN_MS,
+        now - MIN_MS,
+        now - HORIZON_MS,
+        true,
+        record,
+    ));
+    let status = home.status();
+    assert_eq!(
+        status["coverage"]["mail"]["synced"], true,
+        "status: {status}"
+    );
+    assert_eq!(status["coverage"]["complete"], true, "status: {status}");
+}
+
+/// int-gmrvvh#ac7: once `coverage.complete` is true the indexer keeps delta
+/// crawling, and the status stays `complete: true` while that delta crawl
+/// runs: a tick starts it after a complete pass, the worker's `begin`
+/// writes every mirror `pending` over the pass before, and the status
+/// still says complete (Mail `crawling`, each mirror `pending`). When the
+/// hour has gone by with no completed pass, it says false.
+#[test]
+fn complete_stays_true_through_a_live_delta_crawl_and_turns_false_when_a_pass_is_missed() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    let now = now_ms();
+    let last_pass = now - 16 * MIN_MS;
+    home.seed_state(&worker_state(
+        "done",
+        last_pass,
+        last_pass,
+        now - HORIZON_MS,
+        true,
+        mirrors("crawl-seed", last_pass, last_pass, true),
+    ));
+
+    let beat = tick(&home, "sleep:60", "the tick that starts the delta crawl");
+    assert_eq!(beat["action"], "spawned", "{beat}");
+    assert_eq!(home.calls(), 1);
+    let pid = home.crawl_pid().expect("the crawl's pidfile");
+    assert!(pid_alive(pid));
+    // The stand-in writes a bare `running`; a real worker's carries the
+    // watermark, the cursor and the record its `begin` wrote.
+    home.wait_for("the stand-in's running state", 10, |_| {
+        home.crawl_state()
+            .is_some_and(|state| state["state"] == "running")
+    });
+    let begun = now_ms();
+    home.seed_state(&worker_state(
+        "running",
+        begun,
+        last_pass,
+        now - HORIZON_MS,
+        true,
+        mirrors("crawl-live", begun, last_pass, false),
+    ));
+    let status = home.status();
+    assert_eq!(status["crawl"]["alive"], true, "status: {status}");
+    assert_eq!(status["coverage"]["complete"], true, "status: {status}");
+    assert_eq!(
+        status["coverage"]["mail"]["reason"], "crawling",
+        "status: {status}"
+    );
+    assert_eq!(
+        status["coverage"]["calendar"]["reason"], "pending",
+        "status: {status}"
+    );
+
+    // The same live pass an hour after the last completed one: missed.
+    let hour_ago = now_ms() - 61 * MIN_MS;
+    home.seed_state(&worker_state(
+        "running",
+        now_ms(),
+        hour_ago,
+        now - HORIZON_MS,
+        true,
+        mirrors("crawl-live", now_ms(), hour_ago, false),
+    ));
+    let status = home.status();
+    assert_eq!(status["crawl"]["alive"], true, "status: {status}");
+    assert_eq!(status["coverage"]["complete"], false, "status: {status}");
+    home.end_the_crawl();
 }

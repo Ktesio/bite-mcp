@@ -306,9 +306,9 @@ fn a_mail_search_lazy_spawn_stands_down_while_the_indexer_is_on_duty() {
         .expect("isolated HOME");
     let home = data_dir.path().to_path_buf();
     let bite_data = home.join("Library/Application Support/bite");
-    std::fs::create_dir_all(bite_data.join("bin")).expect("bin dir");
-    std::fs::copy(fake_helper_path(), bite_data.join("bin").join("bite-crawl"))
-        .expect("install the stand-in crawl worker");
+    // Stamped as `install-helper` stamps it, so the daemon below takes it
+    // for this bite's worker and installs nothing.
+    common::install_worker(&bite_data, &fake_helper_path());
     let crawl_dir = bite_data.display().to_string();
     let mut mcp = McpProc::start_in(
         data_dir,

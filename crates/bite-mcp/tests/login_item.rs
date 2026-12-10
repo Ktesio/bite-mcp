@@ -585,6 +585,9 @@ fn status_names_the_daemon_that_is_alive() {
     let home = Home::new();
     ok(&home.daemon("install"), "bite daemon install");
     let mut cmd = home.bite();
+    // No worker is installed here, so its ticks start an install of one:
+    // it must fail fast, never run a real Swift build.
+    common::no_toolchain(&mut cmd);
     cmd.args(["daemon", "run", "--interval-secs", "1", "--json"]);
     let daemon = common::Started::start(cmd);
     let heartbeat = home
