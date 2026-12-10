@@ -105,20 +105,37 @@ The crawl worker a tick starts must be the one this `bite` builds, which
 is missing or another version installed it, the tick starts no crawl and
 runs `bite install-helper --force` in the background instead, with its
 output in `install-helper.log` in the data dir; the next tick after it
-finishes crawls. An install that fails (no Swift toolchain, say) is
-retried after 15 minutes, then 30, 60 and on up to `auto_refresh_hours`,
-and `bite index status` shows the indexer `blocked` with a hint to run
-`bite install-helper --force` and read what it says.
+finishes crawls. An installed `bite` carries no prebuilt worker (only a
+process started with `BITE_HELPER_BUILT` naming one copies it), so that
+install compiles the Swift helper and worker from the sources packaged
+with the crate, which takes a few minutes and needs a Swift toolchain:
+the Xcode Command Line Tools (`xcode-select --install`) or Xcode. A worker
+compiled again carries a new ad-hoc signature, so macOS may ask again
+whether it may automate Mail: `bite doctor --fix` opens the pane. The
+new binaries are written beside the old ones and renamed into place once
+whole and signed, so a crawl or server that is running keeps the one it
+started with, and one install runs at a time (`install.lock` in the data
+dir; a second waits for the first, up to 20 minutes). An install that
+fails (no Swift toolchain, say) is retried after 15 minutes, then 30, 60
+and on up to `auto_refresh_hours`; until one succeeds, `bite index
+status` shows the indexer `blocked` with a hint to run `bite
+install-helper --force` and read what it says.
 
 No failure stops the indexer for good. An index store whose own files
 cannot be read is renamed to `index.lance.corrupt-<ms>` in the data dir
 (kept, never deleted: remove it once it is not needed) and an empty one
 takes its place; the next crawl is a full one, and scopes `bite index
 forget` recorded stay out. `bite index status` shows `rebuilt` for 30 days
-after. A store that cannot be opened for a reason around it (a permission,
-a full disk) is left where it is. A `crawl-state.json` that stays
-unreadable for 15 minutes is renamed to `crawl-state.json.unreadable-<ms>`
-(the newest three are kept), and the next tick starts a full crawl.
+after. A store is moved only for what its own files say (a manifest that
+is not one, cut short or gone); one that cannot be opened for any other
+reason (a permission, a full disk, a network volume gone, a store a newer
+`bite` wrote, an error nobody has seen before) is left where it is. Nor is
+it moved while another `bite` holds its writer lock, and at most once in
+six hours. A `crawl-state.json` whose content stays bad (not JSON, no
+state, a link or a folder) for 15 minutes is renamed to
+`crawl-state.json.unreadable-<ms>` (the newest three are kept), and the
+next tick starts a full crawl; one the system would not read for the
+moment (a permission, an I/O error) starts no crawl and is never moved.
 
 One daemon runs per data dir: a second exits 1 at once and names the
 holder. SIGTERM or SIGINT stop it cleanly (exit 0), also mid-tick, and a
@@ -256,11 +273,15 @@ in [protocol.md](protocol.md#index_status-shape). To read it:
 - **`coverage`** lists each source, Mail, Calendar, Reminders, Contacts,
   Notes and Messages, with its row count, whether it is `synced` and, when
   it is not, one `reason`: `needs_permission`, `never_crawled`,
-  `waiting_mail`, `crawl_failed`, `timeout`, `stale` and
-  the others the protocol page lists. Mail also shows its newest and oldest
-  indexed time against the 365-day horizon and the age of its watermark.
-  `coverage.complete` is true only when every source is synced and the Mail
-  watermark is no older than 15 minutes.
+  `waiting_mail`, `crawl_failed`, `timeout`, `stale`, `backfill_pending`
+  (Mail is caught up to now and the indexer is still working back to the
+  365-day horizon by itself) and the others the protocol page lists. Mail
+  also shows its newest and oldest indexed time against the horizon, how
+  far the backfill has got (`backfill_edge_ms`) and the age of its
+  watermark. `coverage.complete` is true only when every source is synced,
+  the backfill has reached the horizon and the Mail watermark is no older
+  than 15 minutes; it stays true while the next delta crawl runs, and turns
+  false only when a pass has been missed for an hour.
 - A **blocked** crawl is waiting for you, not failing: `crawl` or
   `last_crawl` reads `blocked` with a `reason` and the `probe` that
   found it: `needs_permission` (macOS has not let bite control Mail, or

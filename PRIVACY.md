@@ -41,6 +41,12 @@ with your data. bite itself adds no network hop; choose agents you trust.
 - Every permission is granted through macOS's own TCC prompts and can be
   reviewed or revoked at any time in **System Settings → Privacy & Security**
   (and Full Disk Access). Revoking takes effect immediately.
+- When the indexer cannot open its index it moves the old one aside, as
+  `index.lance.corrupt-<ms>` in the same private data folder, and starts an
+  empty one. The old copy still holds what was indexed (mail, notes,
+  messages); it is kept so nothing is lost on a wrong guess, never leaves
+  the machine, and is yours to delete (`bite index status` names it under
+  `rebuilt.kept`; `bite index wipe` does not remove it).
 - Neither the indexer nor a crawl ever raises a macOS permission dialog:
   a crawl without access writes `blocked` with a one-word reason and a
   probe code to the crawl state, and waits. The indexer's dialogs come
