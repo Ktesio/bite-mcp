@@ -113,11 +113,34 @@ public enum MirrorOutcome {
     case fullDiskAccess
     /// Read and staged: `rows` records, every batch written.
     case synced(rows: Int)
+    /// Left out of the index by the person (`--skip-mirrors`, from `bite
+    /// config set index-exclude`, dec-ksw310): not run, nothing kept.
+    case excluded
 }
 
 /// The mirrors a crawl pass runs: the keys of the `mirrors` record.
 public enum MirrorSource: String, CaseIterable {
     case calendar, reminders, contacts, notes, messages
+
+    /// The mirrors a `--skip-mirrors` value names (dec-ksw310): a comma
+    /// list of `calendar`, `reminders`, `contacts`, `notes`, `messages`,
+    /// read without regard to case or spaces. `mail` is dropped (Mail is the
+    /// index and cannot be left out), and so is any other word, returned in
+    /// `unknown` for the worker to say on stderr; neither fails the crawl.
+    public static func parseList(_ raw: String) -> (sources: Set<MirrorSource>, unknown: [String]) {
+        var sources = Set<MirrorSource>()
+        var unknown: [String] = []
+        for part in raw.split(separator: ",") {
+            let word = part.trimmingCharacters(in: .whitespaces).lowercased()
+            if word.isEmpty || word == "mail" { continue }
+            if let source = MirrorSource(rawValue: word) {
+                sources.insert(source)
+            } else {
+                unknown.append(word)
+            }
+        }
+        return (sources, unknown)
+    }
 }
 
 /// What each mirror did in the latest crawl pass, kept in crawl-state.json
@@ -134,7 +157,10 @@ public enum MirrorSource: String, CaseIterable {
 /// its own entry when its run has ended, so a pass that has not reached the
 /// mirrors is seen for what it is. Every state write carries the record,
 /// and a job that began no pass (a bulk job) carries the record it found
-/// untouched.
+/// untouched. A mirror the pass excludes (`--skip-mirrors`, dec-ksw310) is
+/// `excluded` from the pass's beginning, with nothing kept from before (no
+/// `at_ms`, `rows`, `watermark_ms`, nor the Messages `cursor`), so a pass
+/// that no longer excludes it reads its source from the start.
 public final class MirrorLog {
     public static let shared = MirrorLog()
 
@@ -148,11 +174,14 @@ public final class MirrorLog {
     /// When the pass this process began started: the watermark a mirror
     /// that ends synced in it gets.
     private var passStartMs: Int64?
+    /// The mirrors the pass this process began leaves out.
+    private var excluded: Set<MirrorSource> = []
 
     /// A crawl pass begins: every mirror is pending until it has run, and
     /// keeps the watermark the previous record gave it (this process's, or
-    /// the state file's when this process has none yet).
-    public func begin(jobID: String, atMs: Int64) {
+    /// the state file's when this process has none yet); a mirror in
+    /// `excluded` is `excluded` instead and keeps nothing.
+    public func begin(jobID: String, atMs: Int64, excluding excluded: Set<MirrorSource> = []) {
         lock.lock(); defer { lock.unlock() }
         let previous = record ?? MirrorLog.existing(at: MailCrawler.statePath())
         var watermarks: [MirrorSource: Int64] = [:]
@@ -160,16 +189,19 @@ public final class MirrorLog {
             if let mark = MirrorLog.watermark(in: previous, for: source) { watermarks[source] = mark }
         }
         record = MirrorLog.passBeginning(jobID: jobID, atMs: atMs, watermarks: watermarks,
-                                         cursor: MirrorLog.cursor(in: previous))
+                                         cursor: MirrorLog.cursor(in: previous), excluded: excluded)
         passStartMs = atMs
+        self.excluded = excluded
     }
 
     /// How one mirror's run went. Synced, its watermark becomes the start
     /// of the pass; otherwise it keeps the one its entry had. `cursor`
     /// (Messages only) replaces the entry's when the run staged a page,
-    /// whatever the outcome; nil keeps the one it had.
+    /// whatever the outcome; nil keeps the one it had. A mirror the pass
+    /// excludes keeps its `excluded` entry (the pass never runs it).
     public func set(_ source: MirrorSource, atMs: Int64, outcome: MirrorOutcome, cursor: Int64? = nil) {
         lock.lock(); defer { lock.unlock() }
+        if excluded.contains(source) { return }
         // A mirror that reports before any pass began here (which the
         // worker never lets happen) gets a record of a pass that is not
         // named, not a graft onto the one the state file holds: that one
@@ -219,6 +251,7 @@ public final class MirrorLog {
         lock.lock(); defer { lock.unlock() }
         record = nil
         passStartMs = nil
+        excluded = []
     }
 
     /// The record the state file at `url` holds.
@@ -255,13 +288,16 @@ public final class MirrorLog {
     }
 
     /// The record of a pass that begins: every mirror pending, stamped
-    /// `atMs`, with the watermark it had (and Messages its cursor).
+    /// `atMs`, with the watermark it had (and Messages its cursor), except
+    /// an excluded one, which keeps none of them.
     private static func passBeginning(jobID: Any, atMs: Int64, watermarks: [MirrorSource: Int64],
-                                      cursor: Int64?) -> [String: Any] {
+                                      cursor: Int64?, excluded: Set<MirrorSource> = []) -> [String: Any] {
         var record: [String: Any] = ["job_id": jobID]
         for source in sources {
-            var e = entry(atMs: atMs, outcome: .pending, watermarkMs: watermarks[source])
-            if source == .messages { e["cursor"] = cursor.map { $0 as Any } ?? NSNull() }
+            let out = excluded.contains(source)
+            var e = out ? entry(atMs: atMs, outcome: .excluded)
+                        : entry(atMs: atMs, outcome: .pending, watermarkMs: watermarks[source])
+            if source == .messages { e["cursor"] = out ? NSNull() : cursor.map { $0 as Any } ?? NSNull() }
             record[source.rawValue] = e
         }
         return record
@@ -270,8 +306,13 @@ public final class MirrorLog {
     /// One mirror's entry, the same five keys whatever happened: `reason` is
     /// null only when synced, `rows` is set only when synced, and
     /// `watermark_ms` is the start of the last pass in which it synced
-    /// (null when it never has).
+    /// (null when it never has). An excluded mirror's entry has only its
+    /// reason: `at_ms` and `watermark_ms` are null too.
     public static func entry(atMs: Int64, outcome: MirrorOutcome, watermarkMs: Int64? = nil) -> [String: Any] {
+        if case .excluded = outcome {
+            return ["synced": false, "reason": "excluded", "at_ms": NSNull(), "rows": NSNull(),
+                    "watermark_ms": NSNull()]
+        }
         var entry: [String: Any] = [
             "synced": false, "reason": NSNull(), "at_ms": NSNull(), "rows": NSNull(),
             "watermark_ms": watermarkMs.map { $0 as Any } ?? NSNull(),
@@ -294,6 +335,8 @@ public final class MirrorLog {
         case .synced(let rows):
             entry["synced"] = true
             entry["rows"] = rows
+        case .excluded:
+            entry["reason"] = "excluded"  // returned above, with no time
         }
         entry["at_ms"] = atMs
         return entry
@@ -409,6 +452,19 @@ public enum Mirrors {
 
     public static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    /// The mirror block of a crawl pass: `run` each mirror in
+    /// `MirrorLog.sources` order but those in `excluded` (`--skip-mirrors`,
+    /// dec-ksw310), which are never run: their entries stay as
+    /// `MirrorLog.begin(excluding:)` wrote them. False when any run
+    /// returned false (a batch that could not be written).
+    public static func pass(excluding excluded: Set<MirrorSource>, run: (MirrorSource) -> Bool) -> Bool {
+        var ok = true
+        for source in MirrorLog.sources where !excluded.contains(source) {
+            ok = run(source) && ok
+        }
+        return ok
     }
 
     /// Run one mirror and record how its run went under `source` in the

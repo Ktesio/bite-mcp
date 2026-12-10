@@ -9,7 +9,8 @@
 //                               when fresh, then the backfill resumed from
 //                               its cursor until it reaches the horizon;
 //                               --full resets the cursor and forces the full
-//                               schedule)
+//                               schedule; --skip-mirrors <a,b,...> leaves the
+//                               named mirrors out, dec-ksw310)
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
 //   --probe-mail [--ask]        doctor diagnostic (one-shot Mail OSA probe;
 //                               only --ask may show the automation dialog,
@@ -30,6 +31,7 @@ var windowDays = 30
 var mailboxFilter: String?
 var storeBody = true
 var mirrors = true
+var skipMirrors = Set<MirrorSource>()
 var fullCrawl = false
 var bulkOp: String?
 var bulkMailbox = "INBOX"
@@ -93,6 +95,14 @@ while let arg = it.next() {
     case "--mailbox": mailboxFilter = it.next()
     case "--no-body": storeBody = false
     case "--no-mirrors": mirrors = false
+    case "--skip-mirrors":
+        // the mirrors the person left out of the index (dec-ksw310); a word
+        // that names none is said and ignored, never a failed crawl
+        let parsed = MirrorSource.parseList(it.next() ?? "")
+        skipMirrors = parsed.sources
+        for word in parsed.unknown {
+            FileHandle.standardError.write(Data("[worker] --skip-mirrors: ignoring unknown mirror \"\(word)\"\n".utf8))
+        }
     case "--full": fullCrawl = true
     case "--bulk-op": bulkOp = it.next() ?? "mark"
     case "--bulk-mailbox": bulkMailbox = it.next() ?? "INBOX"
@@ -182,11 +192,12 @@ let progress: (String, Int, Int) -> Void = { state, processed, found in
 }
 
 // ── run ──
-// A crawl pass begins with every mirror pending; each one records how its
-// run went. A bulk job runs no mirrors and carries the record it found
-// untouched.
+// A crawl pass begins with every mirror pending (an excluded one excluded);
+// each one records how its run went. A bulk job runs no mirrors and carries
+// the record it found untouched.
 if workerMode == "crawl" {
-    MirrorLog.shared.begin(jobID: jobID, atMs: Int64(Date().timeIntervalSince1970 * 1000))
+    MirrorLog.shared.begin(jobID: jobID, atMs: Int64(Date().timeIntervalSince1970 * 1000),
+                           excluding: skipMirrors)
 }
 MailCrawler.writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil)
 
@@ -216,21 +227,32 @@ case "crawl":
         if mirrors {
             let staging = MailCrawler.stagingDir()
             // continue the mail job's batch numbering: restarting at 0 would
-            // collide with (and drop) mail batches already staged
-            mirrorsOK = Mirrors.calendar(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress)
-            mirrorsOK = Mirrors.reminders(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
-            mirrorsOK = Mirrors.contacts(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress) && mirrorsOK
-            // a closed Notes or a refused permission is the mirror's reason
-            // in the record, not a failed crawl: only a batch that could not
-            // be written is false. A full crawl (`--full`, which `bite
-            // index rebuild --full` passes) reads every note and every
-            // message, whatever the watermark and the cursor say.
-            mirrorsOK = Mirrors.notes(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress,
-                                      full: fullCrawl) && mirrorsOK
-            // the same for Messages: no Full Disk Access or a missing
-            // chat.db is its reason, never a failed crawl
-            mirrorsOK = Mirrors.messages(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress,
-                                         full: fullCrawl) && mirrorsOK
+            // collide with (and drop) mail batches already staged. A mirror
+            // in --skip-mirrors is not run at all (its entry says excluded).
+            mirrorsOK = Mirrors.pass(excluding: skipMirrors) { source in
+                switch source {
+                case .calendar:
+                    return Mirrors.calendar(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress)
+                case .reminders:
+                    return Mirrors.reminders(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress)
+                case .contacts:
+                    return Mirrors.contacts(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress)
+                case .notes:
+                    // a closed Notes or a refused permission is the mirror's
+                    // reason in the record, not a failed crawl: only a batch
+                    // that could not be written is false. A full crawl
+                    // (`--full`, which `bite index rebuild --full` passes)
+                    // reads every note and every message, whatever the
+                    // watermark and the cursor say.
+                    return Mirrors.notes(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress,
+                                         full: fullCrawl)
+                case .messages:
+                    // the same for Messages: no Full Disk Access or a missing
+                    // chat.db is its reason, never a failed crawl
+                    return Mirrors.messages(staging: staging, jobID: jobID, seq: crawl.seq, progress: progress,
+                                            full: fullCrawl)
+                }
+            }
         }
         if mirrorsOK {
             // only a genuinely done crawl reports done — never clobber a

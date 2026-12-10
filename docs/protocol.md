@@ -247,8 +247,11 @@ state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 (consecutive failed crawl jobs — drives respawn backoff), `skipped`
 (cumulative skipped mailboxes), `mail_completed_at` (the Mail watermark,
 ms), `backfill_edge_ms` and `backfill_complete` (the backfill cursor, see
-Coverage below), and on a `blocked` write only, `reason` and `probe`. The
-watermark and the cursor are written only by the crawl that moves them;
+Coverage below), `backfill_skip_count`, `backfill_skip_edge_ms` and
+`backfill_gaps` (the backfill's retry cap, see Coverage below; each absent
+while it has nothing to say), and on a `blocked` write only, `reason` and
+`probe`. The watermark, the cursor and the retry cap's keys are written
+only by the crawl that moves them;
 every other write (heartbeats, `failed`, `cancelled`, bulk jobs, a crawl
 filtered to one mailbox) keeps what the file holds. Within the worker each
 write reads the keys it keeps and replaces the file under one lock, so no
@@ -431,7 +434,22 @@ read that did not get through, which used to pass as an empty list; and
 job. Every other reason, `needs_permission`, `app_not_running` and
 `full_disk_access` included, leaves the job to finish `done` with the reason in the record. The state is written after every mirror, so the file says at once how
 it went. A pass that has not reached the mirrors (failed, cancelled, still
-waiting for Mail, or run with `--no-mirrors`) leaves them `pending`. A bulk
+waiting for Mail, or run with `--no-mirrors`) leaves them `pending`.
+
+A source the person left out of the index (`bite config set index-exclude`,
+which the indexer passes to the worker as `bite-crawl --crawl-worker
+--skip-mirrors <list>`, a comma list of `calendar`, `reminders`,
+`contacts`, `notes` and `messages`) is never run: nothing is read from it
+and nothing staged. Its entry is `excluded` from the start of the pass, and
+a mirror's run never replaces it: `{"synced": false, "reason": "excluded",
+"at_ms": null, "rows": null, "watermark_ms": null}` (and the `messages`
+entry's `cursor` null). The entry keeps nothing from before, so once the
+exclusion is lifted the next pass reads that source from the start, as a
+first pass does; rows already indexed stay until `bite index forget --app
+<name>`. A word in the list that names no mirror is said on the worker's
+stderr and ignored, and so is `mail` (Mail is the index and cannot be left
+out); neither fails the crawl, and an empty list runs all five.
+`excluded` is a `reason` token like the others. A bulk
 job runs no mirrors and carries the record it found untouched. The record
 is additive: a state file with no `mirrors` key was last written by a
 worker that predates the record, or by a bulk job before any crawl pass.
@@ -664,7 +682,30 @@ the catch-up alone. A mailbox skipped in a window leaves that window's edge
 uncrossed (the windows after it in that crawl are walked but cannot move the
 edge), so the next crawl resumes at it; a window in which no mailbox was
 walked moves nothing either; a transport error fails the crawl with the edge
-where it was. A state with a watermark and no `backfill_edge_ms` key was
+where it was.
+
+A mailbox that is skipped every time would hold the edge for good, so a
+retry cap crosses it (dec-pr2064). The backfill window at the edge that
+ends with a mailbox skipped counts one crawl, however many of its mailboxes
+were skipped: `backfill_skip_count` is how many crawls in a row have ended
+it so, at `backfill_skip_edge_ms`, the edge they were counted at (a skip at
+another edge starts the count again at 1). On the third such crawl the
+window is crossed as if complete: the edge moves past it, the count and its
+edge are cleared, and the window is appended to `backfill_gaps`, a list of
+`{"from_ms", "to_ms"}` spans, newest last, at most 35, with no mailbox or
+account name; `backfill_complete` then follows from the edge as for any
+window, so the backfill can finish. A gap means the Mail of the mailbox
+that could not be read in that span is not in the index (the other
+mailboxes of it were walked); `last_errors` and `bite doctor` say which
+mailbox was skipped. A window that moves the edge clean clears the count,
+and a crawl that ends before reaching the window (failed, cancelled,
+blocked) counts nothing. The catch-up window (delta or lead) is not subject
+to the cap: a mailbox skipped there keeps the watermark, and the next
+crawl's catch-up reaches it again. The cap's keys move with the cursor,
+written by the crawl that moves them and copied back untouched by every
+other write; a reset of the cursor (`--full`, no watermark) clears the
+count and the gaps before its first window, since every window is walked
+again. A state with a watermark and no `backfill_edge_ms` key was
 left by a worker older than the cursor, whose watermark only a whole
 35-window plan could stamp; it reads as complete. A `backfill_edge_ms` key
 that is present but not a non-negative integer (null, a string, a negative
