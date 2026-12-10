@@ -339,12 +339,15 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         // counts.
         // Full Disk Access (Messages) has no dialog: its pane opens, the
         // person adds the program by hand, and the probe is not run for it.
+        // A source the person left out of the index (dec-ksw310) gets no
+        // pane and no ask: nothing will read it (int-qb8863#ac4).
         let state = read_crawl_state_json();
-        let mirrors = mirrors_needing_permission(state.as_ref());
-        let full_disk_access = needs_full_disk_access(state.as_ref());
+        let excluded = bite_core::config::excluded_sources().sources;
+        let mirrors = mirrors_needing_permission(state.as_ref(), &excluded);
+        let full_disk_access = needs_full_disk_access(state.as_ref(), &excluded);
         let asks = asks_from(crawl_block.as_ref(), mirrors);
         let block_fix = block_fix(&asks, &indexer);
-        for pane in panes_to_open(&apps, &asks, full_disk_access) {
+        for pane in panes_to_open(&apps, &asks, full_disk_access, &excluded) {
             open_settings_pane(pane);
         }
         if full_disk_access {
@@ -426,11 +429,13 @@ fn problems_with_crawler(
 /// One pane per DISTINCT Settings surface (mail/notes/messages all share
 /// the single `Privacy_Automation` pane — opening it once per denied app
 /// used to stack three identical windows) and none for states a Settings
-/// pane cannot fix (an app that isn't installed has no checkbox to grant).
-fn fix_panes(apps: &[AppStatus]) -> Vec<&'static str> {
+/// pane cannot fix (an app that isn't installed has no checkbox to grant),
+/// nor for a source the person left out of the index (`excluded`,
+/// dec-ksw310): nothing reads it, so nothing needs the grant.
+fn fix_panes(apps: &[AppStatus], excluded: &[String]) -> Vec<&'static str> {
     let mut panes: Vec<&'static str> = Vec::new();
     for a in apps {
-        if a.ok || a.state == "app_missing" {
+        if a.ok || a.state == "app_missing" || excluded.contains(&a.app) {
             continue;
         }
         let pane = pane_for(&a.app);
@@ -470,11 +475,14 @@ fn read_crawl_state_json() -> Option<Value> {
 }
 
 /// The mirrors among `sources` whose entry in the crawl state's `mirrors`
-/// record names `wanted`. A reason is read only as a token. Pure.
+/// record names `wanted`, but those the person left out of the index
+/// (`excluded`, dec-ksw310): an entry from before the setting is history.
+/// A reason is read only as a token. Pure.
 fn mirrors_with_reason(
     state: Option<&Value>,
     sources: &[&'static str],
     wanted: &str,
+    excluded: &[String],
 ) -> Vec<&'static str> {
     let Some(record) = state
         .and_then(|state| state.get("mirrors"))
@@ -485,6 +493,7 @@ fn mirrors_with_reason(
     sources
         .iter()
         .copied()
+        .filter(|source| !excluded.iter().any(|left_out| left_out == source))
         .filter(|source| {
             record
                 .get(*source)
@@ -497,16 +506,17 @@ fn mirrors_with_reason(
 
 /// The mirrors whose last run was `needs_permission`: the ones `--fix`
 /// asks for through the probe (Calendar, Reminders, Contacts and Notes'
-/// automation). Pure.
-fn mirrors_needing_permission(state: Option<&Value>) -> Vec<&'static str> {
-    mirrors_with_reason(state, &ASKED_MIRRORS, "needs_permission")
+/// automation), but those left out of the index. Pure.
+fn mirrors_needing_permission(state: Option<&Value>, excluded: &[String]) -> Vec<&'static str> {
+    mirrors_with_reason(state, &ASKED_MIRRORS, "needs_permission", excluded)
 }
 
 /// Whether a mirror's last run was `full_disk_access` (Messages): `--fix`
 /// opens the Full Disk Access pane for it and asks nothing, since macOS
-/// has no dialog for that grant. Pure.
-fn needs_full_disk_access(state: Option<&Value>) -> bool {
-    !mirrors_with_reason(state, &MIRRORS, "full_disk_access").is_empty()
+/// has no dialog for that grant. Not when Messages is left out of the
+/// index. Pure.
+fn needs_full_disk_access(state: Option<&Value>, excluded: &[String]) -> bool {
+    !mirrors_with_reason(state, &MIRRORS, "full_disk_access", excluded).is_empty()
 }
 
 /// What `--fix` asks macOS for through the probe: Mail when the crawl is
@@ -643,9 +653,15 @@ fn block_fix(asks: &Asks, indexer: &AgentStatus) -> BlockFix {
 /// Every pane `--fix` opens, each once: the apps' (`fix_panes`), the
 /// Automation pane for a crawl blocked for Mail automation, the pane of
 /// each mirror that needs a permission (Notes' is the Automation pane),
-/// and the Full Disk Access pane for a mirror that needs it. Pure.
-fn panes_to_open(apps: &[AppStatus], asks: &Asks, full_disk_access: bool) -> Vec<&'static str> {
-    let mut panes = fix_panes(apps);
+/// and the Full Disk Access pane for a mirror that needs it; none for a
+/// source left out of the index (`excluded`). Pure.
+fn panes_to_open(
+    apps: &[AppStatus],
+    asks: &Asks,
+    full_disk_access: bool,
+    excluded: &[String],
+) -> Vec<&'static str> {
+    let mut panes = fix_panes(apps, excluded);
     let asked = asks
         .mail
         .then_some("Privacy_Automation")
@@ -1926,25 +1942,31 @@ mod tests {
             note: None,
         };
         // nothing denied → nothing opens
-        assert!(fix_panes(&[app("calendar", "authorized", true)]).is_empty());
+        assert!(fix_panes(&[app("calendar", "authorized", true)], &[]).is_empty());
         // three automation-gated apps denied → ONE Privacy_Automation open,
         // not three identical windows
         assert_eq!(
-            fix_panes(&[
-                app("mail", "denied", false),
-                app("notes", "denied", false),
-                app("messages", "denied", false),
-            ]),
+            fix_panes(
+                &[
+                    app("mail", "denied", false),
+                    app("notes", "denied", false),
+                    app("messages", "denied", false),
+                ],
+                &[]
+            ),
             vec!["Privacy_Automation"]
         );
         // distinct surfaces stay in first-seen order
         assert_eq!(
-            fix_panes(&[
-                app("reminders", "denied", false),
-                app("mail", "denied", false),
-                app("contacts", "denied", false),
-                app("calendar", "denied", false),
-            ]),
+            fix_panes(
+                &[
+                    app("reminders", "denied", false),
+                    app("mail", "denied", false),
+                    app("contacts", "denied", false),
+                    app("calendar", "denied", false),
+                ],
+                &[]
+            ),
             vec![
                 "Privacy_Reminders",
                 "Privacy_Automation",
@@ -1953,18 +1975,21 @@ mod tests {
             ]
         );
         // a missing app has no Settings checkbox to grant — no pane opens
-        assert!(fix_panes(&[app("calendar", "app_missing", false)]).is_empty());
+        assert!(fix_panes(&[app("calendar", "app_missing", false)], &[]).is_empty());
         // …but it doesn't suppress the panes of genuinely denied siblings
         assert_eq!(
-            fix_panes(&[
-                app("calendar", "app_missing", false),
-                app("contacts", "denied", false),
-            ]),
+            fix_panes(
+                &[
+                    app("calendar", "app_missing", false),
+                    app("contacts", "denied", false),
+                ],
+                &[]
+            ),
             vec!["Privacy_Contacts"]
         );
         // probe errors (state "error") still get the generic automation pane
         assert_eq!(
-            fix_panes(&[app("messages", "error", false)]),
+            fix_panes(&[app("messages", "error", false)], &[]),
             vec!["Privacy_Automation"]
         );
     }
@@ -2148,7 +2173,7 @@ mod tests {
             },
         });
         assert_eq!(
-            mirrors_needing_permission(Some(&state)),
+            mirrors_needing_permission(Some(&state), &[]),
             vec!["calendar", "contacts"]
         );
         let synced = json!({ "mirrors": {
@@ -2156,17 +2181,17 @@ mod tests {
             "reminders": entry(json!("pending")),
             "contacts": entry(json!("NEEDS_PERMISSION")),
         }});
-        assert!(mirrors_needing_permission(Some(&synced)).is_empty());
+        assert!(mirrors_needing_permission(Some(&synced), &[]).is_empty());
         // Only the mirrors, never another key of the record.
         let other = json!({ "mirrors": {
             "mail": entry(json!("needs_permission")),
             "job_id": "needs_permission",
             "reminders": { "reason": 5 },
         }});
-        assert!(mirrors_needing_permission(Some(&other)).is_empty());
-        assert!(mirrors_needing_permission(Some(&json!({ "state": "done" }))).is_empty());
-        assert!(mirrors_needing_permission(Some(&json!({ "mirrors": [1] }))).is_empty());
-        assert!(mirrors_needing_permission(None).is_empty());
+        assert!(mirrors_needing_permission(Some(&other), &[]).is_empty());
+        assert!(mirrors_needing_permission(Some(&json!({ "state": "done" })), &[]).is_empty());
+        assert!(mirrors_needing_permission(Some(&json!({ "mirrors": [1] })), &[]).is_empty());
+        assert!(mirrors_needing_permission(None, &[]).is_empty());
     }
 
     /// The Automation pane opens once, whether the apps or the block asked
@@ -2181,22 +2206,23 @@ mod tests {
         };
         let mail = asks_from(Some(&block("needs_permission")), vec![]);
         assert_eq!(
-            panes_to_open(&[app("mail", false)], &mail, false),
+            panes_to_open(&[app("mail", false)], &mail, false, &[]),
             vec!["Privacy_Automation"]
         );
         assert_eq!(
-            panes_to_open(&[app("reminders", false)], &mail, false),
+            panes_to_open(&[app("reminders", false)], &mail, false, &[]),
             vec!["Privacy_Reminders", "Privacy_Automation"]
         );
         assert_eq!(
-            panes_to_open(&[app("mail", true)], &mail, false),
+            panes_to_open(&[app("mail", true)], &mail, false, &[]),
             vec!["Privacy_Automation"]
         );
-        assert!(panes_to_open(&[app("mail", true)], &Asks::default(), false).is_empty());
+        assert!(panes_to_open(&[app("mail", true)], &Asks::default(), false, &[]).is_empty());
         assert!(panes_to_open(
             &[app("mail", true)],
             &asks_from(Some(&block("mail_not_running")), vec![]),
-            false
+            false,
+            &[]
         )
         .is_empty());
     }
@@ -2215,7 +2241,8 @@ mod tests {
             panes_to_open(
                 &[app("calendar", true)],
                 &asks_from(None, vec!["calendar"]),
-                false
+                false,
+                &[]
             ),
             vec!["Privacy_Calendars"]
         );
@@ -2223,7 +2250,8 @@ mod tests {
             panes_to_open(
                 &[app("calendar", false), app("contacts", false)],
                 &asks_from(None, vec!["calendar", "reminders"]),
-                false
+                false,
+                &[]
             ),
             vec!["Privacy_Calendars", "Privacy_Contacts", "Privacy_Reminders"]
         );
@@ -2231,7 +2259,8 @@ mod tests {
             panes_to_open(
                 &[app("mail", false)],
                 &asks_from(Some(&block("needs_permission")), vec!["contacts"]),
-                false
+                false,
+                &[]
             ),
             vec!["Privacy_Automation", "Privacy_Contacts"]
         );
@@ -2249,7 +2278,7 @@ mod tests {
             "messages": entry(json!("needs_permission")),
         }});
         assert_eq!(
-            mirrors_needing_permission(Some(&state)),
+            mirrors_needing_permission(Some(&state), &[]),
             vec!["calendar", "notes"],
             "Messages is never asked: nothing can ask for Full Disk Access"
         );
@@ -2270,21 +2299,22 @@ mod tests {
              them up on its own"
         );
         assert_eq!(
-            panes_to_open(&[], &notes, false),
+            panes_to_open(&[], &notes, false, &[]),
             vec!["Privacy_Automation"]
         );
         assert_eq!(
             panes_to_open(
                 &[],
                 &asks_from(Some(&block("needs_permission")), vec!["notes"]),
-                false
+                false,
+                &[]
             ),
             vec!["Privacy_Automation"],
             "one Automation pane for Mail and Notes"
         );
         // Notes closed is no permission: nothing to ask.
         let closed = json!({ "mirrors": { "notes": entry(json!("app_not_running")) } });
-        assert!(mirrors_needing_permission(Some(&closed)).is_empty());
+        assert!(mirrors_needing_permission(Some(&closed), &[]).is_empty());
     }
 
     /// A mirror whose last run was `full_disk_access` opens the Full Disk
@@ -2298,16 +2328,19 @@ mod tests {
             "calendar": { "synced": true, "reason": null, "at_ms": 1, "rows": 3 },
             "messages": entry(json!("full_disk_access")),
         }});
-        assert!(needs_full_disk_access(Some(&messages)));
-        assert!(mirrors_needing_permission(Some(&messages)).is_empty());
-        let asks = asks_from(None, mirrors_needing_permission(Some(&messages)));
+        assert!(needs_full_disk_access(Some(&messages), &[]));
+        assert!(mirrors_needing_permission(Some(&messages), &[]).is_empty());
+        let asks = asks_from(None, mirrors_needing_permission(Some(&messages), &[]));
         assert!(!asks.any());
         assert_eq!(
             block_fix(&asks, &indexer_in(State::Running)),
             BlockFix::Nothing,
             "no probe for Full Disk Access alone"
         );
-        assert_eq!(panes_to_open(&[], &asks, true), vec!["Privacy_AllFiles"]);
+        assert_eq!(
+            panes_to_open(&[], &asks, true, &[]),
+            vec!["Privacy_AllFiles"]
+        );
         // Beside the apps' and a mirror's panes, once.
         let app = |name: &str| AppStatus {
             app: name.to_string(),
@@ -2316,7 +2349,7 @@ mod tests {
             note: None,
         };
         assert_eq!(
-            panes_to_open(&[app("mail")], &asks_from(None, vec!["notes"]), true),
+            panes_to_open(&[app("mail")], &asks_from(None, vec!["notes"]), true, &[]),
             vec!["Privacy_Automation", "Privacy_AllFiles"]
         );
         // Any other word, or no record, opens nothing for it.
@@ -2326,14 +2359,90 @@ mod tests {
             json!({ "mirrors": { "job_id": "full_disk_access" } }),
             json!({ "state": "done" }),
         ] {
-            assert!(!needs_full_disk_access(Some(&state)), "{state}");
+            assert!(!needs_full_disk_access(Some(&state), &[]), "{state}");
         }
-        assert!(!needs_full_disk_access(None));
+        assert!(!needs_full_disk_access(None, &[]));
         // What --fix says names no path and says it cannot be asked for.
         assert!(FULL_DISK_ACCESS_NOTE.contains("nothing can ask for"));
         assert!(FULL_DISK_ACCESS_NOTE.contains("`bite daemon status` names under `program`"));
         assert!(FULL_DISK_ACCESS_NOTE.contains("not to `bite-crawl`"));
         assert!(!FULL_DISK_ACCESS_NOTE.contains('/'));
+    }
+
+    /// int-qb8863#ac4: `--fix` leaves out what the person left out of the
+    /// index: no ask (so no probe dialog for it), no app pane and no Full
+    /// Disk Access pane for an excluded source, whatever the last pass
+    /// wrote for it; the sources still read are untouched.
+    #[test]
+    fn fix_leaves_out_the_sources_left_out_of_the_index() {
+        let entry =
+            |reason: &str| json!({ "synced": false, "reason": reason, "at_ms": 1, "rows": null });
+        let state = json!({ "mirrors": {
+            "calendar": entry("needs_permission"),
+            "notes": entry("needs_permission"),
+            "messages": entry("full_disk_access"),
+        }});
+        let excluded =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
+        let notes_messages = excluded(&["notes", "messages"]);
+
+        // Nothing left out: Calendar and Notes are asked, Messages' pane opens.
+        assert_eq!(
+            mirrors_needing_permission(Some(&state), &[]),
+            vec!["calendar", "notes"]
+        );
+        assert!(needs_full_disk_access(Some(&state), &[]));
+
+        // Notes and Messages left out: only Calendar is asked, and no Full
+        // Disk Access pane.
+        let mirrors = mirrors_needing_permission(Some(&state), &notes_messages);
+        assert_eq!(mirrors, vec!["calendar"]);
+        assert!(!needs_full_disk_access(Some(&state), &notes_messages));
+        let asks = asks_from(None, mirrors);
+        assert_eq!(asks.dialogs(), "Calendar");
+
+        // Every asked source left out: nothing to ask, so no probe runs.
+        let all = excluded(&["calendar", "reminders", "contacts", "notes", "messages"]);
+        let asks = asks_from(None, mirrors_needing_permission(Some(&state), &all));
+        assert!(!asks.any());
+        assert_eq!(
+            block_fix(&asks, &indexer_in(State::Running)),
+            BlockFix::Nothing,
+            "no probe for a source left out"
+        );
+
+        // No pane for a denied app that is left out; the others still open.
+        let app = |name: &str| AppStatus {
+            app: name.to_string(),
+            state: "denied".to_string(),
+            ok: false,
+            note: None,
+        };
+        assert_eq!(
+            fix_panes(&[app("contacts"), app("notes")], &[]),
+            vec!["Privacy_Contacts", "Privacy_Automation"]
+        );
+        assert_eq!(
+            fix_panes(
+                &[app("contacts"), app("notes")],
+                &excluded(&["contacts", "notes"])
+            ),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            fix_panes(&[app("mail"), app("notes")], &excluded(&["notes"])),
+            vec!["Privacy_Automation"],
+            "Mail cannot be left out, and still needs the Automation pane"
+        );
+        assert_eq!(
+            panes_to_open(
+                &[app("messages"), app("reminders")],
+                &asks_from(None, Vec::new()),
+                needs_full_disk_access(Some(&state), &notes_messages),
+                &notes_messages,
+            ),
+            vec!["Privacy_Reminders"]
+        );
     }
 
     /// int-s3zjz1#ac5: the report names the block's reason and its fix.

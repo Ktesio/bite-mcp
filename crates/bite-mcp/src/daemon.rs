@@ -1178,13 +1178,15 @@ impl Seen {
     }
 }
 
-/// The most gaps the worker keeps in `backfill_gaps` (the 35 windows of
-/// the 365-day backfill), and the most the status reads.
-pub(crate) const MAX_BACKFILL_GAPS: usize = 35;
+/// The most gaps the worker keeps in `backfill_gaps` (more than the 37
+/// backfill windows of the longest plan, so none of one pass is dropped),
+/// and the most the status reads: `BackfillSkips.maxGaps` in
+/// MailCrawler.swift, kept equal by a fence test.
+pub(crate) const MAX_BACKFILL_GAPS: usize = 40;
 
 /// How many crawls in a row may end the backfill window at the edge with a
 /// mailbox skipped before the worker crosses it (`BackfillProgress.skipCap`
-/// in MailCrawler.swift, dec-pr2064).
+/// in MailCrawler.swift, dec-pr2064, kept equal by a fence test).
 pub(crate) const BACKFILL_SKIP_CAP: u64 = 3;
 
 /// `backfill_gaps` as the status reads it: every element that is an object
@@ -3302,9 +3304,38 @@ mod tests {
         }
     }
 
+    /// int-qb8863#ac1, int-qb8863#ac2: the worker's retry cap and gap bound
+    /// (`BackfillProgress.skipCap`, `BackfillSkips.maxGaps` in
+    /// MailCrawler.swift) are the numbers the status reads with
+    /// (`BACKFILL_SKIP_CAP`, `MAX_BACKFILL_GAPS`): a fence on the Swift
+    /// source, so the two sides cannot drift.
+    #[test]
+    fn the_swift_retry_cap_and_gap_bound_equal_the_rust_constants() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("swift/Sources/BiteCrawlCore/MailCrawler.swift");
+        let src = std::fs::read_to_string(&path).expect("MailCrawler.swift");
+        let number = |name: &str| -> u64 {
+            let needle = format!("public static let {name} = ");
+            let mut found = src.match_indices(&needle);
+            let (at, _) = found
+                .next()
+                .unwrap_or_else(|| panic!("`{needle}` in MailCrawler.swift"));
+            assert!(found.next().is_none(), "`{needle}` once");
+            let digits: String = src[at + needle.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits
+                .parse()
+                .unwrap_or_else(|_| panic!("a number after `{needle}`"))
+        };
+        assert_eq!(number("skipCap"), BACKFILL_SKIP_CAP, "skipCap");
+        assert_eq!(number("maxGaps"), MAX_BACKFILL_GAPS as u64, "maxGaps");
+    }
+
     /// int-qb8863#ac2: the backfill's gaps and the retry cap's count are
     /// read the way the worker writes them (dec-aqxk9y): an absent key is no
-    /// gap and no count, only well-formed spans count, at most 35 of them,
+    /// gap and no count, only well-formed spans count, at most 40 of them,
     /// the newest kept, and a count needs its edge beside it.
     #[test]
     fn backfill_gaps_and_the_skip_count_are_read_with_absent_keys_as_none() {
@@ -3331,13 +3362,14 @@ mod tests {
             vec![(10, 20), (40, 40)],
             "only whole spans with from <= to"
         );
-        let many: Vec<Value> = (0..40u64)
+        let many: Vec<Value> = (0..45u64)
             .map(|i| json!({ "from_ms": i, "to_ms": i + 1 }))
             .collect();
         let read = gaps(json!(many));
         assert_eq!(read.len(), MAX_BACKFILL_GAPS);
+        assert_eq!(read.len(), 40);
         assert_eq!(read.first(), Some(&(5, 6)), "the oldest five dropped");
-        assert_eq!(read.last(), Some(&(39, 40)), "newest last");
+        assert_eq!(read.last(), Some(&(44, 45)), "newest last");
 
         let skip = |extra: Value| {
             let mut state = json!({ "state": "done" });

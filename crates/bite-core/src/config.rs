@@ -64,6 +64,84 @@ pub fn parse_exclusion(value: &str) -> Result<Vec<String>, String> {
     Ok(sources)
 }
 
+/// What the indexer leaves out (dec-ksw310), as [`excluded_sources`] reads
+/// it from config.toml.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exclusion {
+    /// The sources left out, from [`EXCLUDABLE_SOURCES`], once each, in the
+    /// order the file lists them (all five, in that order, when
+    /// `unreadable`).
+    pub sources: Vec<String>,
+    /// config.toml exists and cannot be read as TOML, so every excludable
+    /// source is left out until it is fixed: privacy over completeness.
+    pub unreadable: bool,
+}
+
+/// What the indexer leaves out, read fresh from config.toml at every call
+/// (the one function `spawn_crawl`, `bite index status` and `bite doctor`
+/// read it through; int-qb8863#ac3, int-qb8863#ac4). See [`exclusion_from`].
+pub fn excluded_sources() -> Exclusion {
+    match std::fs::read(config_path()) {
+        Ok(bytes) => exclusion_from(Some(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => exclusion_from(None),
+        // There and unreadable (a permission, a folder in its place): as
+        // with a file that is not TOML, nothing is read that the person
+        // may have left out.
+        Err(_) => Exclusion::unreadable(),
+    }
+}
+
+impl Exclusion {
+    /// Every excludable source left out, because config.toml cannot be read.
+    fn unreadable() -> Self {
+        Exclusion {
+            sources: EXCLUDABLE_SOURCES.iter().map(|s| s.to_string()).collect(),
+            unreadable: true,
+        }
+    }
+}
+
+/// [`excluded_sources`] over the file's text, `None` when there is no file
+/// (pure). `index_exclude` is read on its own from the raw TOML table, so
+/// a bad value of another key, which makes [`Config::load`] fall back to
+/// the defaults, never drops it; it may be an array of strings or one
+/// string, and each string is a comma list (`"notes"`, `"notes,messages"`).
+/// Words that name no excludable source (`mail` among them) are ignored, as
+/// the crawl worker ignores them. Text that is not TOML at all leaves out
+/// all five sources and says so (`unreadable`): an exclusion must fail
+/// closed. No file leaves nothing out.
+pub fn exclusion_from(text: Option<&str>) -> Exclusion {
+    let Some(text) = text else {
+        return Exclusion::default();
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Exclusion::unreadable();
+    };
+    let words: Vec<&str> = match table.get("index_exclude") {
+        Some(toml::Value::String(one)) => vec![one.as_str()],
+        Some(toml::Value::Array(list)) => list.iter().filter_map(toml::Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let mut sources: Vec<String> = Vec::new();
+    for word in words.iter().flat_map(|w| w.split(',')) {
+        let word = word.trim().to_lowercase();
+        if EXCLUDABLE_SOURCES.contains(&word.as_str()) && !sources.contains(&word) {
+            sources.push(word);
+        }
+    }
+    Exclusion {
+        sources,
+        unreadable: false,
+    }
+}
+
+/// Whether `text` reads as the config, and why not (pure).
+fn check_config(text: &str) -> Result<(), String> {
+    toml::from_str::<Config>(text)
+        .map(|_| ())
+        .map_err(|e| format!("config.toml cannot be read: {e}"))
+}
+
 /// Process-lifetime config cache backing [`Config::cached`]. Every MCP tool
 /// call used to re-read config.toml from disk; within one long-lived `bite
 /// mcp` server the file cannot change meaningfully: the only writer is the
@@ -121,28 +199,28 @@ impl Config {
         cfg
     }
 
+    /// [`Config::load`] for `bite config get`: a config.toml that is there
+    /// and cannot be read as the config (not TOML, or a key of the wrong
+    /// type) is an error that says why, where `load` falls back to the
+    /// defaults. The status hint for an unreadable config.toml points here
+    /// (int-qb8863#ac4). The error names no path.
+    pub fn load_checked() -> Result<Self, String> {
+        match std::fs::read(config_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::load()),
+            Err(e) => Err(format!("config.toml cannot be read: {e}")),
+            Ok(bytes) => {
+                check_config(&String::from_utf8_lossy(&bytes))?;
+                Ok(Self::load())
+            }
+        }
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let path = config_path();
         crate::fsops::write_private(
             &path,
             toml::to_string_pretty(self).unwrap_or_default().as_bytes(),
         )
-    }
-
-    /// The sources this config leaves out of the index, as the indexer
-    /// reads them: the words of `index_exclude` that name an excludable
-    /// source, lower-cased, once each, in the order the file lists them. A
-    /// word a hand-edited file holds that names no such source (`mail`
-    /// among them) is ignored, as the crawl worker ignores it.
-    pub fn excluded_sources(&self) -> Vec<String> {
-        let mut sources: Vec<String> = Vec::new();
-        for word in self.index_exclude.iter().flatten() {
-            let word = word.trim().to_lowercase();
-            if EXCLUDABLE_SOURCES.contains(&word.as_str()) && !sources.contains(&word) {
-                sources.push(word);
-            }
-        }
-        sources
     }
 
     pub fn timeout(&self) -> std::time::Duration {
@@ -208,6 +286,12 @@ mod tests {
         }
     }
 
+    fn sources(text: &str) -> Vec<String> {
+        let read = exclusion_from(Some(text));
+        assert!(!read.unreadable, "{text:?}");
+        read.sources
+    }
+
     /// What a config file holds is read back, and what the indexer acts on
     /// is only the words that name a source, once each, in file order.
     #[test]
@@ -218,17 +302,92 @@ mod tests {
         };
         let s = toml::to_string_pretty(&c).unwrap();
         assert!(s.contains("index_exclude"), "{s}");
-        let back: Config = toml::from_str(&s).unwrap();
-        assert_eq!(back.excluded_sources(), vec!["notes", "messages"]);
+        assert_eq!(sources(&s), vec!["notes", "messages"]);
         // Nothing set: the key is not written, and nothing is excluded.
         let none = toml::to_string_pretty(&Config::default()).unwrap();
         assert!(!none.contains("index_exclude"), "{none}");
-        assert!(Config::default().excluded_sources().is_empty());
+        assert!(sources(&none).is_empty());
+        assert!(sources("").is_empty());
         // A hand-edited file: Mail, unknown words and repeats are ignored.
-        let edited: Config =
-            toml::from_str("index_exclude = [\"Mail\", \"Notes\", \"x\", \"notes\", \"contacts\"]")
-                .unwrap();
-        assert_eq!(edited.excluded_sources(), vec!["notes", "contacts"]);
+        assert_eq!(
+            sources("index_exclude = [\"Mail\", \"Notes\", \"x\", \"notes\", \"contacts\"]"),
+            vec!["notes", "contacts"]
+        );
+        // Not a string or a list of strings: nothing to read.
+        assert!(sources("index_exclude = 3").is_empty());
+        assert_eq!(
+            sources("index_exclude = [1, \"notes\", true]"),
+            vec!["notes"]
+        );
+    }
+
+    /// int-qb8863#ac3: `index_exclude` is read on its own, so a bad value of
+    /// another key, which makes `Config::load` fall back to the defaults,
+    /// does not drop it (the exclusion would fail open).
+    #[test]
+    fn an_exclusion_survives_a_bad_value_of_another_key() {
+        let text = "timeout_secs = \"soon\"\nindex_exclude = [\"notes\", \"messages\"]\n";
+        assert!(
+            toml::from_str::<Config>(text).is_err(),
+            "Config::load would fall back to the defaults"
+        );
+        assert_eq!(sources(text), vec!["notes", "messages"]);
+        assert_eq!(
+            sources("unknown_key = { a = 1 }\nindex_exclude = [\"notes\"]"),
+            vec!["notes"]
+        );
+    }
+
+    /// int-qb8863#ac3: a string value is read as a one-item list, and as a
+    /// comma list when it holds commas.
+    #[test]
+    fn an_exclusion_given_as_one_string_is_read() {
+        assert_eq!(sources("index_exclude = \"notes\""), vec!["notes"]);
+        assert_eq!(
+            sources("index_exclude = \" Notes , messages \""),
+            vec!["notes", "messages"]
+        );
+        assert!(sources("index_exclude = \"mail\"").is_empty());
+        assert!(sources("index_exclude = \"\"").is_empty());
+    }
+
+    /// int-qb8863#ac4: a config.toml that is not TOML leaves all five
+    /// sources out and says so (privacy over completeness); no file leaves
+    /// nothing out.
+    #[test]
+    fn an_invalid_config_leaves_every_source_out_and_a_missing_one_none() {
+        for text in [
+            "index_exclude = [\"notes\"",
+            "this is not toml",
+            "index_exclude = [\"notes\"]\nindex_exclude = [\"messages\"]",
+            "\u{0}",
+        ] {
+            assert_eq!(
+                exclusion_from(Some(text)),
+                Exclusion {
+                    sources: EXCLUDABLE_SOURCES.iter().map(|s| s.to_string()).collect(),
+                    unreadable: true,
+                },
+                "{text:?}"
+            );
+        }
+        assert_eq!(exclusion_from(None), Exclusion::default());
+    }
+
+    /// int-qb8863#ac4: `bite config get` says why a config.toml cannot be
+    /// read, where `Config::load` falls back to the defaults.
+    #[test]
+    fn a_config_that_cannot_be_read_is_an_error_for_config_get() {
+        assert!(check_config("").is_ok());
+        assert!(check_config("index_exclude = [\"notes\"]").is_ok());
+        for bad in [
+            "index_exclude = [\"notes\"",
+            "index_exclude = \"notes\"",
+            "timeout_secs = \"soon\"",
+        ] {
+            let e = check_config(bad).expect_err(bad);
+            assert!(e.starts_with("config.toml cannot be read: "), "{e}");
+        }
     }
 
     #[test]

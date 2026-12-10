@@ -1052,7 +1052,7 @@ pub fn status() -> Result<Value, BiteError> {
         let last_errors = LAST_INDEX_ERRORS.lock().unwrap().clone();
         // Read from the file at every call, not the process's cache: a
         // `bite mcp` server outlives a `bite config set` (dec-ksw310).
-        let excluded = bite_core::config::Config::load().excluded_sources();
+        let exclusion = bite_core::config::excluded_sources();
         let mut out = status_json(StatusParts {
             stats: &stats,
             staged: staged_batches(),
@@ -1069,7 +1069,8 @@ pub fn status() -> Result<Value, BiteError> {
             ),
             uid: crate::login_item::euid(),
             rebuilt: rebuilt_now(),
-            excluded: &excluded,
+            excluded: &exclusion.sources,
+            config_unreadable: exclusion.unreadable,
             now_ms: now_ms(),
         });
         // Recorded purge scopes: an agent wondering why a container never
@@ -1128,8 +1129,12 @@ struct StatusParts<'a> {
     /// it ever did (`index-rebuilt.json`).
     rebuilt: Option<Rebuilt>,
     /// The sources the config leaves out of the index (`index_exclude`,
-    /// as `excluded_sources` reads the config; dec-ksw310).
+    /// as `excluded_sources` reads the config; dec-ksw310): all five when
+    /// `config_unreadable`.
     excluded: &'a [String],
+    /// config.toml is there and cannot be read as TOML, so every optional
+    /// source is left out until it is fixed (int-qb8863#ac4).
+    config_unreadable: bool,
     now_ms: u64,
 }
 
@@ -1432,7 +1437,9 @@ fn synced_before_this_pass(entry: Option<&Value>, now_ms: u64) -> bool {
 /// for the reader: whether the index reaches back that far. `backfill_gaps`
 /// is how many backfill windows the retry cap crossed with a mailbox that
 /// could not be read (dec-pr2064), 0 when none: a gap does not hold
-/// `synced` back, since the backfill did reach the horizon.
+/// `synced` back, since the backfill did reach the horizon, and so
+/// `coverage.complete` stays true with gaps (int-qb8863#ac2); the hint says
+/// them last, after everything else.
 fn mail_coverage(
     stats: &bite_index::IndexStats,
     seen: &crate::daemon::Seen,
@@ -1756,6 +1763,16 @@ fn status_hint(
             crate::daemon::CRAWL_DUE_MS / 60_000
         ));
     }
+    // config.toml cannot be read (int-qb8863#ac4): every optional source is
+    // left out until it is fixed, since what the person left out cannot be
+    // told. With the crawl state's own trouble: a file a person must mend.
+    if parts.config_unreadable {
+        return Some(
+            "config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and Messages \
+             are left out until it is fixed: run `bite config get`"
+                .to_string(),
+        );
+    }
     let waiting_for_mail = out["crawl"]["state"] == "waiting_mail"
         || (!parts.alive && out["last_crawl"]["state"] == "waiting_mail");
     if waiting_for_mail {
@@ -1872,22 +1889,6 @@ fn status_hint(
         }
         return Some(hint);
     }
-    // Windows the retry cap crossed (dec-pr2064): the backfill finished,
-    // and that much older Mail of a mailbox that could not be read is not
-    // in the index. No mailbox or account is named here: `last_errors`
-    // says which.
-    let gaps = seen.backfill_gaps.len();
-    if gaps > 0 {
-        let (windows, were) = if gaps == 1 {
-            ("window", "was")
-        } else {
-            ("windows", "were")
-        };
-        return Some(format!(
-            "{gaps} {windows} of older Mail {were} crossed because a mailbox could not be read: \
-             `last_errors` says which; that mail is not indexed"
-        ));
-    }
     // What waits for the index.
     if parts.staged > 0 {
         let mut hint = if agent.alive {
@@ -1913,6 +1914,25 @@ fn status_hint(
         return Some(format!(
             "{} quarantined batches need inspection (batches/quarantine/)",
             parts.quarantined
+        ));
+    }
+    // Windows the retry cap crossed (dec-pr2064, int-qb8863#ac2): the
+    // backfill finished, and the older Mail of a mailbox that could not be
+    // read while they were crawled is not in the index. Last, after the
+    // batches: nothing here is a person's to fix but a fresh try, and by
+    // now the crawls that followed may be clean, so no list of errors is
+    // pointed to. No mailbox or account is named.
+    let gaps = seen.backfill_gaps.len();
+    if gaps > 0 {
+        let (windows, were, they, them) = if gaps == 1 {
+            ("window", "was", "it", "it")
+        } else {
+            ("windows", "were", "they", "them")
+        };
+        return Some(format!(
+            "{gaps} {windows} of older Mail {were} crossed because a mailbox could not be read \
+             while {they} {were} crawled: that mail is not indexed; `bite index rebuild --full` \
+             tries {them} again"
         ));
     }
     None
@@ -2253,8 +2273,9 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     }
     // The sources the person left out (dec-ksw310), read from the file at
     // every spawn: the daemon outlives a `bite config set`, and the
-    // process's cached copy would keep the setting it started with.
-    if let Some(list) = skip_mirrors_arg(&bite_core::config::Config::load()) {
+    // process's cached copy would keep the setting it started with. A
+    // config.toml that cannot be read leaves all five out.
+    if let Some(list) = skip_mirrors_arg(&bite_core::config::excluded_sources().sources) {
         cmd.args(["--skip-mirrors", &list]);
     }
     let mut child = cmd
@@ -2298,11 +2319,10 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     Ok(started)
 }
 
-/// The value of the worker's `--skip-mirrors`: the sources `config` leaves
-/// out, comma-joined in the order the config lists them, or None when it
-/// leaves none out (the flag is then not passed at all).
-fn skip_mirrors_arg(config: &bite_core::config::Config) -> Option<String> {
-    let sources = config.excluded_sources();
+/// The value of the worker's `--skip-mirrors`: the sources left out (as
+/// `excluded_sources` reads them), comma-joined in the order the config
+/// lists them, or None when none is (the flag is then not passed at all).
+fn skip_mirrors_arg(sources: &[String]) -> Option<String> {
     (!sources.is_empty()).then(|| sources.join(","))
 }
 
@@ -4652,26 +4672,34 @@ mod tests {
     /// it started with. A tripwire on the source, as above.
     #[test]
     fn the_worker_is_started_with_the_excluded_sources_read_fresh_at_each_spawn() {
-        use bite_core::config::Config;
-        let config = |list: Option<&[&str]>| Config {
-            index_exclude: list.map(|l| l.iter().map(|s| s.to_string()).collect()),
-            ..Default::default()
-        };
-        assert_eq!(skip_mirrors_arg(&config(None)), None);
-        assert_eq!(skip_mirrors_arg(&config(Some(&[]))), None);
+        use bite_core::config::exclusion_from;
+        let arg = |text: Option<&str>| skip_mirrors_arg(&exclusion_from(text).sources);
+        assert_eq!(arg(None), None);
+        assert_eq!(arg(Some("")), None);
+        assert_eq!(arg(Some("index_exclude = []")), None);
         assert_eq!(
-            skip_mirrors_arg(&config(Some(&["notes", "messages"]))),
+            arg(Some("index_exclude = [\"notes\", \"messages\"]")),
             Some("notes,messages".to_string())
         );
         assert_eq!(
-            skip_mirrors_arg(&config(Some(&["messages", "notes"]))),
+            arg(Some("index_exclude = [\"messages\", \"notes\"]")),
             Some("messages,notes".to_string())
         );
         // A hand-edited file: what names no source is not passed on.
-        assert_eq!(skip_mirrors_arg(&config(Some(&["mail", "x"]))), None);
+        assert_eq!(arg(Some("index_exclude = [\"mail\", \"x\"]")), None);
         assert_eq!(
-            skip_mirrors_arg(&config(Some(&["Mail", "Contacts"]))),
+            arg(Some("index_exclude = [\"Mail\", \"Contacts\"]")),
             Some("contacts".to_string())
+        );
+        // A bad key elsewhere keeps the exclusion, a string is a list, and a
+        // file that is not TOML leaves every source out (fail closed).
+        assert_eq!(
+            arg(Some("timeout_secs = \"x\"\nindex_exclude = \"notes\"")),
+            Some("notes".to_string())
+        );
+        assert_eq!(
+            arg(Some("index_exclude = [\"notes\"")),
+            Some("calendar,reminders,contacts,notes,messages".to_string())
         );
 
         let src = include_str!("index.rs");
@@ -4679,7 +4707,7 @@ mod tests {
         let rest = &src[start..];
         let body = &rest[..rest.find("\n}\n").expect("the end of spawn_crawl")];
         assert!(
-            body.contains("skip_mirrors_arg(&bite_core::config::Config::load())"),
+            body.contains("skip_mirrors_arg(&bite_core::config::excluded_sources().sources)"),
             "spawn_crawl must read the exclusion from the file at every spawn"
         );
         assert!(
@@ -5234,6 +5262,7 @@ mod tests {
             access_granted_ms: Option<u64>,
             rebuilt: Option<Rebuilt>,
             excluded: Vec<String>,
+            config_unreadable: bool,
         }
 
         impl Situation {
@@ -5252,6 +5281,7 @@ mod tests {
                     access_granted_ms: None,
                     rebuilt: None,
                     excluded: Vec::new(),
+                    config_unreadable: false,
                 }
             }
 
@@ -5273,6 +5303,7 @@ mod tests {
                         uid: 501,
                         rebuilt: self.rebuilt.clone(),
                         excluded: &self.excluded,
+                        config_unreadable: self.config_unreadable,
                         now_ms: NOW,
                     }),
                     &self.purge_scopes,
@@ -5616,11 +5647,65 @@ mod tests {
             assert!(!s.hint().contains("index-exclude"), "{}", s.hint());
         }
 
+        /// int-qb8863#ac4: a config.toml that cannot be read leaves every
+        /// optional source out (fail closed), and the hint says so, naming
+        /// no path; it comes with the crawl state's own trouble in
+        /// dec-0z2t2q's order: after a permission (none can show here, as
+        /// every source reads excluded) and before Mail not answering.
+        #[test]
+        fn an_unreadable_config_leaves_every_source_out_and_says_so() {
+            let want = "config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and \
+                        Messages are left out until it is fixed: run `bite config get`";
+            let mut s = healthy(json!({}));
+            s.excluded = bite_core::config::EXCLUDABLE_SOURCES
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            s.config_unreadable = true;
+            // what the last pass wrote does not matter: every source is out
+            s.file.as_mut().unwrap()["mirrors"]["notes"] = entry(false, Some("app_not_running"));
+            let v = s.status();
+            for source in &SOURCES[1..] {
+                assert_eq!(
+                    v["coverage"][*source]["reason"], "excluded",
+                    "{source}: {v}"
+                );
+            }
+            assert_eq!(v["hint"], want);
+            assert!(!want.contains('/'), "no path");
+
+            // the crawl state's own trouble comes first
+            let mut first = healthy(json!({}));
+            first.file = Some(json!({ "state": "unknown" }));
+            first.config_unreadable = true;
+            first.excluded = s.excluded.clone();
+            assert!(
+                first.hint().starts_with("the crawl state cannot be read"),
+                "{}",
+                first.hint()
+            );
+            // and it comes before Mail not answering, a failed crawl, and
+            // the batches
+            s.staged = 3;
+            s.file.as_mut().unwrap()["state"] = json!("waiting_mail");
+            assert_eq!(s.hint(), want);
+            s.file.as_mut().unwrap()["state"] = json!("failed");
+            assert_eq!(s.hint(), want);
+            s.config_unreadable = false;
+            assert!(
+                s.hint().starts_with("the last crawl failed"),
+                "{}",
+                s.hint()
+            );
+        }
+
         /// int-qb8863#ac2: `coverage.mail.backfill_gaps` counts the windows
         /// the retry cap crossed (always there, 0 when none); while any
-        /// exist a hint says how many and where to read why, naming no
-        /// mailbox; `coverage.complete` stays true with gaps. A count mid-way
-        /// at the edge leaves the backfill `backfill_pending`, as before.
+        /// exist a hint says how many and that `bite index rebuild --full`
+        /// tries them again, naming no mailbox and pointing at no error list
+        /// (the crawls after the crossing may be clean); `coverage.complete`
+        /// stays true with gaps. A count mid-way at the edge leaves the
+        /// backfill `backfill_pending`, as before.
         #[test]
         fn backfill_gaps_are_counted_in_coverage_and_said_in_a_hint() {
             let horizon = NOW - MINUTE - MAIL_HORIZON_MS;
@@ -5645,13 +5730,15 @@ mod tests {
             for (n, want) in [
                 (
                     1,
-                    "1 window of older Mail was crossed because a mailbox could not be read: \
-                     `last_errors` says which; that mail is not indexed",
+                    "1 window of older Mail was crossed because a mailbox could not be read \
+                     while it was crawled: that mail is not indexed; `bite index rebuild --full` \
+                     tries it again",
                 ),
                 (
                     3,
-                    "3 windows of older Mail were crossed because a mailbox could not be read: \
-                     `last_errors` says which; that mail is not indexed",
+                    "3 windows of older Mail were crossed because a mailbox could not be read \
+                     while they were crawled: that mail is not indexed; `bite index rebuild \
+                     --full` tries them again",
                 ),
             ] {
                 let mut s = healthy(json!({
@@ -5668,6 +5755,23 @@ mod tests {
                     "gaps keep it complete: {v}"
                 );
                 assert_eq!(v["hint"], want);
+                assert!(!want.contains("last_errors"), "{want}");
+
+                // Last in dec-0z2t2q's order: staged and quarantined
+                // batches come first, and the gaps once they are gone.
+                s.staged = 2;
+                assert_eq!(
+                    s.hint(),
+                    "2 staged batches go into the index at the indexer's next tick"
+                );
+                s.staged = 0;
+                s.quarantined = 1;
+                assert_eq!(
+                    s.hint(),
+                    "1 quarantined batches need inspection (batches/quarantine/)"
+                );
+                s.quarantined = 0;
+                assert_eq!(s.hint(), want);
 
                 // After every actionable hint: a permission comes first.
                 s.file.as_mut().unwrap()["mirrors"]["reminders"] =

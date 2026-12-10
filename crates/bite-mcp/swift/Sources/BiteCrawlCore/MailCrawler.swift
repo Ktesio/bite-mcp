@@ -562,8 +562,12 @@ public enum MailCrawler {
     /// skipped, and `backfill_gaps` lists the windows crossed for it, oldest
     /// first, at most `maxGaps`.
     public struct BackfillSkips: Equatable {
-        /// The most gaps kept: one per backfill window of a full plan.
-        public static let maxGaps = 35
+        /// The most gaps kept: more than the backfill windows of the longest
+        /// plan (37: 10-day windows from a delta's bottom, two days below
+        /// now, down to the 365-day horizon), so a crossing never drops a
+        /// gap of the same pass. `MAX_BACKFILL_GAPS` in daemon.rs is the
+        /// reader's bound and a Rust fence test keeps the two equal.
+        public static let maxGaps = 40
 
         public var count: Int
         public var edgeMs: Int64?
@@ -699,9 +703,16 @@ public enum MailCrawler {
     /// clean clears the count too. The catch-up window (delta, lead) is not
     /// subject to the cap: its skipped mailbox keeps the watermark
     /// (dec-js2tcd), and the next crawl's catch-up reaches it again.
+    ///
+    /// Only a window in which at least one mailbox was walked counts
+    /// (int-qb8863#ac1): a window where every mailbox was skipped is Mail
+    /// busy or down, not a mailbox it cannot read, so it neither counts nor
+    /// clears the count; it ends the crawl's backfill as any skipped window
+    /// does, the edge kept for the next crawl.
     public struct BackfillProgress {
         /// Crawls in a row that end the window at one edge skipped before it
-        /// is crossed.
+        /// is crossed. `BACKFILL_SKIP_CAP` in daemon.rs is the same number,
+        /// kept equal by a Rust fence test.
         public static let skipCap = 3
 
         public let nowMs: Int64
@@ -727,12 +738,15 @@ public enum MailCrawler {
         /// skipped: a crawl with no target at all (no mailbox listed, a
         /// `--mailbox` filter that matched none) covered nothing, so neither
         /// the watermark nor the edge may move for it. A skipped backfill
-        /// window at the edge goes to the retry cap. True when the
-        /// watermark, the cursor or the cap's state moved.
+        /// window at the edge goes to the retry cap, but only when at least
+        /// one of its mailboxes was walked: with every mailbox skipped Mail
+        /// stalled, and the window moves nothing, the count included
+        /// (int-qb8863#ac1). True when the watermark, the cursor or the
+        /// cap's state moved.
         @discardableResult
         public mutating func windowEnded(_ planned: PlannedWindow, walked: Int, skipped: Int) -> Bool {
-            if skipped > 0 { return windowSkipped(planned) }
             guard walked > 0 else { return false }
+            if skipped > 0 { return windowSkipped(planned) }
             return windowCompleted(planned)
         }
 

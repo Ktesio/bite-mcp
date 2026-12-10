@@ -12,6 +12,10 @@ precedence are all defined by code — this page mirrors `crates/bite-core/src/c
 - The file is optional. Missing file, unparseable TOML, or a file with
   unknown keys all fall back to defaults — unknown keys are ignored
   silently, and a malformed file is ignored **whole** (not per-key).
+  `index_exclude` is the exception: it is read on its own, so a bad value
+  of another key does not drop it, and a file that is not TOML at all
+  leaves all five optional sources out (see
+  [Leaving a source out of the index](#leaving-a-source-out-of-the-index)).
 - It is written mode `0600` by `bite config set`; hand-editing is fine too.
 - Config is read **once per process** and cached for its lifetime. A
   long-lived `bite mcp` server keeps the config it started with; every
@@ -73,11 +77,27 @@ never opens Notes, or will not give Messages Full Disk Access, can still
 reach a complete index. The status hints for a closed Notes and for
 Messages without Full Disk Access name this setting.
 
-What it does not do: rows already indexed from a source stay searchable
-(`bite index forget --app notes` removes them), and a crawl already running
-finishes as it started. The setting takes effect at the next crawl. Once
-it is lifted, the next crawl reads that source from the start, as a first
-pass does.
+What it does not do: rows indexed from a source before it was left out
+stay searchable, and the exclusion never refreshes them or purges them:
+they stay as they were until `bite index forget --app notes` (or the
+source's own app name) removes them. A crawl already running finishes as
+it started. The setting takes effect at the next crawl. Once it is lifted,
+the next crawl reads that source from the start, as a first pass does.
+
+How it is read: `index_exclude` is read from config.toml on its own, at
+every crawl start, `bite index status` and `bite doctor --fix`, so a bad
+value of another key (which makes the rest of the file fall back to the
+defaults) does not drop it. A hand-edited value may be a list of strings
+or one string (`index_exclude = "notes"`, or `"notes,messages"`); words
+that name no source, `mail` among them, are ignored. A config.toml that is
+there but is not valid TOML at all leaves **all five** optional sources out
+(Calendar, Reminders, Contacts, Notes and Messages) until it is fixed:
+what the person left out cannot be told, and privacy comes before
+completeness. `bite index status` says so in its hint (`config.toml cannot
+be read, so Calendar, Reminders, Contacts, Notes and Messages are left out
+until it is fixed: run \`bite config get\``), and `bite config get` names
+the error. With no config.toml, nothing is left out. `bite doctor --fix`
+opens no pane and asks for no permission for a source that is left out.
 
 ## Environment hooks
 

@@ -85,8 +85,11 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                 println!("{}", bite_core::config::config_path().display());
                 Ok(0)
             }
+            // A config.toml that cannot be read says why, rather than
+            // printing the defaults it falls back to (int-qb8863#ac4).
             ConfigCmd::Get => finish(
-                serde_json::to_value(bite_core::config::Config::load()).unwrap_or(Value::Null),
+                serde_json::to_value(bite_core::config::Config::load_checked().map_err(cli_error)?)
+                    .unwrap_or(Value::Null),
             ),
             ConfigCmd::Set { key, value } => {
                 let mut cfg = bite_core::config::Config::load();

@@ -247,9 +247,10 @@ final class BackfillTests: XCTestCase {
 
     // ── a run of crawls through the window bookkeeping ──
 
-    /// How one window ended: every mailbox walked, one of them skipped, no
-    /// mailbox to walk at all, or a transport error.
-    private enum Outcome { case complete, skipped, empty, failed }
+    /// How one window ended: every mailbox walked, one of them skipped,
+    /// every one of them skipped (Mail stalled), no mailbox to walk at all,
+    /// or a transport error.
+    private enum Outcome { case complete, skipped, stalled, empty, failed }
 
     /// One crawl over the state file through the steps `runJob` itself calls
     /// (`startBackfill`, `windowEnded`, `jobFailed`, `jobEnded`), then the
@@ -271,6 +272,7 @@ final class BackfillTests: XCTestCase {
                 return started.plan
             case .complete: counts = (3, 0)
             case .skipped: counts = (2, 1)
+            case .stalled: counts = (0, 3)
             case .empty: counts = (0, 0)
             }
             MailCrawler.windowEnded(w, walked: counts.walked, skipped: counts.skipped, backfill: &progress,
@@ -736,33 +738,122 @@ final class BackfillTests: XCTestCase {
         XCTAssertEqual(kept.progress.skips, Skips(count: 2, edgeMs: edge))
     }
 
-    /// int-qb8863#ac1: at most 35 gaps are kept, newest last, both when a
+    /// int-qb8863#ac1: at most 40 gaps are kept, newest last, both when a
     /// crossing appends one and when the file holds more.
-    func testTheGapsAreBoundedTo35() throws {
+    func testTheGapsAreBoundedTo40() throws {
+        XCTAssertEqual(Skips.maxGaps, 40)
         var full = Skips()
-        for k in 0..<35 { full.gaps.append(Gap(fromMs: Int64(k) * 10, toMs: Int64(k) * 10 + 5)) }
+        for k in 0..<40 { full.gaps.append(Gap(fromMs: Int64(k) * 10, toMs: Int64(k) * 10 + 5)) }
         let edge = now - 200 * day
         full.count = 2
         full.edgeMs = edge
         let crossed = skippedCrawl(edge: edge, skips: full)
-        XCTAssertEqual(crossed.skips.gaps.count, 35)
+        XCTAssertEqual(crossed.skips.gaps.count, 40)
         XCTAssertEqual(crossed.skips.gaps.first, Gap(fromMs: 10, toMs: 15), "the oldest dropped")
         XCTAssertEqual(crossed.skips.gaps.last, Gap(fromMs: edge - 10 * day, toMs: edge), "the newest last")
 
-        // the reader keeps the newest 35 of a longer list, and drops what
+        // the reader keeps the newest 40 of a longer list, and drops what
         // it cannot read
-        var list: [Any] = (0..<40).map { k -> Any in ["from_ms": k * 10, "to_ms": k * 10 + 5] }
+        var list: [Any] = (0..<45).map { k -> Any in ["from_ms": k * 10, "to_ms": k * 10 + 5] }
         list.append(["from_ms": -1, "to_ms": 5])
         list.append(["from_ms": 9, "to_ms": 3])
         list.append("x")
         let read = MailCrawler.backfillSkips(in: ["backfill_gaps": list])
-        XCTAssertEqual(read.gaps.count, 35)
+        XCTAssertEqual(read.gaps.count, 40)
         XCTAssertEqual(read.gaps.first, Gap(fromMs: 50, toMs: 55))
-        XCTAssertEqual(read.gaps.last, Gap(fromMs: 390, toMs: 395))
+        XCTAssertEqual(read.gaps.last, Gap(fromMs: 440, toMs: 445))
         // a count with no readable edge is no count
         XCTAssertEqual(MailCrawler.backfillSkips(in: ["backfill_skip_count": 2]), Skips())
         XCTAssertEqual(MailCrawler.backfillSkips(in: ["backfill_skip_count": 2, "backfill_skip_edge_ms": "x"]),
                        Skips())
+    }
+
+    /// int-qb8863#ac1: no plan has more backfill windows than `maxGaps`
+    /// keeps (the longest, a delta's two days below now down to the
+    /// horizon, has 37), so every window of one plan crossed in a row
+    /// keeps every gap: none is silently dropped.
+    func testNoPlanCanOverflowTheGaps() {
+        var longest = 0
+        for watermark in [now, now - day, now - 7 * day, now - 8 * day, now - 100 * day, nil] {
+            for windowDays in [1, 30] {
+                for forceFull in [false, true] {
+                    let windows = MailCrawler.crawlPlan(nowMs: now, lastCompletedAtMs: watermark,
+                                                        forceFull: forceFull, windowDays: windowDays,
+                                                        backfillEdgeMs: now)
+                        .filter { $0.kind == "backfill" }
+                    longest = max(longest, windows.count)
+                }
+            }
+        }
+        XCTAssertEqual(longest, 37, "the longest plan")
+        XCTAssertLessThanOrEqual(longest, Skips.maxGaps)
+
+        // all 37 windows of that plan crossed, one after another
+        let windows = plan(watermark: now, edge: now).filter { $0.kind == "backfill" }
+        XCTAssertEqual(windows.count, 37)
+        var skips = Skips()
+        var cursor = MailCrawler.BackfillCursor(edgeMs: windows[0].window.toMs, complete: false)
+        for w in windows {
+            for _ in 0..<MailCrawler.BackfillProgress.skipCap {
+                var progress = MailCrawler.BackfillProgress(nowMs: now, start: cursor, skips: skips)
+                XCTAssertTrue(progress.windowEnded(w, walked: 1, skipped: 1))
+                skips = progress.skips
+                cursor = progress.cursor
+            }
+        }
+        XCTAssertTrue(cursor.complete)
+        XCTAssertEqual(skips.gaps.count, 37, "no gap of the plan dropped")
+        XCTAssertEqual(skips.gaps.first, Gap(fromMs: windows[0].window.fromMs, toMs: windows[0].window.toMs))
+    }
+
+    /// int-qb8863#ac1: a window where every mailbox was skipped (Mail busy
+    /// or down) neither counts toward the cap nor clears the count, however
+    /// many crawls in a row it happens on: it is never crossed. One with a
+    /// mailbox walked and one skipped counts, and the third crosses it.
+    func testAWindowWithNothingWalkedNeverCountsTowardTheCap() {
+        let edge = now - 200 * day
+        var skips = Skips()
+        for _ in 0..<(MailCrawler.BackfillProgress.skipCap + 2) {
+            var progress = MailCrawler.BackfillProgress(nowMs: now, start: .init(edgeMs: edge, complete: false),
+                                                        skips: skips)
+            XCTAssertFalse(progress.windowEnded(backfillWindow(at: edge), walked: 0, skipped: 3))
+            XCTAssertEqual(progress.cursor.edgeMs, edge, "the edge stays")
+            skips = progress.skips
+        }
+        XCTAssertEqual(skips, Skips(), "nothing counted, nothing crossed")
+
+        // a running count is kept as it was: not grown, not cleared
+        let two = Skips(count: 2, edgeMs: edge)
+        var stalled = MailCrawler.BackfillProgress(nowMs: now, start: .init(edgeMs: edge, complete: false),
+                                                   skips: two)
+        XCTAssertFalse(stalled.windowEnded(backfillWindow(at: edge), walked: 0, skipped: 5))
+        XCTAssertEqual(stalled.skips, two)
+        XCTAssertEqual(stalled.cursor.edgeMs, edge)
+
+        // one mailbox walked and one skipped: counts, and the third crosses
+        var counted = MailCrawler.BackfillProgress(nowMs: now, start: .init(edgeMs: edge, complete: false),
+                                                   skips: two)
+        XCTAssertTrue(counted.windowEnded(backfillWindow(at: edge), walked: 1, skipped: 1))
+        XCTAssertEqual(counted.cursor.edgeMs, edge - 10 * day)
+        XCTAssertEqual(counted.skips, Skips(gaps: [Gap(fromMs: edge - 10 * day, toMs: edge)]))
+    }
+
+    /// int-qb8863#ac1: through the state file, three (and more) crawls in a
+    /// row in which every mailbox of the window at the edge was skipped
+    /// write no count and no gap, and the edge stays; then one with a
+    /// mailbox walked counts 1.
+    func testStalledCrawlsThroughTheStateFileNeverCrossTheWindow() throws {
+        let edge = now - 200 * day
+        try seed(["mail_completed_at": now - day, "backfill_edge_ms": edge, "backfill_complete": false])
+        for k in 0..<4 {
+            crawl(at: now + Int64(k) * 3_600_000) { _, w in w.window.toMs == edge ? .stalled : .complete }
+            let obj = try state()
+            XCTAssertNil(obj["backfill_skip_count"], "crawl \(k)")
+            XCTAssertNil(obj["backfill_gaps"], "crawl \(k)")
+            XCTAssertEqual(MailCrawler.existingBackfillCursor().edgeMs, edge, "crawl \(k)")
+        }
+        crawl(at: now + 5 * 3_600_000) { _, w in w.window.toMs == edge ? .skipped : .complete }
+        XCTAssertEqual(MailCrawler.existingBackfillSkips(), Skips(count: 1, edgeMs: edge))
     }
 
     /// int-qb8863#ac1: the three keys survive a running write, a failed one,
