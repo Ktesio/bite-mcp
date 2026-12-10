@@ -11,6 +11,34 @@ it can ship.
 
 ## [Unreleased]
 
+## [v0.6.1] - 2026-12-10
+
+### Added
+
+- A source can be left out of the index and of `coverage.complete`:
+  `bite config set index-exclude notes,messages` (any of `calendar`,
+  `reminders`, `contacts`, `notes`, `messages`; Mail is the index and
+  cannot be left out; an empty value clears it). The crawl is started
+  with `--skip-mirrors`, `bite index status` lists the source as
+  `excluded` and ignores it for `complete`, so someone who never opens
+  Notes can reach `complete: true`. Rows already indexed stay searchable
+  (`bite index forget --app notes` removes them). The setting is read
+  from `config.toml` on its own, so a typo in another key cannot reopen a
+  source; a `config.toml` that is not valid leaves all five optional
+  sources out until it is fixed, and `bite doctor --fix` no longer asks
+  for a permission for a source left out (#122).
+
+### Changed
+
+- A Mail backfill window in which a mailbox was walked and another was
+  skipped on three crawls in a row is now crossed and recorded
+  (`coverage.mail.backfill_gaps`), so one unreadable mailbox no longer
+  keeps the 365-day backfill, and so `coverage.complete`, from finishing;
+  `bite index status` says how many windows were crossed and that their
+  older mail is not indexed, and `bite index rebuild --full` tries them
+  again. A window in which nothing was walked (Mail busy or down) never
+  counts toward the three (#122).
+
 ## [v0.6.0] - 2026-12-10
 
 ### Added
