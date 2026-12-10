@@ -11,6 +11,8 @@ it can ship.
 
 ## [Unreleased]
 
+## [v0.6.0] - 2026-12-10
+
 ### Added
 
 - The indexer keeps going through failures until every source is complete,
