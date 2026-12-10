@@ -267,6 +267,8 @@ This release makes bite index everything on its own. The indexer is a login item
 - [`8ab4b6f`](https://github.com/Ktesio/bite-mcp/commit/8ab4b6fc8b8c4f6d69882b722871cefa3ac3af74) test(daemon): a 48-hour timeline of stalls, denials, crashes and wakes ends complete, with never more than one crawl alive
 - [`f523824`](https://github.com/Ktesio/bite-mcp/commit/f52382432a01d74a4114c616b2f4596548cd2a91) fix(resilience): follow-up on the slice review: a rebuild cannot half-happen or take a store that is merely busy, an install cannot be seen half-written, a backfill marks only what it walked
 - [`c0a09ac`](https://github.com/Ktesio/bite-mcp/commit/c0a09ac2ecec69162adb34f11a31052261814cc3) docs: what the indexer does through failures, and what it keeps aside
+- [`c455580`](https://github.com/Ktesio/bite-mcp/commit/c455580e090540575fc91df204417611e63c2728) Merge pull request #118 from Ktesio/feat/notes-messages-index
+- [`50fb655`](https://github.com/Ktesio/bite-mcp/commit/50fb655ab6c2e644eb6cdd776200ed5e5a3ff3be) Merge pull request #119 from Ktesio/feat/resilience
 
 ## v0.5.0 - 2026-10-22
 
