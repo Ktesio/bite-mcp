@@ -48,6 +48,13 @@ fn registry_methods_exist_in_swift_and_no_strays() {
             missing.push(needle);
         }
     }
+    // The internal methods (helper-only, not tools) must exist in Swift too.
+    for method in bite_core::registry::INTERNAL_METHODS {
+        let needle = format!("d.register(\"{method}\")");
+        if !combined.contains(&needle) {
+            missing.push(needle);
+        }
+    }
     assert!(
         missing.is_empty(),
         "registry methods missing in Swift: {missing:?}"
@@ -65,7 +72,9 @@ fn registry_methods_exist_in_swift_and_no_strays() {
                     if method.starts_with("sys.") || method.starts_with("index.") {
                         continue;
                     }
-                    if bite_core::tools().iter().all(|t| t.method != method) {
+                    if bite_core::tools().iter().all(|t| t.method != method)
+                        && !bite_core::registry::INTERNAL_METHODS.contains(&method)
+                    {
                         strays.push(method.to_string());
                     }
                 }

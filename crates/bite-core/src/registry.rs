@@ -516,6 +516,16 @@ pub static TOOLS: &[Tool] = &[
         ]),
 ];
 
+/// Helper methods the Rust side calls itself and never offers as MCP tools:
+/// the disk reads of Mail's metadata. Each is answered by the helper from
+/// Mail's own database or with a `{"fallback": <reason>}`, and the tool of
+/// the same name in `TOOLS` (accounts, mailboxes, search) asks one first.
+pub const INTERNAL_METHODS: &[&str] = &[
+    "mail.disk_accounts",
+    "mail.disk_mailboxes",
+    "mail.disk_messages_search",
+];
+
 pub fn tools() -> &'static [Tool] {
     TOOLS
 }
