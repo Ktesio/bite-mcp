@@ -588,6 +588,106 @@ fn a_never_crawled_index_gets_its_first_crawl() {
     assert_eq!(home.status()["total"], 3);
 }
 
+impl Home {
+    /// The crawl state bite 0.3.0 left behind on an upgrade: a crawl that
+    /// gave up after its 24-hour wait for Mail, `failures` crawls in a row,
+    /// the last an hour ago.
+    fn seed_old_failures(&self, failures: u64) {
+        let state = json!({
+            "job_id": "crawl-old",
+            "state": "failed",
+            "processed": 0,
+            "found": 0,
+            "window": "attempt 1440/1440 — gave up waiting for Mail",
+            "skipped": 0,
+            "failures": failures,
+            "updated_at": rfc3339(now_ms() - 60 * 60_000),
+        });
+        std::fs::create_dir_all(self.data()).expect("data dir");
+        std::fs::write(
+            self.data().join("crawl-state.json"),
+            serde_json::to_vec(&state).expect("old state"),
+        )
+        .expect("seed the old crawl state");
+    }
+
+    /// The crawl state's own failure counter.
+    fn state_failures(&self) -> Option<u64> {
+        let state: Value =
+            serde_json::from_slice(&std::fs::read(self.data().join("crawl-state.json")).ok()?)
+                .ok()?;
+        state["failures"].as_u64()
+    }
+}
+
+/// int-02pcn1#ac3: a daemon that has never started a crawl on this install
+/// (no heartbeat) is not held by the `failures: 34` an older bite left: its
+/// first tick starts a crawl, and the `done` crawl resets the counter. With
+/// a heartbeat that already records a start, the same state is held by the
+/// backoff, a day from the last failure, and `indexer.next` says so.
+#[test]
+fn a_first_crawl_is_not_held_by_failures_an_older_bite_left() {
+    let home = Home::new();
+    home.seed_old_failures(34);
+    let beat = tick(&home, "done", "the first tick after an upgrade");
+    assert_eq!(beat["action"], "spawned", "tick: {beat}");
+    assert_eq!(home.calls(), 1, "exactly one crawl started");
+    assert!(
+        beat["crawl_started_ms"].is_u64(),
+        "the start is recorded: {beat}"
+    );
+    home.wait_for("the crawl to end well", 30, |data| {
+        last_heartbeat(data).is_some()
+            && std::fs::read(data.join("crawl-state.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|state| state["state"] == "done")
+    });
+    assert_eq!(
+        home.state_failures(),
+        Some(0),
+        "a done crawl resets the count"
+    );
+    home.end_the_crawl();
+
+    // The same state where a daemon has already started a crawl: the ladder.
+    let started = Home::new();
+    started.seed_old_failures(34);
+    let then = now_ms() - 2 * 60 * 60_000;
+    std::fs::write(
+        started.heartbeat(),
+        serde_json::to_vec(&json!({
+            "last_tick_ms": then,
+            "action": "spawned",
+            "pid": 1,
+            "version": "0.6.1",
+            "crawl_started_ms": then,
+            "silent_failures": 0,
+        }))
+        .expect("heartbeat JSON"),
+    )
+    .expect("a heartbeat with a start");
+    let child = Daemon::start(started.daemon("done", &["--interval-secs", "60"]));
+    let pid = u64::from(child.id());
+    started.wait_for("the daemon's first tick", 90, |data| {
+        last_heartbeat(data).is_some_and(|beat| beat["pid"].as_u64() == Some(pid))
+    });
+    let held = last_heartbeat(&started.data()).expect("the heartbeat");
+    assert_eq!(held["action"], "none", "held: {held}");
+    assert_eq!(started.calls(), 0, "no crawl started");
+    assert_eq!(started.state_failures(), Some(34), "the counter as it was");
+    let status = started.status();
+    let next = &status["indexer"]["next"];
+    assert_eq!(next["action"], "crawl", "status: {status}");
+    assert_eq!(next["held_by"], "backoff", "status: {status}");
+    let in_ms = next["in_ms"].as_u64().expect("time to the next crawl");
+    assert!(
+        (22 * 60 * 60_000..=23 * 60 * 60_000).contains(&in_ms),
+        "a day from the last failure, an hour ago: {status}"
+    );
+    assert!(stop(child, 2).success());
+}
+
 /// A stray `BITE_FAKE_CRAWL` in the environment and the real `$HOME` do
 /// not make the stand-in write anywhere: it needs its binary named
 /// `bite-crawl` and a directory named for it.

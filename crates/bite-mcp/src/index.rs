@@ -1201,12 +1201,16 @@ fn tick_input<'a>(
         updated_at_ms: seen.updated_at_ms,
         now_ms: parts.now_ms,
         // The state's counter, with the attempts only the heartbeat heard
-        // of: silent endings and failed installs of the worker.
-        failures: seen
-            .failures
-            .saturating_add(parts.beat.as_ref().map_or(0, |beat| {
+        // of: silent endings and failed installs of the worker. Before any
+        // daemon started a crawl here, the state's counter is left out, as
+        // the tick leaves it (int-02pcn1).
+        failures: crate::daemon::failures_for_gating(
+            seen.failures,
+            parts.beat.as_ref().map_or(0, |beat| {
                 beat.silent_failures.saturating_add(beat.install_failures)
-            })),
+            }),
+            crate::daemon::first_try(parts.beat.as_ref()),
+        ),
         failure_backoff_ms: parts.failure_backoff_ms,
         staged: parts.staged,
         last_spawn_ms: parts
@@ -6168,6 +6172,72 @@ mod tests {
         /// int-6e1r07#ac4: `indexer` reports `not_installed`, or the daemon
         /// with `alive`, its state, the last tick and the next action with its
         /// time. One shape in every case.
+        /// int-02pcn1#ac2: with no crawl start recorded (no heartbeat, or one
+        /// whose `crawl_started_ms` is null), the 34 failures (or 5) an
+        /// older bite left in the crawl state do not make `indexer.state`
+        /// read `backoff`, and `indexer.next` names the crawl the next tick
+        /// starts, through the same `failures_for_gating` the tick uses.
+        /// Once a heartbeat records a start the ladder applies as before.
+        #[test]
+        fn a_first_try_is_not_reported_as_backoff() {
+            let mut s = Situation::new(None);
+            s.agent = agent(State::Running, true, 4242);
+            let mut beat = beat(NOW - MINUTE, true);
+            assert_eq!(beat.crawl_started_ms, None);
+            s.beat = Some(beat.clone());
+            for failures in [34, 5] {
+                s.file = Some(json!({
+                    "state": "failed", "job_id": "crawl-4", "failures": failures,
+                    "window": "attempt 1440/1440 — gave up",
+                    "updated_at": rfc3339(NOW - 60 * MINUTE),
+                }));
+                let status = s.status();
+                let indexer = &status["indexer"];
+                assert_eq!(indexer["state"], "idle", "{failures}: {status}");
+                assert_eq!(
+                    indexer["next"],
+                    json!({ "action": "crawl", "at_ms": NOW, "in_ms": 0, "held_by": null }),
+                    "{failures}"
+                );
+                assert!(
+                    !s.hint().contains("crawls in a row failed"),
+                    "{failures}: {}",
+                    s.hint()
+                );
+            }
+            // the spacing still holds a first try: a crawl state written a
+            // minute ago
+            s.file.as_mut().unwrap()["failures"] = json!(34);
+            s.file.as_mut().unwrap()["updated_at"] = json!(rfc3339(NOW - MINUTE));
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "idle");
+            assert_eq!(indexer["next"]["held_by"], "spacing");
+            assert_eq!(indexer["next"]["at_ms"], NOW + 14 * MINUTE);
+
+            // after the first start, the ladder: 34 failures wait a day from
+            // the last one
+            s.file.as_mut().unwrap()["updated_at"] = json!(rfc3339(NOW - 60 * MINUTE));
+            beat.crawl_started_ms = Some(NOW - 2 * 60 * MINUTE);
+            s.beat = Some(beat.clone());
+            let status = s.status();
+            let indexer = &status["indexer"];
+            assert_eq!(indexer["state"], "backoff", "{status}");
+            assert_eq!(
+                indexer["next"],
+                json!({
+                    "action": "crawl",
+                    "at_ms": NOW - 60 * MINUTE + 24 * 60 * MINUTE,
+                    "in_ms": 23 * 60 * MINUTE,
+                    "held_by": "backoff",
+                })
+            );
+            // no heartbeat at all (or one that could not be read) is a
+            // first try too
+            s.beat = None;
+            let indexer = s.status()["indexer"].clone();
+            assert_eq!(indexer["state"], "idle", "{indexer}");
+        }
+
         #[test]
         fn indexer_reports_the_login_item_the_daemon_and_what_comes_next() {
             const KEYS: [&str; 13] = [
@@ -6288,8 +6358,11 @@ mod tests {
             assert_eq!(indexer["state"], "running");
             assert_eq!(indexer["next"]["action"], "watch");
 
-            // crawls keep failing: each try waits longer
+            // crawls keep failing: each try waits longer, once a daemon has
+            // started one here (before that, see
+            // `a_first_try_is_not_reported_as_backoff`)
             s.alive = false;
+            s.beat.as_mut().unwrap().crawl_started_ms = Some(NOW - 60 * MINUTE);
             s.file = Some(json!({
                 "state": "failed", "job_id": "crawl-4", "failures": 6, "window": "boom",
                 "updated_at": rfc3339(NOW - 10 * MINUTE),

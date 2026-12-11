@@ -82,7 +82,9 @@ pub struct TickInput<'a> {
     pub updated_at_ms: Option<u64>,
     pub now_ms: u64,
     /// The crawl state's consecutive-failure counter, with any attempt the
-    /// caller saw end without writing a terminal state.
+    /// caller saw end without writing a terminal state, as
+    /// `failures_for_gating` counts them: before any daemon has started a
+    /// crawl on this install, the crawl state's own counter is left out.
     pub failures: u64,
     /// The most a failing crawl is left alone: `auto_refresh_hours`, so one
     /// setting governs the lazy path and this one.
@@ -300,6 +302,31 @@ fn backoff_ms(failures: u64, cap_ms: u64) -> u64 {
         .saturating_sub(MAX_EAGER_FAILURES)
         .min(u64::BITS as u64 - 1);
     CRAWL_DUE_MS.saturating_mul(1_u64 << doublings).min(cap_ms)
+}
+
+/// Has no daemon started a crawl on this install yet (int-02pcn1)? So it is
+/// when there is no heartbeat, or one whose `crawl_started_ms` is null. A
+/// heartbeat that cannot be read is passed as none, as `read_heartbeat`
+/// gives it. Pure: the tick and `bite index status` both ask it.
+pub fn first_try(heartbeat: Option<&Heartbeat>) -> bool {
+    heartbeat.is_none_or(|beat| beat.crawl_started_ms.is_none())
+}
+
+/// The failure count the gates read (`TickInput::failures`):
+/// `seen_failures`, the crawl state's own counter, and `own_failures`, what
+/// only the daemon hears of (starts that ended silently, failed installs of
+/// the worker). On a first try the crawl state's counter is left out: an
+/// older bite may have left it high (0.3.0's 24-hour waits that gave up),
+/// and a daemon that has never started a crawl must not wait out a ladder
+/// it did not climb. The counter itself is untouched, so a failure of that
+/// first crawl counts on from it, and a crawl that ends well resets it.
+/// Pure.
+pub fn failures_for_gating(seen_failures: u64, own_failures: u64, first_try: bool) -> u64 {
+    if first_try {
+        own_failures
+    } else {
+        seen_failures.saturating_add(own_failures)
+    }
 }
 
 /// Whether the last completed crawl is old enough, or absent, to crawl
@@ -2024,10 +2051,15 @@ fn tick() -> Tick {
     if install_ended {
         let _ = std::fs::remove_file(install_pid_path(&data));
     }
-    let failures = seen
-        .failures
-        .saturating_add(silent)
-        .saturating_add(settled.book.failures);
+    // A first try (int-02pcn1) is not held by a failure count an older bite
+    // left: no heartbeat records a start, and this process has made none
+    // (its own memory covers a heartbeat it could not write).
+    let first = first_try(read_heartbeat(&heartbeat_path()).as_ref()) && last_spawn_ms().is_none();
+    let failures = failures_for_gating(
+        seen.failures,
+        silent.saturating_add(settled.book.failures),
+        first,
+    );
     let input = TickInput {
         crawl_state: &seen.state,
         bulk_job: seen.bulk,
@@ -2632,6 +2664,10 @@ mod tests {
         started_ago: Option<i64>,
         /// The Mail backfill has windows left (dec-0s3jhm).
         backfill_pending: bool,
+        /// No daemon has started a crawl on this install yet (int-02pcn1):
+        /// `failures` (the crawl state's counter) reaches the gates through
+        /// `failures_for_gating`, as a tick passes it.
+        first_try: bool,
         spawn: bool,
         ingest: bool,
     }
@@ -2656,9 +2692,15 @@ mod tests {
                 staged: 0,
                 started_ago: None,
                 backfill_pending: false,
+                first_try: false,
                 spawn,
                 ingest: false,
             }
+        }
+
+        fn first_try(mut self) -> Self {
+            self.first_try = true;
+            self
         }
 
         fn backfill_pending(mut self) -> Self {
@@ -2707,6 +2749,12 @@ mod tests {
     /// int-gmrvvh#ac6: a pending backfill starts one crawl after another,
     /// spaced like any other and never held by the watermark; the failure
     /// backoff, the own start and a block still hold it.
+    ///
+    /// int-02pcn1#ac1: before any daemon has started a crawl on this install,
+    /// the crawl state's `failures` (34, as 0.3.0 left them, and 5) hold no
+    /// crawl: it starts once the spacing lets it, and the spacing and the
+    /// watermark still hold it. Once a start is recorded the same counts
+    /// hold it by the backoff, as before.
     #[test]
     fn decide_table() {
         let cases = [
@@ -3243,6 +3291,86 @@ mod tests {
             .alive()
             .backfill_pending(),
             Case::new(
+                "first try, 34 failures an older bite left, the last an hour ago: crawl",
+                "failed",
+                Some(2 * HOUR),
+                Some(HOUR),
+                true,
+            )
+            .failures(34)
+            .first_try(),
+            Case::new(
+                "34 failures, the last an hour ago, after a start: backed off, a day",
+                "failed",
+                Some(2 * HOUR),
+                Some(HOUR),
+                false,
+            )
+            .failures(34),
+            Case::new(
+                "first try, five failures an older bite left, the last 14 minutes ago: the spacing holds, as it does any state",
+                "failed",
+                Some(2 * HOUR),
+                Some(14 * MIN),
+                false,
+            )
+            .failures(5)
+            .first_try(),
+            Case::new(
+                "first try, five failures, the last 15 minutes ago: crawl",
+                "failed",
+                Some(2 * HOUR),
+                Some(15 * MIN),
+                true,
+            )
+            .failures(5)
+            .first_try(),
+            Case::new(
+                "first try, 34 failures, the last a minute ago: the spacing still holds",
+                "failed",
+                Some(2 * HOUR),
+                Some(MIN),
+                false,
+            )
+            .failures(34)
+            .first_try(),
+            Case::new(
+                "first try, 34 failures under a crawl that completed five minutes ago: the watermark holds",
+                "done",
+                Some(5 * MIN),
+                Some(20 * MIN),
+                false,
+            )
+            .failures(34)
+            .first_try(),
+            Case::new(
+                "first try, 34 failures, no crawl state written: crawl",
+                "failed",
+                None,
+                None,
+                true,
+            )
+            .failures(34)
+            .first_try(),
+            Case::new(
+                "first try, 34 failures, cancelled a minute ago: the cancel's hold, as ever",
+                "cancelled",
+                Some(2 * HOUR),
+                Some(MIN),
+                false,
+            )
+            .failures(34)
+            .first_try(),
+            Case::new(
+                "first try, 34 failures under a block 15 minutes old: probed again, as ever",
+                "blocked",
+                Some(2 * HOUR),
+                Some(15 * MIN),
+                true,
+            )
+            .failures(34)
+            .first_try(),
+            Case::new(
                 "nothing alive, nothing due, nothing staged: none",
                 "done",
                 Some(5 * MIN),
@@ -3259,7 +3387,7 @@ mod tests {
                 backfill_pending: c.backfill_pending,
                 updated_at_ms: c.updated_ago.and_then(stamp),
                 now_ms: NOW,
-                failures: c.failures,
+                failures: failures_for_gating(c.failures, 0, c.first_try),
                 failure_backoff_ms: c.backoff_cap_ms,
                 staged: c.staged,
                 last_spawn_ms: c.started_ago.and_then(stamp),
@@ -3638,6 +3766,119 @@ mod tests {
             reading("done", Some(now - 30 * 60 * SECOND), None),
         ] {
             assert_eq!(crawl_due(&input), crawl_due_at(&input) == Now, "{input:?}");
+        }
+    }
+
+    /// int-02pcn1#ac1: a first try is one no heartbeat records a crawl start
+    /// for: none, one that cannot be read, or one whose `crawl_started_ms`
+    /// is null. On it the crawl state's own counter is left out of the
+    /// count the gates read, and what only the daemon heard of stays in.
+    #[test]
+    fn a_first_try_is_one_no_heartbeat_records_a_start_for() {
+        assert!(first_try(None), "no heartbeat");
+        let mut started = beat(Action::None, json!({}));
+        started.crawl_started_ms = None;
+        assert!(first_try(Some(&started)), "a heartbeat with no start");
+        started.crawl_started_ms = Some(4_000);
+        assert!(!first_try(Some(&started)), "a start is recorded");
+        // A heartbeat that cannot be read counts as none, as
+        // `read_heartbeat` gives it: neither half-written JSON nor a link.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let torn = dir.path().join("indexer-state.json");
+        std::fs::write(&torn, br#"{"last_tick_ms":9,"crawl_started_ms":4"#).expect("torn");
+        assert!(first_try(read_heartbeat(&torn).as_ref()), "torn");
+        let real = dir.path().join("real.json");
+        write_heartbeat_to(&real, &started).expect("a heartbeat");
+        assert!(!first_try(read_heartbeat(&real).as_ref()), "readable");
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).expect("a link");
+        assert!(
+            first_try(read_heartbeat(&link).as_ref()),
+            "a link is not read"
+        );
+
+        // the count the gates read
+        assert_eq!(failures_for_gating(34, 0, true), 0);
+        assert_eq!(
+            failures_for_gating(34, 2, true),
+            2,
+            "silent and installs stay"
+        );
+        assert_eq!(failures_for_gating(34, 0, false), 34);
+        assert_eq!(failures_for_gating(34, 2, false), 36);
+        assert_eq!(failures_for_gating(u64::MAX, 2, false), u64::MAX);
+    }
+
+    /// int-02pcn1#ac1, int-02pcn1#ac2: the gates, the daemon's state and its
+    /// next crawl read the same count. On a first try 34 failures (and 5)
+    /// left by an older bite hold nothing: idle, the crawl due once the
+    /// spacing lets it. After a start the ladder holds as before: backoff,
+    /// 34 failures a day from the last one. A block, a dead crawl waiting
+    /// for Mail and a cancel keep their own rules either way.
+    #[test]
+    fn a_first_try_is_not_held_by_failures_an_older_bite_left() {
+        let now = 100_000_000;
+        let hour = 3_600_000;
+        use CrawlDue::{At, Now};
+        use DaemonState::{Backoff, Blocked, Idle};
+        let gated = |seen: u64, first: bool| {
+            let mut input = reading("failed", Some(now - hour), None);
+            input.failures = failures_for_gating(seen, 0, first);
+            input
+        };
+        for seen in [34, 5] {
+            let first = gated(seen, true);
+            assert_eq!(crawl_due_at(&first), Now, "{seen}");
+            assert!(decide(&first).spawn, "{seen}");
+            assert_eq!(daemon_state(&first, false), Idle, "{seen}");
+            assert_eq!(
+                next_json(&first, now),
+                json!({ "action": "crawl", "at_ms": now, "in_ms": 0, "held_by": null }),
+                "{seen}"
+            );
+            // the spacing still holds a first try
+            let mut fresh = first;
+            fresh.updated_at_ms = Some(now - 60 * SECOND);
+            assert_eq!(
+                crawl_due_at(&fresh),
+                At {
+                    at_ms: now - 60 * SECOND + CRAWL_DUE_MS,
+                    gate: Gate::Spacing
+                },
+                "{seen}"
+            );
+            assert!(!decide(&fresh).spawn, "{seen}");
+        }
+        // after a start: the ladder, as before
+        let after = gated(34, false);
+        assert_eq!(daemon_state(&after, false), Backoff);
+        assert_eq!(
+            crawl_due_at(&after),
+            At {
+                at_ms: now - hour + 24 * hour,
+                gate: Gate::Backoff
+            }
+        );
+        assert!(!decide(&after).spawn);
+        assert_eq!(next_json(&after, now)["held_by"], "backoff");
+        let five = gated(5, false);
+        assert_eq!(daemon_state(&five, false), Backoff, "five is the bound");
+
+        // their own rules, first try or not
+        for first in [true, false] {
+            for (state, want) in [
+                ("blocked", Blocked),
+                ("waiting_mail", Blocked),
+                ("cancelled", Idle),
+            ] {
+                let mut input = reading(state, Some(now - 30 * 60 * SECOND), None);
+                input.failures = failures_for_gating(34, 0, first);
+                assert_eq!(
+                    daemon_state(&input, false),
+                    want,
+                    "{state}, first try {first}"
+                );
+            }
         }
     }
 
