@@ -25,7 +25,7 @@ it can ship.
   answered by Apple Events say `source: "apple_events"`. The agent app that
   runs `bite mcp` needs Full Disk Access for the disk path; without it
   everything keeps working through Apple Events. Message bodies, the index
-  and every write stay on Apple Events for now.
+  and every write stay on Apple Events for now (#127).
 
 ### Fixed
 
