@@ -2513,3 +2513,55 @@ fn a_source_left_out_is_skipped_by_the_crawl_and_never_holds_complete_back() {
         "no --skip-mirrors with nothing left out"
     );
 }
+
+// ── Mail's own database on disk (int-bc6pqk#ac3) ──
+
+/// int-bc6pqk#ac3: what the indexer's worker saw of Mail's database reaches
+/// `bite index status` as `mail_disk`, one of the four tokens. The stand-in
+/// worker records the state `fake-mail-disk` names at its first write, as
+/// the real one does before it talks to Mail, and keeps it to the end of
+/// the pass; the status reads it after the crawl a tick started. A word
+/// outside the four is never passed on, and the Mail disk hint gives way to
+/// every other hint (here, that the indexer is not installed).
+#[test]
+fn index_status_shows_what_the_indexers_worker_saw_of_mails_database() {
+    for token in ["ready", "no_access", "not_found", "unknown_schema"] {
+        let home = Home::new();
+        let _strays = Strays(home.data());
+        std::fs::write(home.data().join("fake-mail-disk"), token).expect("the probe's state");
+        home.seed_done(Duration::from_secs(20 * 60));
+        let beat = tick(&home, "done", "a tick that starts a crawl");
+        assert_eq!(beat["action"], "spawned", "{token}: {beat}");
+        home.wait_for("the crawl to finish", 30, |_| {
+            home.crawl_state()
+                .is_some_and(|state| state["state"] == "done" && state["job_id"] != "seed")
+        });
+        let state = home.crawl_state().expect("the crawl state");
+        assert_eq!(state["mail_disk"], token, "kept to the pass's end: {state}");
+        let status = home.status();
+        assert_eq!(status["mail_disk"], token, "{token}: {status}");
+        assert!(
+            status["hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("`bite daemon install`")),
+            "{token}: the indexer's own hint comes first: {status}"
+        );
+    }
+
+    // No key, or a word outside the four: null, and nothing of it shown.
+    let home = Home::new();
+    home.seed_done(Duration::from_secs(20 * 60));
+    let status = home.status();
+    assert!(
+        status.get("mail_disk").is_some_and(Value::is_null),
+        "{status}"
+    );
+    for other in ["/Users/someone/Library/Mail/V10", "READY", "no_access_now"] {
+        let mut state = home.crawl_state().expect("the seeded state");
+        state["mail_disk"] = json!(other);
+        home.seed_state(&state);
+        let status = home.status();
+        assert!(status["mail_disk"].is_null(), "{other}: {status}");
+        assert!(!status.to_string().contains(other), "{other}: {status}");
+    }
+}

@@ -44,6 +44,10 @@ pub enum Cmd {
         /// Live-probe Mail/Notes/Messages Apple Events (triggers TCC prompts)
         #[arg(long)]
         probe: bool,
+        /// Print the shape of Mail's own database to share: table and column
+        /// names, row counts and timings, no mail
+        #[arg(long, conflicts_with_all = ["fix", "probe"])]
+        mail_disk: bool,
     },
     /// Install/refresh the native helper at its stable path (TCC-friendly)
     InstallHelper {
