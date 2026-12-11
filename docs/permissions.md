@@ -216,6 +216,17 @@ opens the Full Disk Access pane when the indexer's view is `no_access`.
 `bite index status` gives a hint for `no_access` and `unknown_schema` only
 when nothing else needs a person.
 
+### Which program needs the grant for the tools
+
+`mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` read the
+database in the helper that `bite mcp` starts, and macOS credits that file
+access to the app that started the server (Claude, a terminal, an editor),
+not to `bite`. So the disk path serves those three tools only when that
+app has Full Disk Access; the indexer's grant (above) is a separate one.
+Without it nothing breaks: the call is answered the way it was before and
+its reply says `disk_fallback: "no_access"`. Sending, replying, moving,
+marking, deleting, message bodies and attachments are never read from disk.
+
 `bite doctor --mail-disk` runs the probe with `--schema` and prints its
 report to stdout, so a person whose database has a layout bite does not
 know can send its shape: the state, the layout bite recognized (or

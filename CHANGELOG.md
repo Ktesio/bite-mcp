@@ -11,6 +11,22 @@ it can ship.
 
 ## [Unreleased]
 
+### Added
+
+- `mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` now ask
+  Mail's own database first: read-only, in milliseconds, and with the Mail
+  app closed. A served answer has the same fields as before plus
+  `source: "disk"`. When the database cannot be used for that call (no Full
+  Disk Access, no Mail folder, a layout bite does not know, a database that
+  cannot be opened, a query error, account names that cannot be read, a
+  `body` filter, or a helper that died or hung) the call runs exactly as it
+  did and the reply carries `disk_fallback` with the reason, so nothing
+  errors that did not before; `mail_accounts` and `mail_mailboxes_list`
+  answered by Apple Events say `source: "apple_events"`. The agent app that
+  runs `bite mcp` needs Full Disk Access for the disk path; without it
+  everything keeps working through Apple Events. Message bodies, the index
+  and every write stay on Apple Events for now.
+
 ### Fixed
 
 - A fresh indexer's first crawl is no longer held back by a failure count an

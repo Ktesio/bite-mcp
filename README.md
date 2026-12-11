@@ -34,7 +34,7 @@ VS Code, Gemini CLI (whichever it detects).
 |-----|--------|-------|
 | Calendar | EventKit (native) | list, search, get, create, update, delete, availability/free-busy |
 | Reminders | EventKit (native) | lists, search, create (alarms), update/complete, delete |
-| Mail | ScriptingBridge | accounts, mailboxes, search, get, send, reply, forward, move, mark, delete, attachment save |
+| Mail | Mail's own database (read-only, fast, when the agent app has Full Disk Access) and ScriptingBridge | accounts, mailboxes, search (both); get, send, reply, forward, move, mark, delete, attachment save (ScriptingBridge) |
 | Notes | ScriptingBridge | folders, search, get (markdown+HTML), create, update (append), delete |
 | Contacts | Contacts.framework (native) | search, get, create, update, delete, groups |
 | Messages | ScriptingBridge + chat.db | send, recent chats, history |
