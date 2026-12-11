@@ -10,6 +10,7 @@ mod idempotency;
 mod index;
 mod jobs;
 mod login_item;
+mod maildisk;
 mod mcp;
 mod probe;
 mod setup;

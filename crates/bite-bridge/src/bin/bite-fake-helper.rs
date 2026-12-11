@@ -191,6 +191,20 @@ fn main() {
         if sleep_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         }
+        if let Ok(log) = std::env::var("BITE_FAKE_CALLS_LOG") {
+            // Every method the helper is asked, one per line, so a test can
+            // prove which paths a tool took.
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{method}");
+            }
+        }
+        if let Some(reply) = fake_mail_reply(&method, &id) {
+            return Some(reply);
+        }
         let mut responses = responses.lock().unwrap();
         let out = match responses.get_mut(&method) {
             Some(queue) if !queue.is_empty() => {
@@ -210,6 +224,9 @@ fn main() {
                 } else {
                     serde_json::json!({ "id": id, "result": item })
                 }
+            }
+            _ if mail_fixture(&method, false).is_some() && fake_mail_disk_mode().is_some() => {
+                serde_json::json!({ "id": id, "result": mail_fixture(&method, false) })
             }
             _ if echo => {
                 serde_json::json!({ "id": id, "result": { "ok": true, "method": method } })
@@ -240,6 +257,73 @@ fn main() {
             });
         }
     }
+}
+
+/// `BITE_FAKE_MAIL_DISK`: `ready` makes the `mail.disk_*` methods answer
+/// from a small fixture with `source: "disk"`; any other word is the
+/// fallback token they answer with.
+fn fake_mail_disk_mode() -> Option<String> {
+    std::env::var("BITE_FAKE_MAIL_DISK")
+        .ok()
+        .filter(|mode| !mode.is_empty())
+}
+
+/// The fixture a Mail method answers with: the same rows and keys for the
+/// Apple Events method and its disk twin, the disk one adding `source`.
+fn mail_fixture(method: &str, disk: bool) -> Option<Value> {
+    let mut value = match method
+        .strip_prefix("mail.disk_")
+        .map(|m| format!("mail.{m}"))
+    {
+        Some(live) => return mail_fixture(&live, true),
+        None => match method {
+            "mail.accounts" => serde_json::json!({
+                "accounts": [ { "name": "Fake", "email": "fake@example.com" } ]
+            }),
+            "mail.mailboxes" => serde_json::json!({
+                "mailboxes": [ { "name": "INBOX", "account": "Fake", "unread": 2 } ]
+            }),
+            "mail.messages_search" => serde_json::json!({
+                "messages": [ {
+                    "id": "1", "mailbox": "INBOX", "subject": "Hello",
+                    "from": "a@example.com", "date": "2026-01-02T03:04:05Z",
+                    "read": false, "flagged": false
+                } ],
+                "scanned": 1, "truncated": false, "order": "newest_first"
+            }),
+            _ => return None,
+        },
+    };
+    if disk {
+        value["source"] = serde_json::json!("disk");
+    }
+    Some(value)
+}
+
+/// The replies this stand-in gives Mail methods before any scenario:
+/// the disk methods by `BITE_FAKE_MAIL_DISK`, and an error from the Apple
+/// Events ones when `BITE_FAKE_FAIL_APPLE_EVENTS` is set.
+fn fake_mail_reply(method: &str, id: &Value) -> Option<Value> {
+    if method.starts_with("mail.disk_") {
+        let mode = fake_mail_disk_mode()?;
+        let result = if mode == "ready" {
+            mail_fixture(method, false)?
+        } else {
+            serde_json::json!({ "fallback": mode })
+        };
+        return Some(serde_json::json!({ "id": id, "result": result }));
+    }
+    let apple_events = matches!(
+        method,
+        "mail.accounts" | "mail.mailboxes" | "mail.messages_search"
+    );
+    if apple_events && std::env::var("BITE_FAKE_FAIL_APPLE_EVENTS").as_deref() == Ok("1") {
+        return Some(serde_json::json!({
+            "id": id,
+            "error": { "code": "apple_events_used", "message": format!("Apple Events were used: {method}") }
+        }));
+    }
+    None
 }
 
 /// Serializes response printing across handler threads.

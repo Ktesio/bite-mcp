@@ -268,11 +268,11 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
         Cmd::Mail { cmd } => {
             let mut h = BridgeHandle::new();
             match cmd {
-                MailCmd::Accounts => finish(call(&mut h, "mail_accounts", json!({}))?),
+                MailCmd::Accounts => finish(mail_read(&mut h, "mail_accounts", json!({}))?),
                 MailCmd::Mailboxes { account } => {
                     let mut p = Map::new();
                     insert_opt(&mut p, "account", account);
-                    finish(call(&mut h, "mail_mailboxes_list", Value::Object(p))?)
+                    finish(mail_read(&mut h, "mail_mailboxes_list", Value::Object(p))?)
                 }
                 MailCmd::Search {
                     mailbox,
@@ -301,11 +301,7 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     insert_date(&mut p, "until", until)?;
                     insert_opt(&mut p, "limit", limit);
                     insert_opt(&mut p, "max_scan", max_scan);
-                    // fast path: entity index when populated (no helper spawn)
-                    if let Some(Ok(v)) = crate::index::try_search_local(&Value::Object(p.clone())) {
-                        return finish(v);
-                    }
-                    finish(call(&mut h, "mail_messages_search", Value::Object(p))?)
+                    finish(mail_read(&mut h, "mail_messages_search", Value::Object(p))?)
                 }
                 MailCmd::Get {
                     id,
@@ -742,6 +738,34 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
 /// A report as the JSON `finish` prints.
 fn as_json<T: serde::Serialize>(report: T) -> Result<Value, BiteError> {
     serde_json::to_value(report).map_err(|e| cli_error(e.to_string()))
+}
+
+/// One of the three Mail metadata reads: the helper's disk method first
+/// (int-gjwx9v), and on a fallback the existing path (the entity index for a
+/// search, then the live call) with `disk_fallback` added to its reply.
+fn mail_read(handle: &mut BridgeHandle, tool: &str, params: Value) -> Result<Value, BiteError> {
+    let token = match crate::maildisk::ask_handle(handle, tool, &params) {
+        Some(crate::maildisk::Outcome::Served(value)) => return Ok(value),
+        Some(crate::maildisk::Outcome::Fallback(token)) => Some(token),
+        None => None,
+    };
+    // fast path: entity index when populated
+    let indexed = if tool == "mail_messages_search" {
+        match crate::index::try_search_local(&params) {
+            Some(Ok(v)) => Some(v),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let value = match indexed {
+        Some(v) => v,
+        None => call(handle, tool, params)?,
+    };
+    Ok(match token {
+        Some(token) => crate::maildisk::annotate(tool, value, &token),
+        None => value,
+    })
 }
 
 /// Execute a registry tool through the bridge; retries once if the helper died.

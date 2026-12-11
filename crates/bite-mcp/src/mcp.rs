@@ -308,114 +308,141 @@ fn handle_request(state: &ServerState, method: &str, params: &Value) -> Result<V
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args =
                 clamp_messages_limit(name, params.get("arguments").cloned().unwrap_or(json!({})));
-            if name == "mail_messages_search" {
-                // fast path: entity index (milliseconds, exact counts).
-                // When the index has no Mail rows yet, degrade to a SHORT
-                // live attempt — instant "indexing in progress" feedback
-                // instead of hanging the caller for minutes.
-                match crate::index::try_mail_search(&args) {
-                    Some(Ok(value)) => {
-                        return Ok(json!({
-                            "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
-                            "structuredContent": value,
-                            "isError": false,
-                        }));
-                    }
-                    Some(Err(e)) => return Err(err(-32000, e.render())),
-                    None => {
-                        let bridge = state
-                            .handle
-                            .get()
-                            .map_err(|e| err(-32000, bite_core::BiteError::from(e).render()))?;
-                        let short = std::time::Duration::from_secs(degrade_window_secs(
-                            bite_core::config::Config::cached().timeout_secs,
-                        ));
-                        match bite_core::ops::run_with_timeout(&bridge, name, args.clone(), short) {
-                            Ok(value) => {
-                                let mut value = value;
-                                value["source"] = json!("live");
-                                value["index_hint"] = json!("served via live Apple Events (slow) — the entity index is still being built; retry soon for instant results");
-                                return Ok(json!({
-                                    "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
-                                    "structuredContent": value,
-                                    "isError": false,
-                                }));
-                            }
-                            Err(e) if e.code == "timeout" => {
-                                return Ok(json!({
-                                    "content": [ { "type": "text", "text": serde_json::to_string_pretty(&crate::index::not_ready_response("live Apple Events timed out — Mail is busy")).unwrap_or_default() } ],
-                                    "structuredContent": crate::index::not_ready_response("live Apple Events timed out — Mail is busy"),
-                                    "isError": false,
-                                }));
-                            }
-                            Err(e) => {
-                                return Err(err(-32000, bite_core::BiteError::from(e).render()))
-                            }
-                        }
-                    }
-                }
-            }
-            if crate::index::is_live_mail_tool(name) {
-                // instant deferred response while Mail indexing runs — the
-                // agent re-calls with force_live: true if it really wants to
-                // pay the slow live price
-                if let Some(deferred) = crate::index::gate_live_mail(name, &args) {
+            // int-gjwx9v: Mail's metadata reads ask the disk method first,
+            // before the index, the live gate and Apple Events.
+            let mut disk_fallback: Option<String> = None;
+            match crate::maildisk::ask_handle(&state.handle, name, &args) {
+                Some(crate::maildisk::Outcome::Served(value)) => {
                     return Ok(json!({
-                        "content": [ { "type": "text", "text": serde_json::to_string_pretty(&deferred).unwrap_or_default() } ],
-                        "structuredContent": deferred,
+                        "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
+                        "structuredContent": value,
                         "isError": false,
                     }));
                 }
+                Some(crate::maildisk::Outcome::Fallback(token)) => disk_fallback = Some(token),
+                None => {}
             }
-            if crate::index::is_local_tool(name) {
-                let value = crate::index::run_local_unwrapped(name, &args, Some(&state.handle))
-                    .map_err(|e| err(-32000, e.render()))?;
-                if name == "index_wipe" {
-                    // The wipe deleted the ledger file, but THIS server's
-                    // in-memory table still holds every prior record —
-                    // the next keyed send would write them straight back,
-                    // un-purging the wipe. Reset the table so the wipe is
-                    // complete for this server too — but KEEP live
-                    // claims: each request runs on its own thread, so a
-                    // keyed send can be in flight right now; dropping its
-                    // claim would let a concurrent same-key retry
-                    // dispatch a second send. The immediate re-persist
-                    // returns the surviving in-flight pins to the wiped
-                    // file, DISCARDING whatever the file holds: the
-                    // delete raced any persist that re-created it, and
-                    // merging would resurrect the rows the wipe removed.
-                    // (A CLI wipe from another process cannot reach
-                    // this table: PRIVACY.md tells those users to
-                    // restart running servers.)
-                    if let Ok(mut idem) = state.idempotency.lock() {
-                        idem.wipe_settled();
-                        // The discarding variant never reads the disk, so
-                        // every failure here is a genuine write failure.
-                        if let Err(idempotency::PersistError::Write(error)) =
-                            idem.persist_ledger_discarding_disk(&idempotency::ledger_path())
-                        {
-                            let _ = writeln!(
-                                std::io::stderr(),
-                                "bite-mcp: idempotency ledger write failed ({error}); \
-                                 surviving in-flight pins are memory-only until the next write"
-                            );
+            let result = (|| -> Result<Value, RpcError> {
+                if name == "mail_messages_search" {
+                    // fast path: entity index (milliseconds, exact counts).
+                    // When the index has no Mail rows yet, degrade to a SHORT
+                    // live attempt — instant "indexing in progress" feedback
+                    // instead of hanging the caller for minutes.
+                    match crate::index::try_mail_search(&args) {
+                        Some(Ok(value)) => {
+                            return Ok(json!({
+                                "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
+                                "structuredContent": value,
+                                "isError": false,
+                            }));
+                        }
+                        Some(Err(e)) => return Err(err(-32000, e.render())),
+                        None => {
+                            let bridge = state
+                                .handle
+                                .get()
+                                .map_err(|e| err(-32000, bite_core::BiteError::from(e).render()))?;
+                            let short = std::time::Duration::from_secs(degrade_window_secs(
+                                bite_core::config::Config::cached().timeout_secs,
+                            ));
+                            match bite_core::ops::run_with_timeout(
+                                &bridge,
+                                name,
+                                args.clone(),
+                                short,
+                            ) {
+                                Ok(value) => {
+                                    let mut value = value;
+                                    value["source"] = json!("live");
+                                    value["index_hint"] = json!("served via live Apple Events (slow) — the entity index is still being built; retry soon for instant results");
+                                    return Ok(json!({
+                                        "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
+                                        "structuredContent": value,
+                                        "isError": false,
+                                    }));
+                                }
+                                Err(e) if e.code == "timeout" => {
+                                    return Ok(json!({
+                                        "content": [ { "type": "text", "text": serde_json::to_string_pretty(&crate::index::not_ready_response("live Apple Events timed out — Mail is busy")).unwrap_or_default() } ],
+                                        "structuredContent": crate::index::not_ready_response("live Apple Events timed out — Mail is busy"),
+                                        "isError": false,
+                                    }));
+                                }
+                                Err(e) => {
+                                    return Err(err(-32000, bite_core::BiteError::from(e).render()))
+                                }
+                            }
                         }
                     }
                 }
-                return Ok(json!({
+                if crate::index::is_live_mail_tool(name) {
+                    // instant deferred response while Mail indexing runs — the
+                    // agent re-calls with force_live: true if it really wants to
+                    // pay the slow live price
+                    if let Some(deferred) = crate::index::gate_live_mail(name, &args) {
+                        return Ok(json!({
+                            "content": [ { "type": "text", "text": serde_json::to_string_pretty(&deferred).unwrap_or_default() } ],
+                            "structuredContent": deferred,
+                            "isError": false,
+                        }));
+                    }
+                }
+                if crate::index::is_local_tool(name) {
+                    let value = crate::index::run_local_unwrapped(name, &args, Some(&state.handle))
+                        .map_err(|e| err(-32000, e.render()))?;
+                    if name == "index_wipe" {
+                        // The wipe deleted the ledger file, but THIS server's
+                        // in-memory table still holds every prior record —
+                        // the next keyed send would write them straight back,
+                        // un-purging the wipe. Reset the table so the wipe is
+                        // complete for this server too — but KEEP live
+                        // claims: each request runs on its own thread, so a
+                        // keyed send can be in flight right now; dropping its
+                        // claim would let a concurrent same-key retry
+                        // dispatch a second send. The immediate re-persist
+                        // returns the surviving in-flight pins to the wiped
+                        // file, DISCARDING whatever the file holds: the
+                        // delete raced any persist that re-created it, and
+                        // merging would resurrect the rows the wipe removed.
+                        // (A CLI wipe from another process cannot reach
+                        // this table: PRIVACY.md tells those users to
+                        // restart running servers.)
+                        if let Ok(mut idem) = state.idempotency.lock() {
+                            idem.wipe_settled();
+                            // The discarding variant never reads the disk, so
+                            // every failure here is a genuine write failure.
+                            if let Err(idempotency::PersistError::Write(error)) =
+                                idem.persist_ledger_discarding_disk(&idempotency::ledger_path())
+                            {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "bite-mcp: idempotency ledger write failed ({error}); \
+                                 surviving in-flight pins are memory-only until the next write"
+                                );
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
+                        "structuredContent": value,
+                        "isError": false,
+                    }));
+                }
+                let value =
+                    run_tool_idempotent(state, name, args).map_err(|e| err(-32000, e.render()))?;
+                let is_error = is_tool_error(&value);
+                Ok(json!({
                     "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
                     "structuredContent": value,
-                    "isError": false,
-                }));
+                    "isError": is_error,
+                }))
+            })();
+            match disk_fallback {
+                Some(token) => {
+                    result.map(|r| crate::maildisk::annotate_tool_result(name, r, &token))
+                }
+                None => result,
             }
-            let value =
-                run_tool_idempotent(state, name, args).map_err(|e| err(-32000, e.render()))?;
-            let is_error = is_tool_error(&value);
-            Ok(json!({
-                "content": [ { "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() } ],
-                "structuredContent": value,
-                "isError": is_error,
-            }))
         }
         "resources/list" => Ok(json!({
             "resources": resources().iter().map(|r| {
