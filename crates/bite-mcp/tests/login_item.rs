@@ -1649,6 +1649,23 @@ fn mail_disk_worker(home: &Home, said: &str) {
     std::fs::write(data.join("fake-mail-disk"), said).expect("the probe's answer");
 }
 
+/// The clock as the worker stamps `mail_disk_at_ms`, `ago` back.
+fn stamp_ms(ago: Duration) -> u64 {
+    (SystemTime::now() - ago)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_millis() as u64
+}
+
+/// A crawl state whose `mail_disk` the indexer's worker stamped a minute
+/// ago: fresh, so doctor and the status show it.
+fn done_with_mail_disk(token: &str) -> Value {
+    json!({
+        "state": "done", "failures": 0, "mail_disk": token,
+        "mail_disk_at_ms": stamp_ms(Duration::from_secs(60)),
+    })
+}
+
 /// The `mail disk reads` lines of a human report.
 fn mail_disk_lines(out: &Output) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout)
@@ -1671,10 +1688,7 @@ fn doctor_reports_mail_disk_in_two_views_and_exits_0_for_each_state() {
     let home = Home::new();
     for token in ["ready", "no_access", "not_found", "unknown_schema"] {
         mail_disk_worker(&home, token);
-        crawl_state(
-            &home,
-            json!({ "state": "done", "failures": 0, "mail_disk": token }),
-        );
+        crawl_state(&home, done_with_mail_disk(token));
         let out = doctor(&home, &["--json"]);
         let report = ok(&out, &format!("bite doctor --json ({token})"));
         assert_eq!(
@@ -1707,10 +1721,7 @@ fn doctor_reports_mail_disk_in_two_views_and_exits_0_for_each_state() {
 
     // The views differ: one line each, the terminal's saying so.
     mail_disk_worker(&home, "no_access");
-    crawl_state(
-        &home,
-        json!({ "state": "done", "failures": 0, "mail_disk": "ready" }),
-    );
+    crawl_state(&home, done_with_mail_disk("ready"));
     let out = doctor(&home, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", said(&out));
     let lines = mail_disk_lines(&out);
@@ -1779,6 +1790,7 @@ fn doctor_mail_disk_prints_the_schema_report_and_refuses_any_other() {
             "count_ms": 2,
             "layout": "envelope-v1",
             "open_ms": 1,
+            "skipped_names": 0,
             "state": "ready",
             "tables": [
                 { "name": "addresses", "columns": ["ROWID", "address", "comment"], "rows": 3 },
@@ -1804,12 +1816,12 @@ fn doctor_mail_disk_prints_the_schema_report_and_refuses_any_other() {
             r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","tables":[{"name":"messages","columns":["subject"],"rows":1,"sample":"Dinner on Friday"}]}"#,
         ),
         (
-            "a table name with a space",
-            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","tables":[{"name":"Dinner on Friday","columns":[],"rows":1}]}"#,
+            "a table name that is not a string",
+            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","tables":[{"name":["Dinner on Friday"],"columns":[],"rows":1}]}"#,
         ),
         (
-            "a table name with a slash",
-            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","tables":[{"name":"Users/someone","columns":[],"rows":1}]}"#,
+            "an unknown stop",
+            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"unknown_schema","stopped":"Users/someone","tables":[]}"#,
         ),
         (
             "an unknown state",
@@ -1830,6 +1842,30 @@ fn doctor_mail_disk_prints_the_schema_report_and_refuses_any_other() {
             "{what}: {stderr}"
         );
     }
+
+    // A name that may not print as it reads is replaced and counted, and
+    // the report, most needed when the layout is unknown, still prints.
+    mail_disk_worker(
+        &home,
+        r#"{"count_ms":0,"layout":null,"open_ms":1,"skipped_names":1,"state":"unknown_schema","tables":[{"name":"Dinner \"on\" Friday","columns":["ok col","caf\u00e9"],"rows":1}]}"#,
+    );
+    let out = doctor(&home, &["--mail-disk", "--json"]);
+    let report = ok(&out, "bite doctor --mail-disk --json, a name replaced");
+    assert_eq!(
+        report["tables"],
+        json!([{ "name": "<unprintable name>", "columns": ["ok col", "<unprintable name>"], "rows": 1 }])
+    );
+    assert_eq!(report["skipped_names"], 3, "{report}");
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !printed.contains("Dinner") && !printed.contains("caf"),
+        "{printed}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`skipped_names` counts names"),
+        "{}",
+        said(&out)
+    );
     assert!(home.calls().is_empty(), "launchd was asked nothing");
     assert!(opened(&home).is_empty(), "nothing was opened");
 }
@@ -1846,10 +1882,7 @@ fn doctor_fix_opens_full_disk_access_for_the_indexers_mail_disk_and_asks_nothing
     ok(&home.daemon("install"), "bite daemon install");
     let before = home.calls().len();
     mail_disk_worker(&home, "ready");
-    crawl_state(
-        &home,
-        json!({ "state": "done", "failures": 0, "mail_disk": "no_access" }),
-    );
+    crawl_state(&home, done_with_mail_disk("no_access"));
     set_plist_time(&home.plist(), SystemTime::now());
 
     let out = doctor(&home, &["--fix", "--json"]);
@@ -1878,13 +1911,36 @@ fn doctor_fix_opens_full_disk_access_for_the_indexers_mail_disk_and_asks_nothing
 
     // The terminal without it and the indexer with it: nothing opens.
     mail_disk_worker(&home, "no_access");
-    crawl_state(
-        &home,
-        json!({ "state": "done", "failures": 0, "mail_disk": "ready" }),
-    );
+    crawl_state(&home, done_with_mail_disk("ready"));
     set_plist_time(&home.plist(), SystemTime::now());
     let out = doctor(&home, &["--fix", "--json"]);
     ok(&out, "bite doctor --fix --json");
     assert_eq!(opened(&home).len(), 1, "nothing more opened");
     assert_eq!(home.calls()[before..], [] as [String; 0]);
+
+    // The indexer's `no_access` stamped over an hour ago, ahead of the
+    // clock, or not at all: not fresh, so unknown, and nothing opens.
+    for at in [
+        json!(stamp_ms(Duration::from_secs(2 * 3600))),
+        json!(stamp_ms(Duration::ZERO) + 2 * 3600 * 1000),
+        Value::Null,
+    ] {
+        crawl_state(
+            &home,
+            json!({ "state": "done", "failures": 0, "mail_disk": "no_access", "mail_disk_at_ms": at }),
+        );
+        set_plist_time(&home.plist(), SystemTime::now());
+        let out = doctor(&home, &["--fix", "--json"]);
+        let report = ok(&out, "bite doctor --fix --json, a stale token");
+        assert_eq!(
+            report["mail_disk"]["indexer"],
+            Value::Null,
+            "{at}: {report}"
+        );
+        assert_eq!(opened(&home).len(), 1, "{at}: nothing more opened");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("Mail's own database needs"),
+            "{at}"
+        );
+    }
 }

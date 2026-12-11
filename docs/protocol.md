@@ -249,8 +249,9 @@ state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 ms), `backfill_edge_ms` and `backfill_complete` (the backfill cursor, see
 Coverage below), `backfill_skip_count`, `backfill_skip_edge_ms` and
 `backfill_gaps` (the backfill's retry cap, see Coverage below; each absent
-while it has nothing to say), `mail_disk` (what the crawl pass saw of Mail's
-own database on disk, see below), and on a `blocked` write only, `reason`
+while it has nothing to say), `mail_disk` and `mail_disk_at_ms` (what the
+crawl pass saw of Mail's own database on disk and when, see below), and on
+a `blocked` write only, `reason`
 and `probe`. The watermark, the cursor and the retry cap's keys are written
 only by the crawl that moves them;
 every other write (heartbeats, `failed`, `cancelled`, bulk jobs, a crawl
@@ -462,38 +463,76 @@ database on disk when its crawl pass began (dec-bjyev8, dec-7hgssw):
 |-------|---------|
 | `ready` | the database opened read-only and a known layout recognized its tables and columns |
 | `no_access` | the Mail folder, a version folder or the database file was refused (EPERM or EACCES on its own `stat`, listing or read-only `open`): the process has no Full Disk Access |
-| `not_found` | there is no `Library/Mail` under HOME, or no `V<n>/MailData/Envelope Index` in it |
-| `unknown_schema` | the file is there but is not a database SQLite can read, its table list could not be read (a lock, an I/O error or CANTOPEN that did not clear on a second try 200 ms later), or no known layout matches its tables |
+| `not_found` | there is no `Library/Mail` under HOME, no `V<n>/MailData/Envelope Index` in it, or the newest one resolves (through a symlink) to a folder or file outside the resolved `Library/Mail` |
+| `unknown_schema` | the file is there but is not a database SQLite can read, its table list could not be read (a lock, an I/O error or CANTOPEN that did not clear on a second try 200 ms later), no known layout matches its tables, or the probe stopped at its deadline or its table cap (`stopped`, below) |
 
 A crawl pass probes once, at its start, before anything talks to Mail (so
 the key is there while Mail is closed), and its first write records the
-token; every later write of the pass keeps it, and a bulk job or a crawl
-filtered to one mailbox copies the file's untouched, like the cursor. A
-probe that fails never fails the crawl. The key is additive: a state file
-without it was written by a worker that predates it, or by a bulk job
-before any crawl pass; a token outside the four is not carried. The key
-names no path, account or mailbox. No SQLite error is ever `no_access`.
+token and `mail_disk_at_ms`, the epoch ms the probe answered at; every
+later write of the pass keeps both, and a bulk job or a crawl filtered to
+one mailbox copies the file's pair untouched, like the cursor (a token
+with no stamp, from an older worker, is copied without one; a stamp that
+is not a non-negative whole number is dropped). A probe that fails never
+fails the crawl. The keys are additive: a state file without them was
+written by a worker that predates them, or by a bulk job before any crawl
+pass; a token outside the four is not carried, nor its stamp. The keys
+name no path, account or mailbox. No SQLite error is ever `no_access`.
+Readers trust the token only while it is fresh (`MAIL_DISK_FRESH_MS`, one
+hour): a stamp that is missing, older than that, or more than one crawl
+interval ahead of the clock makes the token unknown (null).
+
+The probe is bounded, because the crawl waits for it before its first
+write: 5 s for all of it (locating and checking the file, which run on a
+thread of their own and are given up at the deadline; the open, the
+table list, the columns and, with `--schema`, the counts, which a SQLite
+progress handler interrupts and whose busy wait is cut to the time left),
+and at most 500 tables examined. Either limit reached is `unknown_schema`
+with no layout and `stopped` (`deadline` or `too_many_tables`), and the
+crawl goes on. A file check stalled past the deadline is left on its
+thread, never waited for.
 
 `bite-crawl --mail-disk-probe [--schema]` prints the same probe as one JSON
 object with sorted keys and exits 0 whatever the state. It reads the
 highest-numbered `<HOME>/Library/Mail/V<n>` that holds `MailData/Envelope
-Index` (HOME as the process has it). Keys: `state` (the token), `layout`
-(the name of the layout that recognized the database, null otherwise),
-`open_ms` (finding, opening and reading the table and column names),
-`count_ms` (the row counts, 0 when none were taken), and with `--schema`
-only, `tables`: every table but SQLite's own (`sqlite_*`), sorted by name,
-each `{name, columns, rows}` with its declared columns in order and its
-row count (null when the count could not be taken), an empty list when
-nothing could be read. It never prints a cell value, a path, an account, a
-mailbox or a subject: names and counts only, so a person can share it. The
-database is opened read-only with a busy timeout (`SQLITE_OPEN_READONLY`):
-nothing is created, written or checkpointed beside it, and no statement
-but reads of `sqlite_master`, `pragma_table_info` and `COUNT(*)` runs. A
-WAL database whose `-wal` and `-shm` are gone (Mail closed) says CANTOPEN
-to a read-only connection; it is then opened as `immutable` through a
-`file:` URI, only while Mail is not running (seen through the running
-applications, no Apple Event, so Mail is never launched), since immutable
-is safe only with no writer.
+Index` (HOME as the process has it), resolved through every symlink: the
+version folder must resolve inside the resolved `Library/Mail` and the
+database inside it, or the answer is `not_found`. Keys: `state` (the
+token), `layout` (the name of the layout that recognized the database,
+null otherwise), `open_ms` (finding, opening and reading the table and
+column names), `count_ms` (the row counts, 0 when none were taken),
+`stopped` only when a limit stopped the probe (`deadline` or
+`too_many_tables`), and with `--schema` only, `tables`: every table
+examined but SQLite's own (`sqlite_*`), sorted by name's bytes, each
+`{name, columns, rows}` with its declared columns in order and its row
+count (null when the count could not be taken), an empty list when
+nothing could be read (the first 500 past the cap); and `skipped_names`,
+how many table and column names it left out because they hold a NUL
+(never put into a statement, never printed). Names are kept as SQLite's
+bytes: two that differ only by Unicode normalization are two tables, and
+a layout matches only the exact bytes it names. It never prints a cell
+value, a path, an account, a mailbox or a subject: names and counts only,
+so a person can share it. The database is opened read-only with a busy
+timeout (`SQLITE_OPEN_READONLY`), and no statement but reads of
+`sqlite_master`, `pragma_table_info` and `COUNT(*)` runs. That nothing is
+created, written or checkpointed beside it was observed with the system
+libsqlite3 the worker links (the tests run against it, in rollback and WAL
+modes, beside an open write transaction); a different SQLite library may
+behave differently. A WAL database whose `-wal` and `-shm` are gone (Mail
+closed) says CANTOPEN to a read-only connection; it is then opened as
+`immutable` through a `file:` URI, only while Mail is not running (seen
+through the running applications, no Apple Event, so Mail is never
+launched), since immutable is safe only with no writer. After an
+immutable read the probe looks at Mail again: if Mail started, the read
+is discarded and the database is read once more through the plain
+read-only open, whose answer stands (`unknown_schema` when it cannot read
+it); if the immutable read failed or matched no layout, it is also tried
+once more that way, and with Mail still closed and the plain open unable
+to read, the immutable read stands. The residual limit: Mail is seen
+running or not only before and after the read, through the list of
+running applications, so a Mail that starts and writes and quits inside
+that window, or a writer that is not Mail, is not seen; an immutable read
+then may see a torn file, which at worst is `unknown_schema` or a layout
+read from a file being rewritten.
 
 A layout is data: named required tables, each with required columns
 (case-sensitive). The first layout whose every required table and column
@@ -511,25 +550,34 @@ The token reaches people in three places, as a token and nothing more
 (int-bc6pqk#ac3; [permissions.md](permissions.md#mail-reads-from-disk)):
 
 - `bite index status` carries `mail_disk`: the crawl state's token, the
-  indexer's own access, or null (no state, no key, or a word outside the
-  four, which is never passed on). Its hint comes last, only when nothing
+  indexer's own access, or null (no state, no key, a word outside the
+  four, which is never passed on, or a token that is not fresh: its
+  `mail_disk_at_ms` missing, over an hour old, or more than one crawl
+  interval ahead of the clock). Its hint comes last, only when nothing
   else claims the hint (see the `index_status` shape below).
 - `bite doctor --json` carries `mail_disk: {terminal, indexer}`:
   `terminal` is the probe run as a child of doctor with a 10 s deadline
   (the terminal's access; null when the worker is not installed, cannot
   run, does not finish, or prints anything but this report), `indexer` the
-  crawl state's token as above. `bite doctor` exits 0 whatever either
-  says, and `--fix` opens the Full Disk Access pane (`Privacy_AllFiles`,
-  once beside Messages') when the indexer's view is `no_access`, with no
-  launchd probe: nothing can ask for Full Disk Access.
+  crawl state's token as above, fresh or null. `bite doctor` exits 0
+  whatever either says, and `--fix` opens the Full Disk Access pane
+  (`Privacy_AllFiles`, once beside Messages') when the indexer's fresh
+  view is `no_access`, with no launchd probe: nothing can ask for Full
+  Disk Access.
 - `bite doctor --mail-disk` runs the probe with `--schema` (60 s deadline)
   and prints the report, pretty or with `--json` compact, keys sorted,
-  only after checking it: exactly the keys above, `state` one of the four,
-  `layout` a name of `[A-Za-z0-9_-]{1,64}` or null, the timings
-  non-negative integers, and each of `tables` exactly `{name, columns,
-  rows}` with every table and column name `[A-Za-z0-9_]{1,64}` and `rows`
-  a non-negative integer or null. Anything else prints nothing to stdout,
-  `the probe's output was not the expected shape` to stderr, and exits 1.
+  only after checking it: exactly the keys above (`stopped` and
+  `skipped_names` optional on the way in), `state` one of the four,
+  `layout` a name of `[A-Za-z0-9_-]{1,64}` or null, the timings and
+  `skipped_names` non-negative integers, `stopped` one of its two words,
+  and each of `tables` exactly `{name, columns, rows}` with every name a
+  string and `rows` a non-negative integer or null. Anything else prints
+  nothing to stdout, `the probe's output was not the expected shape` to
+  stderr, and exits 1. A table or column name outside printable ASCII
+  (1 to 128 characters, no `"`, `'`, `` ` ``, backslash or control
+  character, no whitespace but single spaces between words) does not
+  refuse the report: it is printed as `<unprintable name>`, and the
+  printed `skipped_names` (always there) adds those to the worker's own.
 
 ### `index_status` shape
 
@@ -644,7 +692,7 @@ client.
 | `indexer` | always there, one shape. The heartbeat's fields, null until a tick wrote one: `last_tick_ms`, `age_ms`, `action`, `pid`, `version`, `crawl_started_ms`, `silent_failures`, `detail`. Beside them `installed` (a login item is registered), `alive` (the daemon that wrote the heartbeat is a live `bite daemon run`), `by_hand` (it is alive and launchd did not start it), `state` and `next` |
 | `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; the last tick could not do what it decided; or the crawl worker could not be installed, `detail.install` `failed`), or `backoff` (five crawls or more failed in a row). While the worker is being installed (`detail.install` `installing`) the state reads as the gates say, `idle` when a crawl is due: it is a wait, not a block |
 | `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, none may start until a person acts, or the crawl worker is being installed or could not be, which `detail.install` says). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. The watermark holds no crawl while the Mail backfill is pending (`coverage.mail.backfill_complete` false): its windows are walked one crawl after another, held by `spacing`, `own_start` or `backoff` like any other. A `blocked` crawl is probed again by a crawl start held by its reason instead of the interval: 2 minutes after the block for `mail_not_running`, 5 for `needs_permission`, 15 for any other reason or none, from the state's last word (`spacing`) and from the daemon's own start (`own_start`); the backoff and the watermark never hold it, and a probe stamp in `access-granted` at or after the block's last word makes it due now. The rules are the daemon's own, so the status and a tick cannot disagree |
-| `mail_disk` | always there: what the indexer's crawl worker saw of Mail's own database on disk when its last pass began, the crawl state's `mail_disk` token (`ready`, `no_access`, `not_found` or `unknown_schema`; see [crawl-state.json](#crawl-statejson)), or null with no crawl state, no key, or a word outside the four, which is never passed on. It is the indexer's own access, not the terminal's. A token, never a path, account or mailbox. Whatever it says, Mail is read through Apple Events where the disk cannot be, so it is not a problem: it gives a hint only when nothing else does (below) |
+| `mail_disk` | always there: what the indexer's crawl worker saw of Mail's own database on disk when its last pass began, the crawl state's `mail_disk` token (`ready`, `no_access`, `not_found` or `unknown_schema`; see [crawl-state.json](#crawl-statejson)), or null with no crawl state, no key, a word outside the four, which is never passed on, or a token that is not fresh (its `mail_disk_at_ms` missing, older than an hour, or more than one crawl interval ahead of the clock). It is the indexer's own access, not the terminal's. A token, never a path, account or mailbox. Whatever it says, Mail is read through Apple Events where the disk cannot be, so it is not a problem: it gives a hint only when nothing else does (below) |
 | `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); the crawl worker cannot be installed (run `bite install-helper --force` and read its output; the indexer tries again by itself, waiting longer after each failure); a mirror was refused access or could not be read (`bite doctor --fix`); a mirror needs Full Disk Access (Messages), which nothing can ask for (add the `bite` that `bite daemon status` names under `program`, which the crawl worker runs under, in System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens; or leave it out with `bite config set index-exclude messages`); a mirror did not answer in time (`bite doctor --fix`); an app is not running (open it: bite never opens it, and the next pass reads it; or leave it out with `bite config set index-exclude notes`). The two `index-exclude` commands name the sources the hint is about after those the config already leaves out, so running one keeps them; a source that is left out never gives a hint; the crawl state cannot be read (the indexer moves `crawl-state.json` aside by itself once it has stayed unreadable for 15 minutes, then crawls from scratch; if it is still there after that, the data dir is not writable: move it out of the data dir and run `bite index rebuild --full`); config.toml is there and is not valid TOML, so every optional source is left out (`config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and Messages are left out until it is fixed: run bite config get`, no path); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; after every hint a person can act on, the index was rebuilt from scratch after it could not be opened, said until `coverage.complete` is true again (the old one is kept as `index.lance.corrupt-<ms>` in the data dir, by name and no path, safe to delete when it is not needed); the Mail backfill is still catching up (`coverage.mail.reason` `backfill_pending`: the index is catching up on older Mail by itself; if `backfill_edge_ms` has not moved for a day, a mailbox may be skipped every time: `last_errors` says which, and `bite doctor` is the next step; while the retry cap counts at the edge, it adds on how many crawls in a row the oldest window left has ended with a mailbox skipped, and that at 3 it is crossed and recorded as a gap); staged and quarantined batches; last of all, backfill windows were crossed (`coverage.mail.backfill_gaps` above 0: `N windows of older Mail were crossed because a mailbox could not be read while they were crawled: that mail is not indexed; bite index rebuild --full tries them again`, in the singular for one, no mailbox, account or path named; `coverage.complete` stays true with gaps); and only when nothing above claims the hint, what the indexer saw of Mail's database: `mail_disk` `no_access` (`Mail reads can be much faster: add the bite that bite daemon status names under program to System Settings > Privacy & Security > Full Disk Access (bite doctor --fix opens the pane); nothing breaks without it`) or `unknown_schema` (`Mail's database has a layout this bite does not know: bite doctor --mail-disk prints its table and column names and counts (no mail) to share`); `ready`, `not_found` and null give none |
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |

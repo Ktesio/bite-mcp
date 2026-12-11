@@ -226,7 +226,8 @@ final class MailDiskTests: XCTestCase {
             let json = report.json()
             assertNoValueOrPath(json)
             let obj = try object(json)
-            XCTAssertEqual(obj.keys.sorted(), ["count_ms", "layout", "open_ms", "state", "tables"])
+            XCTAssertEqual(obj.keys.sorted(), ["count_ms", "layout", "open_ms", "skipped_names", "state", "tables"])
+            XCTAssertEqual(obj["skipped_names"] as? Int, 0)
             XCTAssertEqual(obj["state"] as? String, "ready")
             XCTAssertEqual(obj["layout"] as? String, "envelope-v1")
             let rows = try XCTUnwrap(obj["tables"] as? [[String: Any]])
@@ -487,8 +488,251 @@ final class MailDiskTests: XCTestCase {
         XCTAssertEqual(MailDisk.version(of: "V9"), 9)
         for name in ["V", "v10", "V10a", "MailData", "V-1", "V١٠"] { XCTAssertNil(MailDisk.version(of: name), name) }
         XCTAssertEqual(MailDisk.uriPath("/a b/Envelope Index?#%"), "/a%20b/Envelope%20Index%3F%23%25")
-        XCTAssertNil(MailDisk.quoted("x", among: ["y"]))
-        XCTAssertEqual(MailDisk.quoted("a\"b", among: ["a\"b"]), "\"a\"\"b\"")
+        XCTAssertNil(MailDisk.quoted(Array("x".utf8), among: [Array("y".utf8)]))
+        XCTAssertEqual(MailDisk.quoted(Array("a\"b".utf8), among: [Array("a\"b".utf8)]), Array("\"a\"\"b\"".utf8))
+        XCTAssertNil(MailDisk.quoted([0x61, 0, 0x62], among: [[0x61, 0, 0x62]]), "a name with a NUL is never quoted")
+    }
+
+    // ── bounded: deadline and table cap (int-bc6pqk#ac4) ──
+
+    /// A database holding `count` tables `t0000`... (one column each) and
+    /// nothing else.
+    private func makeManyTables(_ count: Int) throws {
+        try FileManager.default.createDirectory(at: dataDir(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL().path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        defer { sqlite3_close_v2(db) }
+        exec(db, "BEGIN")
+        for i in 0..<count { exec(db, String(format: "CREATE TABLE t%04d (x INTEGER)", i)) }
+        exec(db, "COMMIT")
+    }
+
+    /// int-bc6pqk#ac4: a database with more tables than the cap is
+    /// `unknown_schema`, stopped `too_many_tables`, with no layout, and with
+    /// the schema the first 500 are listed; never a hang.
+    func testMoreTablesThanTheCapIsUnknownSchemaWithANote() throws {
+        try makeManyTables(MailDisk.tableCap + 20)
+        let plain = probe(schema: false)
+        XCTAssertEqual(plain.state, .unknownSchema)
+        XCTAssertEqual(plain.stopped, .tooManyTables)
+        XCTAssertNil(plain.layout)
+        XCTAssertTrue(plain.json().contains("\"stopped\":\"too_many_tables\""), plain.json())
+
+        // a layout that the first table alone would satisfy still is not
+        // trusted past the cap
+        let narrow = MailDiskLayout(name: "narrow", required: ["t0000": ["x"]])
+        let report = MailDisk.probe(home: home.path, schema: true, layouts: [narrow], mailRunning: { false })
+        XCTAssertEqual(report.state, .unknownSchema)
+        XCTAssertNil(report.layout)
+        XCTAssertEqual(report.stopped, .tooManyTables)
+        XCTAssertEqual(report.tables?.count, MailDisk.tableCap)
+        XCTAssertEqual(report.tables?.first, MailDiskTable(name: "t0000", columns: ["x"], rows: 0))
+
+        // at the cap exactly, it is examined as ever
+        try FileManager.default.removeItem(at: mailRoot)
+        try makeManyTables(MailDisk.tableCap)
+        let atCap = MailDisk.probe(home: home.path, schema: false, layouts: [narrow], mailRunning: { false })
+        XCTAssertEqual(atCap.state, .ready)
+        XCTAssertNil(atCap.stopped)
+    }
+
+    /// int-bc6pqk#ac4: a probe whose clock passes the deadline while it
+    /// reads a database of many tables stops there: `unknown_schema`,
+    /// stopped `deadline`, no layout, and it answers.
+    func testAProbePastItsDeadlineIsUnknownSchema() throws {
+        try makeManyTables(400)
+        let narrow = MailDiskLayout(name: "narrow", required: ["t0000": ["x"]])
+        // every look at the clock moves it one millisecond on
+        let lock = NSLock()
+        var ticks: UInt64 = 0
+        let clock: () -> UInt64 = {
+            lock.lock(); defer { lock.unlock() }
+            ticks += 1_000_000
+            return ticks
+        }
+        for schema in [false, true] {
+            ticks = 0
+            let report = MailDisk.probe(home: home.path, schema: schema, layouts: [narrow], mailRunning: { false },
+                                        deadlineMs: 150, clock: clock)
+            XCTAssertEqual(report.state, .unknownSchema, "schema \(schema)")
+            XCTAssertEqual(report.stopped, .deadline, "schema \(schema)")
+            XCTAssertNil(report.layout)
+            XCTAssertTrue(report.json().contains("\"stopped\":\"deadline\""), report.json())
+        }
+        // the same database, with time to spare, is read whole
+        let spare = MailDisk.probe(home: home.path, schema: false, layouts: [narrow], mailRunning: { false })
+        XCTAssertEqual(spare.state, .ready)
+        XCTAssertNil(spare.stopped)
+    }
+
+    /// int-bc6pqk#ac4: file checks that stall (a file system that does not
+    /// answer) are given up at the deadline: the probe answers
+    /// `unknown_schema`, stopped `deadline`, long before they would end. A
+    /// deadline of nothing answers at once.
+    func testStalledFileChecksAreGivenUpAtTheDeadline() throws {
+        try makeFixture()
+        let began = Date()
+        let report = MailDisk.probe(home: home.path, schema: true, mailRunning: { false }, deadlineMs: 300,
+                                    find: { _ in Thread.sleep(forTimeInterval: 3); return .failure(.notFound) })
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2)
+        XCTAssertEqual(report.state, .unknownSchema)
+        XCTAssertEqual(report.stopped, .deadline)
+        XCTAssertEqual(report.tables, [])
+
+        let none = MailDisk.probe(home: home.path, schema: false, mailRunning: { false }, deadlineMs: 0)
+        XCTAssertEqual(none.state, .unknownSchema)
+        XCTAssertEqual(none.stopped, .deadline)
+        XCTAssertEqual(MailDisk.deadlineMs, 5000)
+        XCTAssertEqual(MailDisk.tableCap, 500)
+    }
+
+    // ── symlinks (int-bc6pqk#ac4) ──
+
+    /// A plain SQLite file outside Mail's folder with the whole layout.
+    private func outsideDatabase() throws -> URL {
+        let elsewhere = scratch.appendingPathComponent("elsewhere/MailData", isDirectory: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let saved = home!
+        home = scratch.appendingPathComponent("other-home", isDirectory: true)
+        defer { home = saved }
+        try makeFixture()
+        let url = elsewhere.appendingPathComponent("Envelope Index")
+        try FileManager.default.moveItem(at: dbURL(), to: url)
+        return url
+    }
+
+    /// int-bc6pqk#ac4: an `Envelope Index` that is a symlink to a database
+    /// outside `<HOME>/Library/Mail`, or a `V10` that is a symlink to a
+    /// folder outside it, is `not_found` and never read; a link that stays
+    /// inside Mail's folder is followed.
+    func testASymlinkOutOfMailsFolderIsRefused() throws {
+        let outside = try outsideDatabase()
+        try FileManager.default.createDirectory(at: dataDir(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: dbURL(), withDestinationURL: outside)
+        XCTAssertEqual(probe(schema: true).state, .notFound)
+        XCTAssertEqual(probe(schema: true).tables, [])
+        guard case .failure(.notFound) = MailDisk.locate(home: home.path) else { return XCTFail("refused") }
+
+        // the version folder itself a link out of Mail's folder
+        try FileManager.default.removeItem(at: mailRoot.appendingPathComponent("V10"))
+        try FileManager.default.createSymbolicLink(at: mailRoot.appendingPathComponent("V10"),
+                                                   withDestinationURL: outside.deletingLastPathComponent()
+                                                       .deletingLastPathComponent())
+        XCTAssertEqual(probe(schema: false).state, .notFound)
+
+        // a link from the database's name to a file beside it is followed
+        try FileManager.default.removeItem(at: mailRoot.appendingPathComponent("V10"))
+        try makeFixture()
+        let real = dataDir().appendingPathComponent("Envelope Index.real")
+        try FileManager.default.moveItem(at: dbURL(), to: real)
+        try FileManager.default.createSymbolicLink(at: dbURL(), withDestinationURL: real)
+        XCTAssertEqual(probe(schema: false).state, .ready)
+        XCTAssertTrue(MailDisk.isInside("/a/b/c", "/a/b"))
+        XCTAssertFalse(MailDisk.isInside("/a/bc", "/a/b"))
+        XCTAssertFalse(MailDisk.isInside("/a/b", "/a/b"))
+    }
+
+    // ── names as bytes (int-bc6pqk#ac2) ──
+
+    /// int-bc6pqk#ac2: two table names that differ only by Unicode
+    /// normalization stay two, in the report and for the recognizer; a
+    /// layout spelled with the other bytes does not match.
+    func testNamesThatDifferOnlyByNormalizationStayTwo() throws {
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+        XCTAssertEqual(composed, decomposed, "Swift sees one name")
+        XCTAssertNotEqual(Array(composed.utf8), Array(decomposed.utf8))
+        try FileManager.default.createDirectory(at: dataDir(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL().path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        exec(db, "CREATE TABLE \"\(composed)\" (x INTEGER); INSERT INTO \"\(composed)\" VALUES (1)")
+        sqlite3_close_v2(db)
+
+        let nfd = MailDiskLayout(name: "nfd", required: [decomposed: ["x"]])
+        let nfc = MailDiskLayout(name: "nfc", required: [composed: ["x"]])
+        XCTAssertEqual(MailDisk.probe(home: home.path, schema: false, layouts: [nfd], mailRunning: { false }).state,
+                       .unknownSchema, "other bytes, another name")
+        XCTAssertEqual(MailDisk.probe(home: home.path, schema: false, layouts: [nfc], mailRunning: { false }).layout,
+                       "nfc")
+
+        XCTAssertEqual(sqlite3_open_v2(dbURL().path, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        exec(db, "CREATE TABLE \"\(decomposed)\" (y INTEGER)")
+        sqlite3_close_v2(db)
+        let report = MailDisk.probe(home: home.path, schema: true, layouts: [nfc], mailRunning: { false })
+        let tables = try XCTUnwrap(report.tables)
+        XCTAssertEqual(tables.count, 2)
+        XCTAssertEqual(Set(tables.map { Array($0.name.utf8) }), [Array(composed.utf8), Array(decomposed.utf8)])
+        XCTAssertEqual(tables.first { Array($0.name.utf8) == Array(composed.utf8) }?.rows, 1)
+        XCTAssertEqual(tables.first { Array($0.name.utf8) == Array(decomposed.utf8) }?.columns, ["y"])
+        XCTAssertEqual(report.state, .ready)
+        XCTAssertEqual(MailDiskRecognizer.recognize(raw: [Array(decomposed.utf8): [Array("x".utf8)]], layouts: [nfc]),
+                       nil)
+    }
+
+    /// int-bc6pqk#ac2: a name holding a NUL is never kept, so never probed
+    /// or printed; the reader counts it as skipped and keeps the rest as
+    /// their bytes. (SQL cannot spell such a table, and this SQLite refuses
+    /// a schema patched to hold one, so the reader is fed it directly.)
+    func testANameHoldingANulIsSkippedAndCounted() throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close_v2(db) }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "SELECT 'nul' || char(0) || 'name' UNION ALL SELECT 'kept' UNION ALL SELECT NULL "
+            + "UNION ALL SELECT char(0) UNION ALL SELECT 'caf\u{E9}'"
+        XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), SQLITE_OK)
+        let read = try XCTUnwrap(MailDisk.names(stmt))
+        XCTAssertEqual(read.skipped, 2)
+        XCTAssertEqual(read.names, [Array("kept".utf8), Array("caf\u{E9}".utf8)])
+
+        // the count reaches the report, with the schema only
+        let report = MailDiskReport(state: .ready, layout: "envelope-v1", tables: [], openMs: 1, countMs: 0,
+                                    skippedNames: 2)
+        XCTAssertEqual(try object(report.json())["skipped_names"] as? Int, 2)
+        let plain = MailDiskReport(state: .ready, layout: "envelope-v1", tables: nil, openMs: 1, countMs: 0,
+                                   skippedNames: 2)
+        XCTAssertNil(try object(plain.json())["skipped_names"], "only with the schema")
+    }
+
+    // ── an immutable read and Mail starting (int-bc6pqk#ac4) ──
+
+    /// A WAL fixture whose -wal and -shm are gone, as Mail leaves it closed.
+    private func closedWalFixture(rename: (table: String, from: String, to: String)? = nil) throws {
+        try makeFixture(journal: "WAL", rename: rename)
+        for side in ["-wal", "-shm"] {
+            try? FileManager.default.removeItem(at: dataDir().appendingPathComponent("Envelope Index" + side))
+        }
+    }
+
+    /// int-bc6pqk#ac4: Mail starting while the immutable read runs voids it:
+    /// the probe reads again through the plain read-only open, and with no
+    /// -shm that open cannot read, so the answer is `unknown_schema`, never
+    /// a layout seen through the immutable read.
+    func testAnImmutableReadIsDiscardedWhenMailStartedDuringIt() throws {
+        try closedWalFixture()
+        var looks = 0
+        let report = MailDisk.probe(home: home.path, schema: true, mailRunning: { looks += 1; return looks > 1 })
+        XCTAssertEqual(report.state, .unknownSchema)
+        XCTAssertNil(report.layout)
+        XCTAssertGreaterThanOrEqual(looks, 2, "Mail looked at again after the read")
+        XCTAssertEqual(try listing(), ["Envelope Index"], "nothing created")
+
+        // Mail closed throughout: the immutable read stands
+        XCTAssertEqual(probe(schema: false, mailRunning: false).state, .ready)
+    }
+
+    /// int-bc6pqk#ac4: an immutable read that finds no known layout is tried
+    /// once more through the plain open after Mail is looked at again; with
+    /// Mail still closed that open cannot read, and the immutable read's
+    /// shape stands, so the person still gets the tables to share.
+    func testAnUnknownLayoutThroughTheImmutableReadIsCheckedAgain() throws {
+        try closedWalFixture(rename: (table: "mailboxes", from: "url", to: "url_string"))
+        var looks = 0
+        let report = MailDisk.probe(home: home.path, schema: true, mailRunning: { looks += 1; return false })
+        XCTAssertEqual(report.state, .unknownSchema)
+        XCTAssertEqual(looks, 2, "once before the immutable open, once after its read")
+        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["ROWID", "url_string"])
+        XCTAssertEqual(try listing(), ["Envelope Index"], "nothing created")
     }
 
     // ── mail_disk in crawl-state.json ──
@@ -571,6 +815,49 @@ final class MailDiskTests: XCTestCase {
         MailCrawler.writeState(jobID: "bulk-1", state: "running", processed: 0, found: 0, window: nil)
         XCTAssertNil(try state()["mail_disk"])
         XCTAssertEqual(MailDiskState.allCases.map(\.rawValue), ["ready", "no_access", "not_found", "unknown_schema"])
+    }
+
+    /// int-bc6pqk#ac3: the pass writes `mail_disk_at_ms`, when its probe
+    /// answered, with the token; every later write and a bulk job keep the
+    /// pair as it is; a file whose token has no stamp (an older worker) is
+    /// copied without one; a stamp that is not a whole non-negative number,
+    /// or one beside a token outside the four, is dropped.
+    func testTheTokenCarriesItsStampAndTheStampIsKeptWithIt() throws {
+        MailDiskLog.shared.begin(probe: { self.report(.ready) }, nowMs: { 1_790_000_000_123 })
+        MailCrawler.writeState(jobID: "crawl-1", state: "running", processed: 0, found: 0, window: nil)
+        XCTAssertEqual(try state()["mail_disk_at_ms"] as? Int64, 1_790_000_000_123)
+        MailCrawler.writeState(jobID: "crawl-1", state: "done", processed: 1, found: 0, window: nil)
+        XCTAssertEqual(try state()["mail_disk"] as? String, "ready")
+        XCTAssertEqual(try state()["mail_disk_at_ms"] as? Int64, 1_790_000_000_123)
+
+        MailDiskLog.shared.reset()
+        MailCrawler.writeState(jobID: "bulk-1", state: "done", processed: 0, found: 0, window: nil)
+        XCTAssertEqual(try state()["mail_disk_at_ms"] as? Int64, 1_790_000_000_123, "a bulk job keeps it")
+
+        // a filtered crawl copies the file's pair, not its own
+        MailDiskLog.shared.begin(probe: { self.report(.noAccess) }, nowMs: { 1_790_000_999_000 })
+        CrawlState.shared.setMailboxFiltered(true)
+        MailCrawler.writeState(jobID: "crawl-2", state: "running", processed: 0, found: 0, window: nil)
+        XCTAssertEqual(try state()["mail_disk"] as? String, "ready")
+        XCTAssertEqual(try state()["mail_disk_at_ms"] as? Int64, 1_790_000_000_123)
+        CrawlState.shared.setMailboxFiltered(false)
+        MailDiskLog.shared.reset()
+
+        try seed(["job_id": "crawl-0", "state": "done", "mail_disk": "no_access"])
+        MailCrawler.writeState(jobID: "bulk-2", state: "done", processed: 0, found: 0, window: nil)
+        XCTAssertEqual(try state()["mail_disk"] as? String, "no_access")
+        XCTAssertNil(try state()["mail_disk_at_ms"], "no stamp is made up")
+
+        for bad: Any in ["1790000000123", -5, 1.5, true] {
+            try seed(["job_id": "crawl-0", "state": "done", "mail_disk": "no_access", "mail_disk_at_ms": bad])
+            MailCrawler.writeState(jobID: "bulk-3", state: "done", processed: 0, found: 0, window: nil)
+            XCTAssertEqual(try state()["mail_disk"] as? String, "no_access", "\(bad)")
+            XCTAssertNil(try state()["mail_disk_at_ms"], "\(bad)")
+        }
+        try seed(["job_id": "crawl-0", "state": "done", "mail_disk": "maybe", "mail_disk_at_ms": 5])
+        MailCrawler.writeState(jobID: "bulk-4", state: "done", processed: 0, found: 0, window: nil)
+        XCTAssertNil(try state()["mail_disk"])
+        XCTAssertNil(try state()["mail_disk_at_ms"])
     }
 
     // ── tripwire (dec-bjyev8, dec-bmva90) ──

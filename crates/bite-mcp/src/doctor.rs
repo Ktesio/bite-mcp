@@ -360,7 +360,7 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
             .flatten()
             .and_then(|out| mail_disk_report(&out, false))
             .and_then(|report| crate::index::mail_disk_token(report.get("state"))),
-        indexer: crate::index::mail_disk_from_state(state.as_ref()),
+        indexer: crate::index::mail_disk_from_state(state.as_ref(), crate::index::now_ms()),
     };
     problems = problems_with_mail_disk(problems, &mail_disk);
 
@@ -808,12 +808,28 @@ fn run_mail_disk_probe(
     }
 }
 
-/// A name in the probe's report: a table's or a column's, as Mail's
-/// database names them. Anything else (a space, a slash, a dot) may be a
-/// value, and is refused.
+/// A name in the probe's report that can be shown: a table's or a column's,
+/// 1 to 128 bytes of printable ASCII with no quote (`"`, `'`, `` ` ``), no
+/// backslash and no control character, and no whitespace but single spaces
+/// between words. Anything else may be a value, or may not print as it
+/// reads, and is shown as `UNPRINTABLE_NAME`.
 fn is_schema_name(name: &str) -> bool {
-    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'"' | b'\'' | b'`' | b'\\'))
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+        && !name.contains("  ")
 }
+
+/// What a name `is_schema_name` refuses is shown as, counted in
+/// `skipped_names`.
+const UNPRINTABLE_NAME: &str = "<unprintable name>";
+
+/// Why the worker's probe stopped short (`stopped`): its deadline, or more
+/// tables than it examines.
+const MAIL_DISK_STOPS: [&str; 2] = ["deadline", "too_many_tables"];
 
 /// A layout's name, as the worker's list of layouts names it
 /// (`envelope-v1`).
@@ -827,23 +843,37 @@ fn is_layout_name(name: &str) -> bool {
 /// The probe's output, checked against the shape dec-sq1dyx gives it and
 /// rebuilt from what was checked, keys sorted: `state` (one of the four
 /// tokens), `layout` (a layout name or null), `open_ms` and `count_ms`
-/// (non-negative integers) and, with `schema` only, `tables`, each
-/// `{name, columns, rows}` with names of `[A-Za-z0-9_]{1,64}` and `rows`
-/// an integer or null. Any other key, anywhere, or any value of another
-/// shape refuses the whole report: what is printed is names and counts,
-/// never a value from the database. Pure.
+/// (non-negative integers), `stopped` when the worker sent one (one of
+/// `MAIL_DISK_STOPS`) and, with `schema` only, `tables`, each
+/// `{name, columns, rows}` with `rows` an integer or null, and
+/// `skipped_names`. A table or column name that `is_schema_name` refuses
+/// does not refuse the report, which is most needed when the layout is
+/// unknown: it is shown as `UNPRINTABLE_NAME` and counted in
+/// `skipped_names`, on top of the names the worker already left out (its
+/// own `skipped_names`, 0 when it sent none). Any other key, anywhere, or
+/// any value of another shape (a name that is not a string included)
+/// refuses the whole report: what is printed is names and counts, never a
+/// value from the database. Pure.
 fn mail_disk_report(bytes: &[u8], schema: bool) -> Option<Value> {
     use serde_json::{Map, Value as V};
 
     let report: V = serde_json::from_slice(bytes).ok()?;
     let report = report.as_object()?;
-    let mut expected = vec!["count_ms", "layout", "open_ms", "state"];
-    if schema {
-        expected.push("tables");
-    }
-    let mut keys: Vec<&str> = report.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    if keys != expected {
+    let required: &[&str] = if schema {
+        &["count_ms", "layout", "open_ms", "state", "tables"]
+    } else {
+        &["count_ms", "layout", "open_ms", "state"]
+    };
+    let optional: &[&str] = if schema {
+        &["skipped_names", "stopped"]
+    } else {
+        &["stopped"]
+    };
+    if !required.iter().all(|key| report.contains_key(*key))
+        || !report
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+    {
         return None;
     }
     let state = crate::index::mail_disk_token(report.get("state"))?;
@@ -854,14 +884,34 @@ fn mail_disk_report(bytes: &[u8], schema: bool) -> Option<Value> {
     };
     let open_ms = report["open_ms"].as_u64()?;
     let count_ms = report["count_ms"].as_u64()?;
+    let stopped = match report.get("stopped") {
+        None => None,
+        Some(word) => Some(
+            *MAIL_DISK_STOPS
+                .iter()
+                .find(|stop| word.as_str() == Some(**stop))?,
+        ),
+    };
     // Inserted in sorted order, so the keys come out sorted whether or not
     // the map keeps insertion order.
     let mut out = Map::new();
     out.insert("count_ms".to_string(), V::from(count_ms));
     out.insert("layout".to_string(), layout);
     out.insert("open_ms".to_string(), V::from(open_ms));
-    out.insert("state".to_string(), V::from(state));
     if schema {
+        let mut skipped = match report.get("skipped_names") {
+            None => 0,
+            Some(count) => count.as_u64()?,
+        };
+        let mut shown = |name: &V| -> Option<V> {
+            let name = name.as_str()?;
+            Some(if is_schema_name(name) {
+                V::from(name)
+            } else {
+                skipped = skipped.saturating_add(1);
+                V::from(UNPRINTABLE_NAME)
+            })
+        };
         let mut tables = Vec::new();
         for table in report["tables"].as_array()? {
             let table = table.as_object()?;
@@ -870,11 +920,10 @@ fn mail_disk_report(bytes: &[u8], schema: bool) -> Option<Value> {
             if keys != ["columns", "name", "rows"] {
                 return None;
             }
-            let name = table["name"].as_str().filter(|name| is_schema_name(name))?;
+            let name = shown(&table["name"])?;
             let mut columns = Vec::new();
             for column in table["columns"].as_array()? {
-                let column = column.as_str().filter(|column| is_schema_name(column))?;
-                columns.push(V::from(column));
+                columns.push(shown(column)?);
             }
             let rows = match &table["rows"] {
                 V::Null => V::Null,
@@ -882,11 +931,21 @@ fn mail_disk_report(bytes: &[u8], schema: bool) -> Option<Value> {
             };
             let mut entry = Map::new();
             entry.insert("columns".to_string(), V::Array(columns));
-            entry.insert("name".to_string(), V::from(name));
+            entry.insert("name".to_string(), name);
             entry.insert("rows".to_string(), rows);
             tables.push(V::Object(entry));
         }
+        out.insert("skipped_names".to_string(), V::from(skipped));
+        out.insert("state".to_string(), V::from(state));
+        if let Some(stopped) = stopped {
+            out.insert("stopped".to_string(), V::from(stopped));
+        }
         out.insert("tables".to_string(), V::Array(tables));
+    } else {
+        out.insert("state".to_string(), V::from(state));
+        if let Some(stopped) = stopped {
+            out.insert("stopped".to_string(), V::from(stopped));
+        }
     }
     Some(V::Object(out))
 }
@@ -950,6 +1009,23 @@ pub fn mail_disk_schema(json_out: bool) -> Result<i32, bite_core::BiteError> {
              grant it in System Settings > Privacy & Security > Full Disk Access and run it again \
              to see the tables"
         );
+    }
+    if report["skipped_names"].as_u64().is_some_and(|n| n > 0) {
+        eprintln!(
+            "note: `skipped_names` counts names that could not be shown as they are: they read \
+             `{UNPRINTABLE_NAME}`, or are left out when they hold a NUL"
+        );
+    }
+    match report["stopped"].as_str() {
+        Some("deadline") => eprintln!(
+            "note: the probe stopped at its deadline, so the report is partial and the state is \
+             unknown_schema"
+        ),
+        Some(_) => eprintln!(
+            "note: the database has more tables than the probe examines, so the report lists the \
+             first of them and the state is unknown_schema"
+        ),
+        None => {}
     }
     Ok(0)
 }
@@ -2999,13 +3075,19 @@ mod tests {
     #[test]
     fn a_probe_report_in_its_shape_is_passed_on() {
         let report = schema_report();
+        let mut expected = report.clone();
+        expected["skipped_names"] = json!(0);
         assert_eq!(
             mail_disk_report(&bytes(&report), true),
-            Some(report.clone())
+            Some(expected.clone()),
+            "a worker that sends no skipped_names skipped none"
         );
+        let mut sent = report.clone();
+        sent["skipped_names"] = json!(0);
+        assert_eq!(mail_disk_report(&bytes(&sent), true), Some(expected));
         let printed = mail_disk_report(&bytes(&report), true).unwrap().to_string();
         assert!(
-            printed.starts_with("{\"count_ms\":3,\"layout\":\"envelope-v1\",\"open_ms\":12,\"state\":\"ready\",\"tables\":[{\"columns\":"),
+            printed.starts_with("{\"count_ms\":3,\"layout\":\"envelope-v1\",\"open_ms\":12,\"skipped_names\":0,\"state\":\"ready\",\"tables\":[{\"columns\":"),
             "keys sorted: {printed}"
         );
         for token in MAIL_DISK_TOKENS {
@@ -3013,7 +3095,93 @@ mod tests {
             assert_eq!(mail_disk_report(&bytes(&plain), false), Some(plain.clone()));
             let mut with = plain.clone();
             with["tables"] = json!([]);
-            assert_eq!(mail_disk_report(&bytes(&with), true), Some(with), "{token}");
+            let mut shown = with.clone();
+            shown["skipped_names"] = json!(0);
+            assert_eq!(
+                mail_disk_report(&bytes(&with), true),
+                Some(shown),
+                "{token}"
+            );
+        }
+        // a probe stopped at a limit says which, in either mode
+        for stop in MAIL_DISK_STOPS {
+            let plain = json!({ "count_ms": 0, "layout": null, "open_ms": 5000,
+                                "state": "unknown_schema", "stopped": stop });
+            assert_eq!(mail_disk_report(&bytes(&plain), false), Some(plain.clone()));
+            let mut with = plain.clone();
+            with["tables"] = json!([]);
+            with["skipped_names"] = json!(0);
+            assert_eq!(mail_disk_report(&bytes(&with), true), Some(with.clone()));
+            assert!(
+                mail_disk_report(&bytes(&with), true)
+                    .unwrap()
+                    .to_string()
+                    .contains(&format!(
+                        "\"state\":\"unknown_schema\",\"stopped\":\"{stop}\",\"tables\""
+                    )),
+                "keys sorted"
+            );
+        }
+    }
+
+    /// int-bc6pqk#ac2: a table or column name that may not print as it
+    /// reads (a quote, a backslash, a control character, a tab or a doubled
+    /// space, non-ASCII, empty, over 128 bytes) does not refuse the report:
+    /// it is shown as `<unprintable name>` and counted in `skipped_names`,
+    /// added to what the worker skipped itself. Printable names, a single
+    /// space or a slash in them included, are shown as they are.
+    #[test]
+    fn an_unprintable_name_is_replaced_and_counted_not_refused() {
+        for name in [
+            "my table",
+            "a/b",
+            "x-y.z:1",
+            "ROWID",
+            "a".repeat(128).as_str(),
+            "~!@#$%^&*()+=[]{}|;,<>?",
+        ] {
+            assert!(is_schema_name(name), "{name}");
+        }
+        for name in [
+            "",
+            " lead",
+            "trail ",
+            "two  spaces",
+            "tab\there",
+            "new\nline",
+            "nul\0name",
+            "say \"hi\"",
+            "it's",
+            "back`tick",
+            "back\\slash",
+            "caf\u{e9}",
+            "\u{7f}",
+            "a".repeat(129).as_str(),
+        ] {
+            assert!(!is_schema_name(name), "{name:?}");
+        }
+
+        let mut report = schema_report();
+        report["skipped_names"] = json!(2);
+        report["tables"][0]["name"] = json!("Dinner on \"Friday\"");
+        report["tables"][1]["columns"][1] = json!("caf\u{e9}");
+        report["tables"][1]["columns"][2] = json!("tab\there");
+        report["tables"][2]["name"] = json!("my table");
+        let shown = mail_disk_report(&bytes(&report), true).expect("a report, not a refusal");
+        assert_eq!(
+            shown["skipped_names"], 5,
+            "2 from the worker and 3 here: {shown}"
+        );
+        assert_eq!(shown["tables"][0]["name"], UNPRINTABLE_NAME);
+        assert_eq!(
+            shown["tables"][1]["columns"],
+            json!(["ROWID", UNPRINTABLE_NAME, UNPRINTABLE_NAME])
+        );
+        assert_eq!(shown["tables"][2]["name"], "my table");
+        assert_eq!(shown["tables"][0]["rows"], 912, "the shape kept");
+        let text = shown.to_string();
+        for leak in ["Dinner", "Friday", "caf", "\\t", "there"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
         }
     }
 
@@ -3046,35 +3214,41 @@ mod tests {
             true,
         );
         refused(
-            "a table name with a space",
-            &|r| r["tables"][0]["name"] = json!("my table"),
-            true,
-        );
-        refused(
-            "a table name with a slash",
-            &|r| r["tables"][0]["name"] = json!("Users/x"),
-            true,
-        );
-        refused(
-            "a column name with a slash",
-            &|r| r["tables"][1]["columns"][1] = json!("/Users/x/Library/Mail"),
-            true,
-        );
-        refused(
             "a column that is not a string",
             &|r| r["tables"][1]["columns"][1] = json!(7),
             true,
         );
         refused(
-            "an empty table name",
-            &|r| r["tables"][0]["name"] = json!(""),
+            "a table name that is not a string",
+            &|r| r["tables"][0]["name"] = json!(["messages"]),
             true,
         );
         refused(
-            "a name over 64 characters",
-            &|r| r["tables"][0]["name"] = json!("a".repeat(65)),
+            "skipped_names that is not a count",
+            &|r| r["skipped_names"] = json!("2"),
             true,
         );
+        refused(
+            "negative skipped_names",
+            &|r| r["skipped_names"] = json!(-1),
+            true,
+        );
+        refused(
+            "skipped_names without --schema",
+            &|r| r["skipped_names"] = json!(0),
+            false,
+        );
+        refused(
+            "an unknown stop",
+            &|r| r["stopped"] = json!("Users/x"),
+            false,
+        );
+        refused(
+            "a stop that is not a word",
+            &|r| r["stopped"] = json!(1),
+            true,
+        );
+        refused("a null stop", &|r| r["stopped"] = Value::Null, true);
         refused("an unknown state", &|r| r["state"] = json!("denied"), true);
         refused("an unknown state", &|r| r["state"] = json!("READY"), false);
         refused(

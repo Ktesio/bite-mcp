@@ -161,7 +161,7 @@ as emitted:
 | `apps[]` | per-app TCC probe: `app`, raw `state`, workable `ok`, optional human `note`; empty when the helper is down — check `helper.ok` before reading meaning into it |
 | `crawler_mail` | crawl-worker Mail probe: `state` (`authorized` \| `no_accounts` \| `denied` \| `failed`) + raw `detail`; `null` when `bite-crawl` isn't installed. It runs as the terminal doctor runs in, never shows a dialog, and says nothing about the indexer's own access: with the indexer registered a denial here is a note and no problem (exit 0), because the crawls run as the indexer and its access shows as `crawl_block` |
 | `crawl_block` | the crawl waits for a person: the crawl state is `blocked` and no crawler is alive (a failure, exit 2). `reason` (`needs_permission` \| `mail_not_running`, another token, or `unknown`), `probe` (the check that failed and its code, e.g. `mail_automation:-1743`, or `null`), `age_ms` (since the worker wrote it, or `null`); tokens only. `null` when nothing is blocked |
-| `mail_disk` | whether Mail's own database can be read on disk ([below](#mail-reads-from-disk)), in two views, each `ready` \| `no_access` \| `not_found` \| `unknown_schema` or `null`: `terminal` (the crawl worker's probe run by doctor, so this terminal's access; `null` when the worker is not installed, could not run, took over 10 s, or printed anything but its report) and `indexer` (the crawl state's `mail_disk`, what the indexer's worker saw at the start of its last pass; `null` with no crawl state or no such token). Tokens only, never a path, account or mailbox. Never a problem (exit 0 whatever it says): Mail is read through Apple Events where the disk cannot be |
+| `mail_disk` | whether Mail's own database can be read on disk ([below](#mail-reads-from-disk)), in two views, each `ready` \| `no_access` \| `not_found` \| `unknown_schema` or `null`: `terminal` (the crawl worker's probe run by doctor, so this terminal's access; `null` when the worker is not installed, could not run, took over 10 s, or printed anything but its report) and `indexer` (the crawl state's `mail_disk`, what the indexer's worker saw at the start of its last pass; `null` with no crawl state, no such token, or a `mail_disk_at_ms` stamp that is missing, over an hour old or ahead of the clock by more than a crawl interval). Tokens only, never a path, account or mailbox. Never a problem (exit 0 whatever it says): Mail is read through Apple Events where the disk cannot be |
 | `indexer` | the indexer as a login item, the object `bite daemon status` prints: `available` (this platform has launchd), `installed` (its plist is registered), `alive`, `by_hand` (the daemon that is alive was run by hand, not started by launchd; `false` with none alive) and the running daemon's `pid` and `version` (both `null` with none alive), `state` (`unavailable` \| `not_installed` \| `starting` \| `running` \| `not_running`), `label`, `plist`, `program` (the absolute path of the `bite` the registered agent runs, read from its plist; `null` with no agent registered or a plist that cannot be read) |
 | `storage` | data-dir usage in raw bytes (scripts do their own units): `index`/`bin`/`batches_*` sizes and counts, scratch-sweep results, `$TMPDIR` litter counts |
 | `dev_target` | `null` for installed copies; build-tree `root` + `target_bytes` when the exe runs out of a cargo `target/` |
@@ -198,9 +198,12 @@ It has two views, because Full Disk Access belongs to a program:
   (`bite-crawl --mail-disk-probe`) as its own child, so it checks the
   terminal doctor runs in, and says so.
 - **the indexer**: the crawl worker records what it saw as `mail_disk` in
-  the crawl state at the start of every pass, before it talks to Mail, so
-  `bite index status` (its `mail_disk` key) and `bite doctor` show the
-  indexer's own access. This is the one that matters for the index; the
+  the crawl state at the start of every pass, before it talks to Mail, with
+  the time it looked (`mail_disk_at_ms`), so `bite index status` (its
+  `mail_disk` key) and `bite doctor` show the indexer's own access. A token
+  stamped over an hour ago, stamped ahead of the clock, or with no stamp
+  is shown as unknown (`null`), and neither the hint nor `--fix` acts on
+  it. This is the one that matters for the index; the
   grant goes to the `bite` that `bite daemon status` names under
   `program`, not to `bite-crawl`.
 
@@ -218,10 +221,14 @@ report to stdout, so a person whose database has a layout bite does not
 know can send its shape: the state, the layout bite recognized (or
 `null`), timings, and every table's name, its column names and its row
 count. It never holds a message, an address, a subject, a path or an
-account: doctor checks the report before printing it (each name made of
-letters, digits and `_`, at most 64; counts as integers; no other key)
-and refuses anything else with `the probe's output was not the expected
-shape` and exit 1. A note on stderr says what it holds and how to send it
+account: doctor checks the report before printing it (counts as
+integers; no other key) and refuses anything else with `the probe's
+output was not the expected shape` and exit 1. A table or column name
+that is not plain printable ASCII (1 to 128 characters, no quote,
+backslash, control character or doubled space) does not refuse it: it
+reads `<unprintable name>`, and `skipped_names` counts those and the names
+the probe left out itself. The probe stops at 5 s or at 500 tables; then
+the state is `unknown_schema` and `stopped` says which. A note on stderr says what it holds and how to send it
 (save it with `bite doctor --mail-disk > mail-disk.json`, look it over,
 and attach it to an issue). It reads as the terminal it runs in, so run
 it from a terminal that has Full Disk Access; from one without, the state

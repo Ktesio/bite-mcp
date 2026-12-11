@@ -52,8 +52,8 @@
 //!
 //! Every mode's first write also records `mail_disk`, as the worker's probe
 //! at the start of a pass does: the state a file `fake-mail-disk` in the
-//! data dir names (`not_found` without one), and every later write keeps
-//! it.
+//! data dir names (`not_found` without one), stamped `mail_disk_at_ms` with
+//! the time of that write, and every later write keeps both.
 //!
 //! Named `bite-crawl`, it also answers the worker's one-shot probes that
 //! `bite doctor` runs, with no crawl behaviour set and nothing written:
@@ -300,6 +300,7 @@ fn fake_mail_disk_probe(schema: bool) -> ! {
         "state": said,
     });
     if schema {
+        report["skipped_names"] = Value::from(0);
         report["tables"] = if ready {
             serde_json::json!([
                 { "name": "addresses", "columns": ["ROWID", "address", "comment"], "rows": 3 },
@@ -407,12 +408,13 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         })
     }
     /// The keys every write carries from the file unless it moves them.
-    const CARRIED: [&str; 5] = [
+    const CARRIED: [&str; 6] = [
         "mail_completed_at",
         "backfill_edge_ms",
         "backfill_complete",
         "mirrors",
         "mail_disk",
+        "mail_disk_at_ms",
     ];
 
     /// The crawl state the file holds, as an object (empty when there is
@@ -566,6 +568,7 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     let mut first = serde_json::json!({ "mirrors": begun });
     if let Some(token) = fake_mail_disk_token(&data) {
         first["mail_disk"] = Value::from(token);
+        first["mail_disk_at_ms"] = Value::from(start_ms);
     }
     write_state(&data, &job, "running", 0, first);
     let failed = |data: &Path| {

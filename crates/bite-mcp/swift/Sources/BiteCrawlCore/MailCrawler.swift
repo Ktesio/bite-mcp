@@ -358,12 +358,20 @@ public enum MailCrawler {
         return (reason, probe)
     }
 
-    /// The `mail_disk` token the state file holds, nil when it holds none or
-    /// one outside the vocabulary (a file edited, or written by another build).
-    static func existingMailDisk() -> MailDiskState? {
+    /// The `mail_disk` token the state file holds and its `mail_disk_at_ms`
+    /// stamp (nil when absent or not a non-negative integer); nil when it
+    /// holds no token or one outside the vocabulary (a file edited, or
+    /// written by another build), and then no stamp is kept either.
+    static func existingMailDisk() -> (state: MailDiskState, atMs: Int64?)? {
         guard let data = try? Data(contentsOf: statePath()),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        return (obj["mail_disk"] as? String).flatMap(MailDiskState.init(rawValue:))
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let state = (obj["mail_disk"] as? String).flatMap(MailDiskState.init(rawValue:)) else { return nil }
+        var at: Int64?
+        if let number = obj["mail_disk_at_ms"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+           let whole = Int64(exactly: number.doubleValue), whole >= 0 {
+            at = whole
+        }
+        return (state, at)
     }
 
     /// `reason` and `probe` (additive keys, dec-39q2g1) are written only
@@ -476,10 +484,12 @@ public enum MailCrawler {
             dict["mirrors"] = mirrors
         }
         // What the crawl pass saw of Mail's database on disk (`mail_disk`,
-        // MailDiskLog): set once at the start of the pass, then kept like
-        // the cursor; a bulk job or a filtered crawl copies the file's.
-        if let disk = (coversAllMail ? MailDiskLog.shared.current() : nil) ?? existingMailDisk() {
-            dict["mail_disk"] = disk.rawValue
+        // MailDiskLog) and when (`mail_disk_at_ms`): set once at the start
+        // of the pass, then kept like the cursor; a bulk job or a filtered
+        // crawl copies the file's pair as it is.
+        if let disk = (coversAllMail ? MailDiskLog.shared.stamped() : nil) ?? existingMailDisk() {
+            dict["mail_disk"] = disk.state.rawValue
+            if let at = disk.atMs { dict["mail_disk_at_ms"] = at }
         }
         var block = (reason: reason, probe: probe)
         if state == "blocked" && reason == nil && probe == nil {
