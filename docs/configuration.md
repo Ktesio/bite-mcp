@@ -148,8 +148,11 @@ A crawl is due when the last completed crawl is 15 minutes old or there
 is none, the crawl state is a whole interval old, the daemon has not
 started a crawl inside that interval, and a failing crawl has waited out
 its backoff: after five consecutive failures the interval doubles with
-each further one, up to `auto_refresh_hours`. That spacing is also the
-whole of a cancel's hold. A tick that starts a crawl waits up to 10 s
+each further one, up to `auto_refresh_hours`. Until a daemon has
+started a crawl on this install, the failures the crawl state carries
+from an older `bite` do not count toward that backoff, so the first
+crawl after an upgrade waits only for the spacing. That spacing is also
+the whole of a cancel's hold. A tick that starts a crawl waits up to 10 s
 for it, so a short crawl is indexed by the same tick; a longer one is
 left running for later ticks.
 
