@@ -93,23 +93,33 @@ final class MailDiskReadTests: XCTestCase {
                 (1, 'imap://\(Self.uuidA)/INBOX', 2),
                 (2, 'imap://\(Self.uuidA)/%5BGmail%5D/Sent%20Mail', 0),
                 (3, 'imap://\(Self.uuidB)/INBOX', 1),
-                (4, 'imap://\(Self.uuidA)/Archive', 0);
+                (4, 'imap://\(Self.uuidA)/Archive', 0),
+                (5, 'imap://\(Self.uuidA)/Projects/INBOX', 0),
+                (6, 'imap://olduser@host.example/INBOX', 0),
+                (7, 'imap://\(Self.uuidA)/Intl', 0);
             INSERT INTO addresses (ROWID, address, comment) VALUES
                 (1, 'alice@example.com', 'Alice Smith'), (2, 'bob@example.com', NULL),
-                (3, 'carol@example.com', 'Carol'), (4, 'dave@example.com', 'Dave D'), (5, 'me@example.com', NULL);
+                (3, 'carol@example.com', 'Carol'), (4, 'dave@example.com', 'Dave D'), (5, 'me@example.com', NULL),
+                (6, 'jm@example.com', 'Jörg Müller'), (7, 'bob2@example.com', 'Bob');
             INSERT INTO subjects (ROWID, subject) VALUES
-                (1, 'Quarterly Report'), (2, 'Lunch 100% off'), (3, 're: quarterly REPORT'), (4, 'Deleted one'),
-                (5, 'Sent thing'), (6, 'Personal note'), (7, 'a_c literal'), (8, 'abc thing'), (9, '1000 reasons');
-            INSERT INTO messages (ROWID, subject, sender, date_sent, date_received, mailbox, read, flagged, deleted) VALUES
-                (1, 1, 1, \(t + 100), \(t + 101), 1, 0, 0, 0),
-                (2, 2, 2, \(t + 200), \(t + 201), 1, 1, 1, 0),
-                (3, 3, 1, \(t + 300), \(t + 301), 1, 0, 1, 0),
-                (4, 4, 1, \(t + 400), \(t + 401), 1, 0, 0, 1),
-                (5, 5, 5, \(t + 250), \(t + 251), 2, 1, 0, 0),
-                (6, 6, 4, \(t + 150), \(t + 151), 3, 0, 0, 0),
-                (7, 7, 3, \(t + 50), \(t + 51), 1, 1, 0, 0),
-                (8, 8, 3, \(t + 60), \(t + 61), 1, 1, 0, 0),
-                (9, 9, 3, \(t + 70), \(t + 71), 1, 1, 0, 0);
+                (1, 'Quarterly Report'), (2, 'Lunch 100% off'), (3, 'quarterly REPORT'), (4, 'Deleted one'),
+                (5, 'Sent thing'), (6, 'Personal note'), (7, 'a_c literal'), (8, 'abc thing'), (9, '1000 reasons'), (10, 'Nested'), (11, 'Orphan'), (12, 'Grüße von Müller'), (13, 'No date'),
+                (14, hex(zeroblob(1500)));
+            INSERT INTO messages (ROWID, subject, subject_prefix, sender, date_sent, date_received, mailbox, read, flagged, deleted) VALUES
+                (1, 1, NULL, 1, \(t + 100), \(t + 101), 1, 0, 0, 0),
+                (2, 2, NULL, 2, \(t + 200), \(t + 201), 1, 1, 1, 0),
+                (3, 3, 'Re: ', 1, \(t + 300), \(t + 301), 1, 0, 1, 0),
+                (4, 4, NULL, 1, \(t + 400), \(t + 401), 1, 0, 0, 1),
+                (5, 5, NULL, 5, \(t + 250), \(t + 251), 2, 1, 0, 0),
+                (6, 6, NULL, 4, \(t + 150), \(t + 151), 3, 0, 0, 0),
+                (7, 7, NULL, 3, \(t + 50), \(t + 51), 1, 1, 0, 0),
+                (8, 8, NULL, 3, \(t + 60), \(t + 61), 1, 1, 0, 0),
+                (9, 9, NULL, 3, \(t + 70), \(t + 71), 1, 1, 0, 0),
+                (10, 10, NULL, 1, \(t + 500), \(t + 501), 5, 0, 0, 0),
+                (11, 11, NULL, 1, \(t + 510), \(t + 511), 6, 0, 0, 0),
+                (12, 12, NULL, 6, \(t + 10), \(t + 11), 7, 1, 0, 0),
+                (13, 13, NULL, 2, 0, 0, 7, 1, 0, 0),
+                (14, 14, NULL, 7, \(t + 20), \(t + 21), 7, 1, 0, 0);
             INSERT INTO recipients (message, address, type, position) VALUES
                 (1, 2, 0, 0), (1, 3, 0, 1), (2, 1, 0, 0), (3, 2, 0, 0), (5, 1, 0, 0), (5, 3, 1, 1);
             """)
@@ -170,10 +180,11 @@ final class MailDiskReadTests: XCTestCase {
             MailDiskMailbox(name: "Sent Mail", account: "Work", unread: 0),
             MailDiskMailbox(name: "INBOX", account: "Personal", unread: 1),
             MailDiskMailbox(name: "Archive", account: "Work", unread: 0),
-        ])
-        XCTAssertEqual(try reader().mailboxes(account: "work").count, 3, "account matches without case")
+            MailDiskMailbox(name: "INBOX", account: "Work", unread: 0),
+            MailDiskMailbox(name: "Intl", account: "Work", unread: 0),
+        ], "the orphan mailbox (no Accounts row) is skipped")
+        XCTAssertEqual(try reader().mailboxes(account: "work").count, 5, "account matches without case")
         XCTAssertEqual(try reader().mailboxes(account: "PERSONAL").map(\.name), ["INBOX"])
-        XCTAssertEqual(try reader().mailboxes(account: "nobody"), [])
     }
 
     // ── ac4: search, every filter positive and negative ──
@@ -182,8 +193,8 @@ final class MailDiskReadTests: XCTestCase {
     func testSearchDefaultsToInboxNewestFirstWithExactCount() throws {
         try makeFixture()
         let r = try reader().search(MailDiskSearchQuery())
-        XCTAssertEqual(r.messages.map(\.id), ["3", "2", "6", "1", "9", "8", "7"], "deleted row 4 is left out")
-        XCTAssertEqual(r.count, 7)
+        XCTAssertEqual(r.messages.map(\.id), ["3", "2", "1", "9", "8", "7"], "one INBOX (the first), deleted row 4 and the nested INBOX left out")
+        XCTAssertEqual(r.count, 6)
     }
 
     // int-gjwx9v#ac4
@@ -199,14 +210,16 @@ final class MailDiskReadTests: XCTestCase {
         XCTAssertEqual(two.from, "bob@example.com", "no display name: the address")
         XCTAssertEqual(two.read, true)
         XCTAssertEqual(two.flagged, true)
-        XCTAssertEqual(try XCTUnwrap(r.messages.first { $0.id == "6" }).to, [], "no recipients: none")
+        try makeAccounts()
+        let personal = try reader().search(MailDiskSearchQuery(account: "personal"))
+        XCTAssertEqual(try XCTUnwrap(personal.messages.first).to, [], "no recipients: none")
     }
 
     // int-gjwx9v#ac4
     func testMailboxFilterMatchesTheLastDecodedComponentWithoutCase() throws {
         try makeFixture()
         XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "sent mail")), ["5"])
-        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "inbox")).count, 7)
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "inbox")).count, 6)
         XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Archive")), [])
         XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "[Gmail]")), [], "a parent component is not the name")
         XCTAssertEqual(try reader().search(MailDiskSearchQuery(mailbox: "Missing")).count, 0)
@@ -217,8 +230,9 @@ final class MailDiskReadTests: XCTestCase {
     func testAccountFilter() throws {
         try makeFixture(); try makeAccounts()
         XCTAssertEqual(try ids(MailDiskSearchQuery(account: "WORK")), ["3", "2", "1", "9", "8", "7"])
-        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "personal")), ["6"])
-        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "other")), [])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "personal")), ["6"], "a named account scopes to it")
+        // the account asked for may be the one that does not resolve (the orphan's INBOX)
+        XCTAssertEqual(failure { try reader().search(MailDiskSearchQuery(account: "other")) }, .accountNamesUnavailable)
         XCTAssertEqual(try reader().search(MailDiskSearchQuery(account: "work")).count, 6)
     }
 
@@ -265,16 +279,16 @@ final class MailDiskReadTests: XCTestCase {
         try makeFixture()
         XCTAssertEqual(try ids(MailDiskSearchQuery(subject: "'; DROP TABLE messages; --")), [])
         XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "INBOX'; DROP TABLE messages; --")), [])
-        XCTAssertEqual(try ids(MailDiskSearchQuery()).count, 7, "the table is still there")
+        XCTAssertEqual(try ids(MailDiskSearchQuery()).count, 6, "the table is still there")
     }
 
     // int-gjwx9v#ac4
     func testUnreadAndFlaggedFilters() throws {
         try makeFixture()
-        XCTAssertEqual(try ids(MailDiskSearchQuery(unread: true)), ["3", "6", "1"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(unread: true)), ["3", "1"])
         XCTAssertEqual(try ids(MailDiskSearchQuery(unread: false)), ["2", "9", "8", "7"])
         XCTAssertEqual(try ids(MailDiskSearchQuery(flagged: true)), ["3", "2"])
-        XCTAssertEqual(try ids(MailDiskSearchQuery(flagged: false)), ["6", "1", "9", "8", "7"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(flagged: false)), ["1", "9", "8", "7"])
         XCTAssertEqual(try ids(MailDiskSearchQuery(from: "alice", unread: true, flagged: true)), ["3"])
     }
 
@@ -283,9 +297,9 @@ final class MailDiskReadTests: XCTestCase {
         try makeFixture()
         let t = Self.t0
         func d(_ s: Int64) -> Date { Date(timeIntervalSince1970: TimeInterval(t + s)) }
-        XCTAssertEqual(try ids(MailDiskSearchQuery(since: d(150))), ["3", "2", "6"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(since: d(150))), ["3", "2"])
         XCTAssertEqual(try ids(MailDiskSearchQuery(until: d(100))), ["1", "9", "8", "7"])
-        XCTAssertEqual(try ids(MailDiskSearchQuery(since: d(60), until: d(150))), ["6", "1", "9", "8"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(since: d(60), until: d(150))), ["1", "9", "8"])
         XCTAssertEqual(try ids(MailDiskSearchQuery(since: d(1000))), [])
         XCTAssertEqual(try ids(MailDiskSearchQuery(until: d(0))), [])
     }
@@ -295,15 +309,15 @@ final class MailDiskReadTests: XCTestCase {
         try makeFixture()
         let page = try reader().search(MailDiskSearchQuery(limit: 2))
         XCTAssertEqual(page.messages.map(\.id), ["3", "2"])
-        XCTAssertEqual(page.count, 7, "the total is the whole match, not the page")
+        XCTAssertEqual(page.count, 6, "the total is the whole match, not the page")
         let next = try reader().search(MailDiskSearchQuery(limit: 2, skip: 2))
-        XCTAssertEqual(next.messages.map(\.id), ["6", "1"])
-        XCTAssertEqual(next.count, 7)
+        XCTAssertEqual(next.messages.map(\.id), ["1", "9"])
+        XCTAssertEqual(next.count, 6)
         let cheap = try reader().search(MailDiskSearchQuery(limit: 2, skip: 2, skipCount: true))
-        XCTAssertEqual(cheap.messages.map(\.id), ["6", "1"])
+        XCTAssertEqual(cheap.messages.map(\.id), ["1", "9"])
         XCTAssertNil(cheap.count, "skipCount leaves the total out")
         XCTAssertEqual(try reader().search(MailDiskSearchQuery(limit: 0)).messages, [])
-        XCTAssertEqual(try reader().search(MailDiskSearchQuery()).messages.count, 7, "the default limit is 20")
+        XCTAssertEqual(try reader().search(MailDiskSearchQuery()).messages.count, 6, "the default limit is 20")
         XCTAssertEqual(try reader().search(MailDiskSearchQuery(limit: 3, skip: 100)).messages, [])
     }
 
@@ -346,13 +360,16 @@ final class MailDiskReadTests: XCTestCase {
         XCTAssertEqual(failure { try reader().accounts() }, .accountNamesUnavailable)
         XCTAssertEqual(failure { try reader().mailboxes() }, .accountNamesUnavailable)
         XCTAssertEqual(failure { try reader().search(MailDiskSearchQuery(account: "Work")) }, .accountNamesUnavailable)
-        XCTAssertEqual(try ids(MailDiskSearchQuery()).count, 7, "an unfiltered search needs no names")
-        // a database with no row for one of the UUIDs
+        XCTAssertEqual(try ids(MailDiskSearchQuery()).count, 6, "an unfiltered search needs no names")
+        // a database with a row for one account only: what resolves is listed, the rest skipped
         try makeAccounts(rows: [(Self.uuidA, "Work", "work@example.com")])
-        XCTAssertEqual(failure { try reader().accounts() }, .accountNamesUnavailable)
-        XCTAssertEqual(failure { try reader().search(MailDiskSearchQuery(account: "Work")) }, .accountNamesUnavailable)
-        // a database of another shape
+        XCTAssertEqual(try reader().accounts(), [MailDiskAccount(name: "Work", email: "work@example.com")])
+        XCTAssertEqual(try reader().mailboxes(account: "Work").count, 5)
+        XCTAssertEqual(failure { try reader().mailboxes(account: "Personal") }, .accountNamesUnavailable)
+        XCTAssertEqual(failure { try reader().search(MailDiskSearchQuery(account: "Personal")) }, .accountNamesUnavailable)
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "Work")).count, 6)
         try FileManager.default.removeItem(at: Self.accountsURL(home))
+        // a database of another shape
         try makeAccounts(table: "ZOTHER")
         XCTAssertEqual(failure { try reader().accounts() }, .accountNamesUnavailable)
     }
@@ -488,6 +505,7 @@ final class MailDiskReadTests: XCTestCase {
                     let scanned = one.lines.filter { $0.hasPrefix("SCAN m") || $0.hasPrefix("SCAN messages") }
                     XCTAssertEqual(scanned, [], "\(label) \(kind): \(one.lines)")
                     XCTAssertEqual(one.fullScanSteps, 0, "\(label) \(kind): a full-scan step was taken")
+                    XCTAssertFalse(one.lines.contains { $0.contains("TEMP B-TREE") }, "\(label) \(kind) sorts: \(one.lines)")
                     XCTAssertTrue(one.lines.contains { $0.contains("m USING") && $0.contains("INDEX") }, "\(label) \(kind): \(one.lines)")
                     // INBOX holds 5,000 of the 100,000 rows; a scan of the table is 100,000+
                     XCTAssertLessThan(one.vmSteps, 100_000, "\(label) \(kind) examined too much: \(one.vmSteps)")
@@ -512,6 +530,139 @@ final class MailDiskReadTests: XCTestCase {
         let ranged = try r.search(MailDiskSearchQuery(since: Date(timeIntervalSince1970: TimeInterval(1_600_000_000 + 60 * 99_000))))
         XCTAssertEqual(ranged.count, 51, "i in 99000...100000 with i % 20 == 0")
         XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+    }
+
+    // ── follow-up fixes ──
+
+    // int-gjwx9v#ac4
+    func testTheSubjectComesBackWithItsPrefixAndIsMatchedWithIt() throws {
+        try makeFixture()
+        let r = try reader().search(MailDiskSearchQuery(subject: "re: quarterly"))
+        XCTAssertEqual(r.messages.map(\.subject), ["Re: quarterly REPORT"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(subject: "RE: QUARTERLY REPORT")), ["3"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(subject: "quarterly report")), ["3", "1"], "the bare subject still matches")
+    }
+
+    // int-gjwx9v#ac4
+    func testTheDefaultMailboxIsOneTopLevelInboxNotAUnionOfAccounts() throws {
+        try makeFixture(); try makeAccounts()
+        // decision: one mailbox, the first match in account order (as findMailbox), not a union
+        // of every account's INBOX: the same as the Apple Events path, and a sort-free plan.
+        let found = try ids(MailDiskSearchQuery())
+        XCTAssertFalse(found.contains("6"), "the second account's INBOX is not merged in")
+        XCTAssertFalse(found.contains("10"), "a nested folder named INBOX is not the default")
+        XCTAssertFalse(found.contains("11"), "nor an orphan's")
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "INBOX", account: "Personal")), ["6"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "Work")), found)
+    }
+
+    // int-gjwx9v#ac4
+    func testAnOrphanMailboxDoesNotFailAccountsMailboxesOrSearch() throws {
+        try makeFixture(); try makeAccounts()
+        XCTAssertEqual(try reader().accounts().map(\.name), ["Personal", "Work"])
+        XCTAssertFalse(try reader().mailboxes().isEmpty)
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "Personal")), ["6"])
+        XCTAssertEqual(try reader().mailboxes(account: "personal").count, 1)
+    }
+
+    // int-gjwx9v#ac4
+    func testTheAccountsDatabaseIsNotFollowedThroughALinkOrOpenedImmutable() throws {
+        try makeFixture()
+        let real = home.appendingPathComponent("elsewhere/Accounts4.sqlite")
+        try FileManager.default.createDirectory(at: real.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeAccounts()
+        try FileManager.default.moveItem(at: Self.accountsURL(home), to: real)
+        try FileManager.default.createSymbolicLink(at: Self.accountsURL(home), withDestinationURL: real)
+        XCTAssertEqual(failure { try reader().accounts() }, .accountNamesUnavailable, "a symlinked file is refused")
+        try FileManager.default.removeItem(at: Self.accountsURL(home))
+        // a closed WAL database: the plain open cannot read it, and immutable is not allowed
+        let accounts = Self.accountsURL(home)
+        try FileManager.default.moveItem(at: real, to: accounts)
+        let db = openRW(accounts)
+        Self.exec(db, "PRAGMA journal_mode=WAL"); Self.exec(db, "PRAGMA wal_checkpoint(TRUNCATE)")
+        sqlite3_close_v2(db)
+        for side in ["-wal", "-shm"] { try? FileManager.default.removeItem(atPath: accounts.path + side) }
+        XCTAssertEqual(failure { try reader().accounts() }, .accountNamesUnavailable)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: accounts.deletingLastPathComponent().path),
+                       ["Accounts4.sqlite"], "nothing created")
+    }
+
+    // int-gjwx9v#ac4
+    func testOnlyTheNeededAccountsAreLookedUp() throws {
+        try makeFixture()
+        var rows = [(Self.uuidA, "Work", "work@example.com"), (Self.uuidB, "Personal", "me@example.org")]
+        for i in 0..<300 { rows.append(("00000000-0000-4000-8000-\(String(format: "%012d", i))", "Other \(i)", "o\(i)@example.net")) }
+        try makeAccounts(rows: rows)
+        XCTAssertEqual(try reader().accounts().map(\.name), ["Personal", "Work"])
+    }
+
+    // int-gjwx9v#ac4
+    func testACallReadsOneSnapshotWhileMailWrites() throws {
+        let url = try makeFixture(journal: "WAL")
+        let writer = openRW(url)
+        defer { sqlite3_close_v2(writer) }
+        let r = reader()
+        let counts = try r.withEnvelope { db, budget -> (Int, Int32) in
+            let open = sqlite3_get_autocommit(db)
+            _ = try r.mailboxRows(db)  // the snapshot is taken here
+            Self.exec(writer, "INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted) VALUES (100, 1, 1, \(Self.t0 + 900), 1, 0, 0, 0)")
+            let page = try r.runSearch(db, budget, MailDiskSearchQuery())
+            return (page.count ?? -1, open)
+        }
+        XCTAssertEqual(counts.1, 0, "a read transaction is open inside the call")
+        XCTAssertEqual(counts.0, 6, "a row committed during the call is not in its count")
+        XCTAssertEqual(try r.search(MailDiskSearchQuery()).count, 7)
+    }
+
+    // int-gjwx9v#ac4
+    func testDatesRoundTowardTheInsideAndNeverTrap() throws {
+        try makeFixture()
+        let t = Double(Self.t0)
+        XCTAssertEqual(try ids(MailDiskSearchQuery(since: Date(timeIntervalSince1970: t + 100.5))), ["3", "2"], "since is ceiled")
+        XCTAssertEqual(try ids(MailDiskSearchQuery(until: Date(timeIntervalSince1970: t + 100.9))), ["1", "9", "8", "7"], "until is floored")
+        XCTAssertEqual(try ids(MailDiskSearchQuery(since: Date(timeIntervalSince1970: .infinity))), [])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(until: Date(timeIntervalSince1970: .infinity))).count, 6)
+        XCTAssertEqual(try ids(MailDiskSearchQuery(since: Date(timeIntervalSince1970: -.infinity))).count, 6)
+        _ = try ids(MailDiskSearchQuery(since: Date(timeIntervalSince1970: .nan), until: Date(timeIntervalSince1970: .nan)))
+        XCTAssertEqual(MailDiskReader.seconds(Date(timeIntervalSince1970: 1e300), up: true), 1_000_000_000_000)
+    }
+
+    // int-gjwx9v#ac4
+    func testAMessageWithNoDateHasNoneAndPassesNoRange() throws {
+        try makeFixture()
+        let all = try reader().search(MailDiskSearchQuery(mailbox: "Intl"))
+        XCTAssertEqual(all.messages.map(\.id), ["14", "12", "13"])
+        XCTAssertNil(all.messages.first { $0.id == "13" }?.date)
+        let old = Date(timeIntervalSince1970: -1e9)
+        XCTAssertFalse(try reader().search(MailDiskSearchQuery(mailbox: "Intl", since: old)).messages.map(\.id).contains("13"))
+        XCTAssertFalse(try reader().search(MailDiskSearchQuery(mailbox: "Intl", until: Date())).messages.map(\.id).contains("13"))
+    }
+
+    // int-gjwx9v#ac4
+    func testNonAsciiFiltersIgnoreCaseAndFromMatchesTheDisplayForm() throws {
+        try makeFixture()
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", subject: "müller")), ["12"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", subject: "MÜLLER")), ["12"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", subject: "GRÜSSE")), [], "no transliteration")
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", from: "JÖRG MÜLLER <jm@")), ["12"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", from: "jörg müller")), ["12"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", from: "bob <bob2@")), ["14"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", from: "BOB <BOB2@")), ["14"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(from: "bob <bob@")), [], "an address with no name has no angle form")
+        XCTAssertEqual(try ids(MailDiskSearchQuery(mailbox: "Intl", to: "ÄÖ")), [])
+    }
+
+    // int-gjwx9v#ac4
+    func testAHugeSubjectAndSenderAreCapped() throws {
+        try makeFixture()
+        let m = try XCTUnwrap(try reader().search(MailDiskSearchQuery(mailbox: "Intl")).messages.first { $0.id == "14" })
+        XCTAssertEqual(m.subject.count, MailDiskReader.maxText)
+        XCTAssertEqual(MailDiskReader.maxText, 2000)
+        let db = openRW(Self.dbURL(home))
+        Self.exec(db, "UPDATE addresses SET comment = hex(zeroblob(2500)) WHERE ROWID = 7")
+        sqlite3_close_v2(db)
+        let again = try XCTUnwrap(try reader().search(MailDiskSearchQuery(mailbox: "Intl")).messages.first { $0.id == "14" })
+        XCTAssertEqual(again.from.count, 2000)
     }
 
     // ── ac5: nothing is written ──
@@ -557,11 +708,11 @@ final class MailDiskReadTests: XCTestCase {
         let started = Date()
         let r = try reader().search(MailDiskSearchQuery())
         XCTAssertLessThan(Date().timeIntervalSince(started), 1.0, "no wait on the writer's lock")
-        XCTAssertEqual(r.count, 7, "only what is committed")
+        XCTAssertEqual(r.count, 6, "only what is committed")
         XCTAssertEqual(try reader().accounts().count, 2)
         // and the writer is not held up by the reader
         Self.exec(writer, "COMMIT")
-        XCTAssertEqual(try reader().search(MailDiskSearchQuery()).count, 8)
+        XCTAssertEqual(try reader().search(MailDiskSearchQuery()).count, 7)
         XCTAssertFalse(try listing().contains { $0.hasSuffix("-journal") })
     }
 
@@ -575,10 +726,10 @@ final class MailDiskReadTests: XCTestCase {
         let names = try listing()
         XCTAssertTrue(names.contains { $0.hasSuffix("-wal") }, "precondition: the writer's own files")
         let r = try reader().search(MailDiskSearchQuery())
-        XCTAssertEqual(r.count, 7)
+        XCTAssertEqual(r.count, 6)
         XCTAssertEqual(try listing(), names, "no file created or removed by the read")
         Self.exec(writer, "COMMIT")
-        XCTAssertEqual(try reader().search(MailDiskSearchQuery()).count, 8)
+        XCTAssertEqual(try reader().search(MailDiskSearchQuery()).count, 7)
     }
 
     // int-gjwx9v#ac5
@@ -593,7 +744,7 @@ final class MailDiskReadTests: XCTestCase {
         let names = try listing()
         XCTAssertEqual(names, ["Envelope Index"], "precondition: Mail closed, no -wal or -shm")
         let before = try Data(contentsOf: Self.dbURL(home))
-        XCTAssertEqual(try reader(mailRunning: false).search(MailDiskSearchQuery()).count, 7)
+        XCTAssertEqual(try reader(mailRunning: false).search(MailDiskSearchQuery()).count, 6)
         XCTAssertEqual(try listing(), names, "the immutable open creates nothing")
         XCTAssertEqual(try Data(contentsOf: Self.dbURL(home)), before)
         XCTAssertEqual(failure { try reader(mailRunning: true).search(MailDiskSearchQuery()) }, .openFailed,

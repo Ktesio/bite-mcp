@@ -76,11 +76,14 @@ public struct MailDiskMessage: Equatable {
     /// messages.ROWID.
     public let id: String
     public let mailbox: String
+    /// The prefix and the subject together ("Re: Invoice"), at most
+    /// `MailDiskReader.maxText` characters.
     public let subject: String
-    /// "Name <address>" when a display name exists, else the address.
+    /// "Name <address>" when a display name exists, else the address; at
+    /// most `MailDiskReader.maxText` characters.
     public let from: String
-    /// messages.date_sent, read as unix seconds.
-    public let date: Date
+    /// messages.date_sent, read as unix seconds; nil when it is NULL or 0.
+    public let date: Date?
     public let read: Bool
     public let flagged: Bool
     /// To-recipient addresses; empty when none.
@@ -137,9 +140,13 @@ public struct MailDiskReader {
 
     /// The most messages one search returns.
     public static let maxLimit = 1000
+    /// The most characters of a returned subject or sender.
+    public static let maxText = 2000
 
     // ── public API ──
 
+    /// The accounts whose names the Accounts database holds; a mailbox of an
+    /// account it does not know (an orphan, a `local://` store) is skipped.
     public func accounts() throws -> [MailDiskAccount] {
         try withEnvelope { db, budget in
             let boxes = try mailboxRows(db)
@@ -149,16 +156,22 @@ public struct MailDiskReader {
         }
     }
 
+    /// Mailboxes of the accounts that resolve. With `account`, only that
+    /// account's; if none matches while some mailbox belongs to an account
+    /// that does not resolve, the answer is `accountNamesUnavailable` (the
+    /// account asked for may be that one), never an empty list.
     public func mailboxes(account: String? = nil) throws -> [MailDiskMailbox] {
         try withEnvelope { db, budget in
             let boxes = try mailboxRows(db)
             let names = try accountNames(Set(boxes.map { $0.account }), budget: budget)
             var out: [MailDiskMailbox] = []
+            var unresolved = false
             for box in boxes {
-                guard let acct = names[box.account]?.name else { throw MailDiskReadError.accountNamesUnavailable }
+                guard let acct = names[box.account]?.name else { unresolved = true; continue }
                 if let account, acct.caseInsensitiveCompare(account) != .orderedSame { continue }
                 out.append(MailDiskMailbox(name: box.name, account: acct, unread: box.unread))
             }
+            if account != nil, out.isEmpty, unresolved { throw MailDiskReadError.accountNamesUnavailable }
             return out
         }
     }
@@ -199,7 +212,18 @@ public struct MailDiskReader {
                 if opened.immutable { immutableAllowed = false; continue }
                 throw MailDiskReadError.unknownSchema
             }
-            let result = try body(opened.db, budget)
+            Self.registerFold(opened.db)
+            // one read transaction: the lookups, the page, the recipients
+            // and the count of a call see one snapshot while Mail writes
+            // (BEGIN only reads; the immutable open has no writer to race)
+            let snapshot = !opened.immutable
+            if snapshot { sqlite3_exec(opened.db, "BEGIN", nil, nil, nil) }
+            let result: T
+            do { result = try body(opened.db, budget) } catch {
+                if snapshot { sqlite3_exec(opened.db, "ROLLBACK", nil, nil, nil) }
+                throw error
+            }
+            if snapshot { sqlite3_exec(opened.db, "COMMIT", nil, nil, nil) }
             if opened.immutable && source.mailRunning() { immutableAllowed = false; continue }
             return result
         }
@@ -221,31 +245,45 @@ public struct MailDiskReader {
         let email: String
     }
 
-    /// The name and address of each UUID, from the Accounts database; throws
-    /// `accountNamesUnavailable` when it cannot be read or a UUID has no row.
+    /// The name and address of each UUID the Accounts database has a row
+    /// for (the UUIDs are bound, uppercased, in the WHERE); a UUID with no
+    /// row is left out. Throws `accountNamesUnavailable` when the database
+    /// cannot be read: a symlink or a path leaving `Library/Accounts` is
+    /// refused, and it is never opened immutable (accountsd writes it in
+    /// WAL), so a WAL database with no -wal or -shm is unavailable.
     func accountNames(_ uuids: Set<String>, budget: MailDiskBudget) throws -> [String: AccountRow] {
+        guard !uuids.isEmpty else { return [:] }
         let path = source.accountsPath
         var info = stat()
-        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              case .success(let opened) = MailDisk.connect(path, mailRunning: source.mailRunning, budget: budget)
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw MailDiskReadError.accountNamesUnavailable }
+        let folder = (path as NSString).deletingLastPathComponent
+        guard let real = MailDisk.resolved(path), let realFolder = MailDisk.resolved(folder),
+              MailDisk.isInside(real, realFolder),
+              case .success(let opened) = MailDisk.connect(real, mailRunning: source.mailRunning, budget: budget,
+                                                           immutableAllowed: false)
         else { throw MailDiskReadError.accountNamesUnavailable }
         defer { sqlite3_close_v2(opened.db) }
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(opened.db, "SELECT ZIDENTIFIER, ZACCOUNTDESCRIPTION, ZUSERNAME FROM ZACCOUNT",
-                                 -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.accountNamesUnavailable }
-        var byId: [String: AccountRow] = [:]
-        while true {
-            let rc = sqlite3_step(stmt)
-            if rc == SQLITE_DONE { break }
-            guard rc == SQLITE_ROW else { throw MailDiskReadError.accountNamesUnavailable }
-            guard let id = text(stmt, 0), let name = text(stmt, 1), !name.isEmpty else { continue }
-            byId[id.uppercased()] = AccountRow(name: name, email: text(stmt, 2) ?? "")
-        }
         var out: [String: AccountRow] = [:]
-        for uuid in uuids {
-            guard let row = byId[uuid.uppercased()] else { throw MailDiskReadError.accountNamesUnavailable }
-            out[uuid] = row
+        let byUpper = Dictionary(uuids.map { ($0.uppercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        let wanted = Array(byUpper.keys)
+        for start in stride(from: 0, to: wanted.count, by: 400) {
+            let chunk = Array(wanted[start..<min(start + 400, wanted.count)])
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT ZIDENTIFIER, ZACCOUNTDESCRIPTION, ZUSERNAME FROM ZACCOUNT WHERE UPPER(ZIDENTIFIER) IN ("
+                + Array(repeating: "?", count: chunk.count).joined(separator: ",") + ")"
+            guard sqlite3_prepare_v2(opened.db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw MailDiskReadError.accountNamesUnavailable
+            }
+            try bind(stmt, chunk.map { .text($0) }, as: .accountNamesUnavailable)
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw MailDiskReadError.accountNamesUnavailable }
+                guard let id = text(stmt, 0), let name = text(stmt, 1), !name.isEmpty,
+                      let original = byUpper[id.uppercased()] else { continue }
+                out[original] = AccountRow(name: name, email: text(stmt, 2) ?? "")
+            }
         }
         return out
     }
@@ -257,6 +295,8 @@ public struct MailDiskReader {
         let account: String
         let name: String
         let unread: Int
+        /// Path components in the url: 1 for a top-level mailbox.
+        let depth: Int
     }
 
     /// Every mailbox, with its url split into account id and decoded name.
@@ -272,21 +312,21 @@ public struct MailDiskReader {
             guard rc == SQLITE_ROW else { throw MailDiskReadError.queryError }
             guard let url = text(stmt, 1), let parts = Self.split(url: url) else { continue }
             out.append(MailboxRow(rowid: sqlite3_column_int64(stmt, 0), account: parts.account,
-                                  name: parts.name, unread: Int(sqlite3_column_int64(stmt, 2))))
+                                  name: parts.name, unread: Int(sqlite3_column_int64(stmt, 2)), depth: parts.depth))
         }
         return out
     }
 
     /// `<scheme>://<account>/<path>` as the account id and the last decoded
     /// path component; nil for a url with no account or no path.
-    static func split(url: String) -> (account: String, name: String)? {
+    static func split(url: String) -> (account: String, name: String, depth: Int)? {
         guard let schemeEnd = url.range(of: "://") else { return nil }
         let rest = url[schemeEnd.upperBound...]
         guard let slash = rest.firstIndex(of: "/") else { return nil }
         let account = String(rest[..<slash])
         let components = rest[rest.index(after: slash)...].split(separator: "/", omittingEmptySubsequences: true)
         guard !account.isEmpty, let last = components.last else { return nil }
-        return (account, String(last).removingPercentEncoding ?? String(last))
+        return (account, String(last).removingPercentEncoding ?? String(last), components.count)
     }
 
     // ── search ──
@@ -295,7 +335,7 @@ public struct MailDiskReader {
     /// the escape character (`\`) taken literally.
     static func likePattern(_ value: String) -> String {
         var out = "%"
-        for ch in value {
+        for ch in value.lowercased() {
             if ch == "\\" || ch == "%" || ch == "_" { out.append("\\") }
             out.append(ch)
         }
@@ -322,24 +362,31 @@ public struct MailDiskReader {
         binds += mailboxIds.map { .int($0) }
         if let unread = q.unread { clauses.append("m.read = ?"); binds.append(.int(unread ? 0 : 1)) }
         if let flagged = q.flagged { clauses.append("m.flagged = ?"); binds.append(.int(flagged ? 1 : 0)) }
-        if let since = q.since { clauses.append("m.date_sent >= ?"); binds.append(.int(Int64(since.timeIntervalSince1970.rounded(.down)))) }
-        if let until = q.until { clauses.append("m.date_sent <= ?"); binds.append(.int(Int64(until.timeIntervalSince1970.rounded(.down)))) }
+        if let since = q.since {
+            // a NULL or 0 date_sent is no date: it never passes a range
+            clauses.append("m.date_sent > 0 AND m.date_sent >= ?")
+            binds.append(.int(Self.seconds(since, up: true)))
+        }
+        if let until = q.until {
+            clauses.append("m.date_sent > 0 AND m.date_sent <= ?")
+            binds.append(.int(Self.seconds(until, up: false)))
+        }
         var needsSubject = withJoins
         var needsSender = withJoins
         if let from = q.from {
             needsSender = true
-            clauses.append("(a.address LIKE ? ESCAPE '\\' OR a.comment LIKE ? ESCAPE '\\')")
-            binds += [.text(Self.likePattern(from)), .text(Self.likePattern(from))]
+            clauses.append("bite_fold(\(Self.fromExpr)) LIKE ? ESCAPE '\\'")
+            binds.append(.text(Self.likePattern(from)))
         }
         if let subject = q.subject {
             needsSubject = true
-            clauses.append("s.subject LIKE ? ESCAPE '\\'")
+            clauses.append("bite_fold(\(Self.subjectExpr)) LIKE ? ESCAPE '\\'")
             binds.append(.text(Self.likePattern(subject)))
         }
         if let to = q.to {
             clauses.append("""
                 EXISTS (SELECT 1 FROM recipients r JOIN addresses ra ON ra.ROWID = r.address \
-                WHERE r.message = m.ROWID AND r.type = 0 AND ra.address LIKE ? ESCAPE '\\')
+                WHERE r.message = m.ROWID AND r.type = 0 AND bite_fold(ra.address) LIKE ? ESCAPE '\\')
                 """)
             binds.append(.text(Self.likePattern(to)))
         }
@@ -349,7 +396,33 @@ public struct MailDiskReader {
         return Built(from: from, whereSQL: clauses.joined(separator: " AND "), binds: binds)
     }
 
-    static let selectList = "m.ROWID, m.mailbox, s.subject, a.address, a.comment, m.date_sent, m.read, m.flagged"
+    /// The subject as Apple Events gives it, prefix and all ("Re: Invoice").
+    static let subjectExpr = "COALESCE(m.subject_prefix, '') || COALESCE(s.subject, '')"
+    /// The sender as shown: "Name <address>" with a display name, else the address.
+    static let fromExpr = "CASE WHEN COALESCE(a.comment, '') = '' THEN COALESCE(a.address, '') "
+        + "ELSE a.comment || ' <' || COALESCE(a.address, '') || '>' END"
+    static let selectList = "m.ROWID, m.mailbox, \(subjectExpr), a.address, a.comment, m.date_sent, m.read, m.flagged"
+
+    /// `d` as whole unix seconds, rounded up or down, clamped to about
+    /// +-31,000 years (never a trap; NaN is 0).
+    static func seconds(_ d: Date, up: Bool) -> Int64 {
+        let t = d.timeIntervalSince1970
+        guard !t.isNaN else { return 0 }
+        let clamped = min(max(t, -1e12), 1e12)
+        return Int64(up ? clamped.rounded(.up) : clamped.rounded(.down))
+    }
+
+    /// `bite_fold(x)`: x lowercased by Unicode rules, so LIKE (ASCII-only
+    /// case folding on its own) compares non-ASCII text without case too.
+    static func registerFold(_ db: OpaquePointer) {
+        sqlite3_create_function_v2(db, "bite_fold", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { ctx, _, argv in
+            guard let v = argv?[0], sqlite3_value_type(v) != SQLITE_NULL, let p = sqlite3_value_text(v) else {
+                sqlite3_result_null(ctx)
+                return
+            }
+            sqlite3_result_text(ctx, String(cString: p).lowercased(), -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }, nil, nil, nil)
+    }
 
     /// The query a search runs for the page of messages, for a plan to be
     /// read from.
@@ -358,16 +431,26 @@ public struct MailDiskReader {
             + "ORDER BY m.date_sent DESC, m.ROWID DESC LIMIT ? OFFSET ?"
     }
 
-    /// The mailboxes a query names: by name (default INBOX) and account.
+    /// The one mailbox a query names, as Apple Events' `findMailbox` picks
+    /// it: the first match in account order (mailbox ROWID order stands for
+    /// account order). With no `mailbox` the default is a top-level INBOX; a
+    /// named mailbox matches by its last decoded path component, a top-level
+    /// one before a nested one. A named `account` scopes the match to that
+    /// account. Never a union of accounts. An empty list when none matches.
     func targetMailboxes(_ db: OpaquePointer, _ budget: MailDiskBudget, _ q: MailDiskSearchQuery) throws -> [Int64] {
         let boxes = try mailboxRows(db)
         let wanted = q.mailbox ?? "INBOX"
-        var chosen = boxes.filter { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
-        if let account = q.account {
-            let names = try accountNames(Set(boxes.map { $0.account }), budget: budget)
-            chosen = chosen.filter { names[$0.account]?.name.caseInsensitiveCompare(account) == .orderedSame }
-        }
-        return chosen.map { $0.rowid }
+        var candidates = boxes.filter { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
+        if q.mailbox == nil { candidates = candidates.filter { $0.depth == 1 } }
+        candidates = candidates.filter { $0.depth == 1 } + candidates.filter { $0.depth != 1 }
+        guard let account = q.account else { return candidates.first.map { [$0.rowid] } ?? [] }
+        let names = try accountNames(Set(candidates.map { $0.account }), budget: budget)
+        if let hit = candidates.first(where: {
+            names[$0.account]?.name.caseInsensitiveCompare(account) == .orderedSame
+        }) { return [hit.rowid] }
+        // the account asked for may be one that does not resolve
+        if candidates.contains(where: { names[$0.account] == nil }) { throw MailDiskReadError.accountNamesUnavailable }
+        return []
     }
 
     func runSearch(_ db: OpaquePointer, _ budget: MailDiskBudget, _ q: MailDiskSearchQuery) throws -> MailDiskSearchResult {
@@ -394,9 +477,10 @@ public struct MailDiskReader {
                 rows.append(MailDiskMessage(
                     id: String(sqlite3_column_int64(stmt, 0)),
                     mailbox: nameById[sqlite3_column_int64(stmt, 1)] ?? "",
-                    subject: text(stmt, 2) ?? "",
-                    from: comment.isEmpty ? address : "\(comment) <\(address)>",
-                    date: Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 5))),
+                    subject: String((text(stmt, 2) ?? "").prefix(Self.maxText)),
+                    from: String((comment.isEmpty ? address : "\(comment) <\(address)>").prefix(Self.maxText)),
+                    date: sqlite3_column_int64(stmt, 5) > 0
+                        ? Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 5))) : nil,
                     read: sqlite3_column_int64(stmt, 6) != 0,
                     flagged: sqlite3_column_int64(stmt, 7) != 0,
                     to: []))
@@ -444,7 +528,7 @@ public struct MailDiskReader {
 
     // ── sqlite helpers ──
 
-    private func bind(_ stmt: OpaquePointer?, _ values: [Bind]) throws {
+    private func bind(_ stmt: OpaquePointer?, _ values: [Bind], as error: MailDiskReadError = .queryError) throws {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         for (i, value) in values.enumerated() {
             let rc: Int32
@@ -452,7 +536,7 @@ public struct MailDiskReader {
             case .int(let v): rc = sqlite3_bind_int64(stmt, Int32(i + 1), v)
             case .text(let s): rc = sqlite3_bind_text(stmt, Int32(i + 1), s, -1, transient)
             }
-            guard rc == SQLITE_OK else { throw MailDiskReadError.queryError }
+            guard rc == SQLITE_OK else { throw error }
         }
     }
 

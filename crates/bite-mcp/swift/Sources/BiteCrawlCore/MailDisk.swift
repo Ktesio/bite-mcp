@@ -51,12 +51,12 @@ public struct MailDiskLayout: Equatable {
     /// The layouts bite knows, tried in order. `envelope-v1` is a guess
     /// from community notes on the Envelope Index, and its names were
     /// confirmed by a read-only probe on a macOS 27 Mac (names only). It
-    /// requires what `MailDiskReader` reads: message dates, flags and the
+    /// requires what `MailDiskReader` reads: the subject and its prefix, message dates, flags and the
     /// deleted mark; a mailbox's url and unread count; a recipient's
     /// message, address and type; an address's display name.
     public static let known: [MailDiskLayout] = [
         MailDiskLayout(name: "envelope-v1", required: [
-            "messages": ["ROWID", "subject", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted"],
+            "messages": ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted"],
             "mailboxes": ["ROWID", "url", "unread_count"],
             "subjects": ["ROWID", "subject"],
             "addresses": ["ROWID", "address", "comment"],
