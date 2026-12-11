@@ -453,6 +453,14 @@ fn wait_for(what: &str, secs: u64, ready: impl Fn() -> bool) {
     }
 }
 
+/// int-41hzr6#ac1 (the goal's own check, in its simulated form): from a fresh
+/// install with the indexer installed, `coverage.complete` becomes true with
+/// no manual command (the backfill continues by itself, no `rebuild --full`),
+/// and it still reads complete after two simulated days that include a stall,
+/// a denial, crashes, a sleep (a wake and a clock step back) and a killed
+/// daemon. Whether a real Mac reaches it after a real day of sleep and logout
+/// is a manual check the person runs (docs/setup.md).
+///
 /// int-gmrvvh#ac8: one end-to-end test with the stand-in worker and a
 /// simulated clock walks a 48-hour timeline (stall, denial, crash, wake,
 /// recovery) and ends with `coverage.complete` true and never more than one
