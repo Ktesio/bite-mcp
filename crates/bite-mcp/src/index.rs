@@ -5336,6 +5336,8 @@ mod tests {
             json!({ "action": "wait", "at_ms": null, "in_ms": null, "held_by": null })
         }
 
+        /// int-41hzr6#ac2 (the goal's own check: a dead crawl's `waiting_mail`,
+        /// attempt 272, can no longer be shown as the current state) and
         /// int-6e1r07#ac1: with no crawler alive, `crawl.state` is `idle` and
         /// `crawl.alive` is false, and what the last crawl left is history under
         /// `last_crawl` with its age: nothing of it is printed as the present.
