@@ -11,6 +11,16 @@ it can ship.
 
 ## [Unreleased]
 
+### Fixed
+
+- A fresh indexer's first crawl is no longer held back by a failure count an
+  older bite left behind: upgrading from 0.3.0 kept `failures: 34` in the
+  crawl state, so the new daemon reported `backoff` and would have waited up
+  to 24 hours before its first crawl. Until a daemon has started a crawl on
+  an install, the crawl state's count does not gate it (the spacing, a block
+  and a cancel still do), `bite index status` says the same, and a crawl that
+  ends done still resets the count (#125).
+
 ## [v0.6.1] - 2026-12-10
 
 ### Added
