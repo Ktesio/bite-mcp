@@ -418,8 +418,8 @@ it can ship.
   a silent gap in `search` and `messages_search` until the next full crawl.
   A filtered crawl now keeps the watermark where it was (and leaves it unset
   on a never-crawled install), so the next crawl still deltas from the last
-  complete one; the filtered rebuild is again a safe way to re-index one
-  mailbox.
+  complete one, and a filtered rebuild no longer leaves a gap in the other
+  mailboxes.
 - One malformed line no longer quarantines the whole staged batch. Ingest
   stopped at the first line that failed to parse as a record and moved the
   entire batch file to `batches/quarantine/`, so every other valid record

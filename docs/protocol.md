@@ -1110,6 +1110,10 @@ before writing waits out its block's hold like any other.
 Skipped mailboxes are not persisted per-mailbox: the reason lives transiently
 in `window` and `skipped` is a cumulative count, so zero-yield mailboxes are
 retried every job (a skip is not a job failure — the walk moves on). To
-re-index one deliberately, run a targeted rebuild with a mailbox filter
-(`bite index rebuild --mailbox <name>`); it keeps the global mail watermark,
-so the other mailboxes' next delta crawl starts where it would have anyway.
+re-index one deliberately, run a full rebuild with a mailbox filter
+(`bite index rebuild --full --mailbox <name>`). Without `--full` the rebuild
+gets the ordinary delta window, from the watermark minus two days to now,
+whenever the last complete crawl is under seven days old — so it re-reads
+only the last few days of that mailbox. Either form keeps the global mail
+watermark where it was, so the other mailboxes' next delta crawl starts
+where it would have anyway.
