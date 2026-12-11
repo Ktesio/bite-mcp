@@ -1162,6 +1162,7 @@ fn status_json(parts: StatusParts<'_>) -> Value {
         "crawl": crawl,
         "coverage": coverage,
         "indexer": indexer,
+        "mail_disk": mail_disk_from_state(parts.crawl_state.as_ref(), parts.now_ms),
         "jobs": parts.jobs,
     });
     if let Some(last) = last_crawl {
@@ -1520,6 +1521,63 @@ fn mirror_reason(entry: Option<&Value>, crawl_alive: bool, now_ms: u64) -> Optio
 /// A reason a mirror or a blocked crawl may name: `[a-z_]{1,32}`.
 pub(crate) fn is_reason_token(reason: &str) -> bool {
     (1..=32).contains(&reason.len()) && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// The four words that say whether Mail's own database can be read on
+/// disk (dec-bjyev8, dec-sq1dyx), as the worker's probe writes them.
+pub(crate) const MAIL_DISK_STATES: [&str; 4] =
+    ["ready", "no_access", "not_found", "unknown_schema"];
+
+/// `value` as one of `MAIL_DISK_STATES`, or None for anything else: a
+/// missing key, another type, or a word this build does not know. The
+/// token is all that is passed on, so nothing the file holds besides it
+/// (a path, an account) can reach a client (dec-8rh1vh). Pure.
+pub(crate) fn mail_disk_token(value: Option<&Value>) -> Option<&'static str> {
+    let word = value?.as_str()?;
+    MAIL_DISK_STATES
+        .iter()
+        .copied()
+        .find(|token| *token == word)
+}
+
+/// How long what the worker saw of Mail's database stays news: the worker
+/// probes at the start of every pass and stamps the token with
+/// `mail_disk_at_ms`, so a stamp older than this (four crawl intervals)
+/// says the indexer has not looked lately, and its token is not shown.
+pub(crate) const MAIL_DISK_FRESH_MS: u64 = 60 * 60_000;
+
+/// What the crawl state says the indexer's worker saw of Mail's database
+/// when its last pass began (`mail_disk`, dec-7hgssw): one token, while its
+/// `mail_disk_at_ms` stamp is fresh. None with no file, no key, a word
+/// outside the four, or a stamp that is missing, not a whole number, older
+/// than `MAIL_DISK_FRESH_MS`, or more than one crawl interval ahead of the
+/// clock (a wrong clock, dec-cr94ew): a token nobody vouches for now is
+/// unknown, so neither the hint nor `bite doctor --fix` acts on it. Pure.
+pub(crate) fn mail_disk_from_state(state: Option<&Value>, now_ms: u64) -> Option<&'static str> {
+    let state = state?;
+    let at_ms = state.get("mail_disk_at_ms")?.as_u64()?;
+    let fresh = at_ms <= now_ms.saturating_add(crate::daemon::CRAWL_DUE_MS)
+        && now_ms.saturating_sub(at_ms) <= MAIL_DISK_FRESH_MS;
+    fresh.then(|| mail_disk_token(state.get("mail_disk")))?
+}
+
+/// The hint for what the indexer saw of Mail's database (int-bc6pqk#ac3),
+/// asked only when nothing else claims the hint: a fallback to Apple
+/// Events is not a problem, so it never pushes a fix aside. `ready`,
+/// `not_found` and no token have none. No path, account or mailbox.
+fn mail_disk_hint(token: Option<&str>) -> Option<&'static str> {
+    match token? {
+        "no_access" => Some(
+            "Mail reads can be much faster: add the `bite` that `bite daemon status` names \
+             under `program` to System Settings > Privacy & Security > Full Disk Access \
+             (`bite doctor --fix` opens the pane); nothing breaks without it",
+        ),
+        "unknown_schema" => Some(
+            "Mail's database has a layout this bite does not know: `bite doctor --mail-disk` \
+             prints its table and column names and counts (no mail) to share",
+        ),
+        _ => None,
+    }
 }
 
 /// The heartbeat's fields for `indexer` when no tick ever wrote one: all
@@ -1935,7 +1993,9 @@ fn status_hint(
              tries {them} again"
         ));
     }
-    None
+    // What the indexer saw of Mail's own database (int-bc6pqk#ac3): after
+    // everything else, since Mail is read through Apple Events without it.
+    mail_disk_hint(out["mail_disk"].as_str()).map(str::to_string)
 }
 
 /// What a source's hint adds for the sources it names (dec-ksw310): the
@@ -7639,6 +7699,260 @@ mod tests {
             }
         }
 
+        /// int-bc6pqk#ac3: the crawl state's `mail_disk` is passed on only as
+        /// one of the four tokens; anything else (another word, another case,
+        /// a path, another type, no key) reads as no token.
+        #[test]
+        fn mail_disk_is_read_only_as_one_of_the_four_tokens() {
+            for token in MAIL_DISK_STATES {
+                assert_eq!(mail_disk_token(Some(&json!(token))), Some(token));
+            }
+            for other in [
+                json!("READY"),
+                json!("ready "),
+                json!(""),
+                json!("denied"),
+                json!("no_access:-1"),
+                json!("/Users/x/Library/Mail/V10"),
+                json!(1),
+                json!(true),
+                json!({ "state": "ready" }),
+                json!(["ready"]),
+                Value::Null,
+            ] {
+                assert_eq!(mail_disk_token(Some(&other)), None, "{other}");
+            }
+            assert_eq!(mail_disk_token(None), None);
+            assert_eq!(mail_disk_from_state(None, NOW), None);
+            assert_eq!(
+                mail_disk_from_state(Some(&json!({ "state": "done" })), NOW),
+                None
+            );
+            assert_eq!(
+                mail_disk_from_state(
+                    Some(&json!({ "mail_disk": "unknown_schema", "mail_disk_at_ms": NOW })),
+                    NOW
+                ),
+                Some("unknown_schema")
+            );
+            assert_eq!(
+                mail_disk_from_state(
+                    Some(&json!({ "mail_disk": "READY", "mail_disk_at_ms": NOW })),
+                    NOW
+                ),
+                None
+            );
+        }
+
+        /// int-bc6pqk#ac3: the token is shown only while its stamp is
+        /// fresh: written within `MAIL_DISK_FRESH_MS` (an hour) and no more
+        /// than one crawl interval ahead of the clock. A missing stamp, one
+        /// of another type, a stale one or one from a clock far ahead is
+        /// unknown (null), whatever the token says.
+        #[test]
+        fn a_mail_disk_token_counts_only_while_its_stamp_is_fresh() {
+            assert_eq!(MAIL_DISK_FRESH_MS, 60 * MINUTE);
+            let read = |at: Value| {
+                mail_disk_from_state(
+                    Some(&json!({ "mail_disk": "no_access", "mail_disk_at_ms": at })),
+                    NOW,
+                )
+            };
+            let due = crate::daemon::CRAWL_DUE_MS;
+            // fresh: now, a minute ago, exactly an hour ago, a little ahead
+            for at in [
+                NOW,
+                NOW - MINUTE,
+                NOW - MAIL_DISK_FRESH_MS,
+                NOW + MINUTE,
+                NOW + due,
+            ] {
+                assert_eq!(read(json!(at)), Some("no_access"), "{at}");
+            }
+            // stale, or ahead by more than an interval
+            for at in [NOW - MAIL_DISK_FRESH_MS - 1, 0, NOW + due + 1, u64::MAX] {
+                assert_eq!(read(json!(at)), None, "{at}");
+            }
+            // missing, or not a whole non-negative number
+            for at in [
+                Value::Null,
+                json!("1733700400000"),
+                json!(-1),
+                json!(1.5),
+                json!(true),
+            ] {
+                assert_eq!(read(at.clone()), None, "{at}");
+            }
+            assert_eq!(
+                mail_disk_from_state(Some(&json!({ "mail_disk": "no_access" })), NOW),
+                None,
+                "no stamp"
+            );
+
+            // and so in `bite index status`: the hint and the key go with it
+            let status = |at: Value| {
+                healthy(json!({ "mail_disk": "no_access", "mail_disk_at_ms": at })).status()
+            };
+            let fresh = status(json!(NOW - MINUTE));
+            assert_eq!(fresh["mail_disk"], "no_access", "{fresh}");
+            assert!(
+                fresh["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("Full Disk Access")),
+                "{fresh}"
+            );
+            for at in [
+                json!(NOW - 2 * MAIL_DISK_FRESH_MS),
+                json!(NOW + 2 * due),
+                Value::Null,
+            ] {
+                let v = status(at.clone());
+                assert!(v["mail_disk"].is_null(), "{at}: {v}");
+                assert!(
+                    v.get("hint").is_none(),
+                    "{at}: no hint from a stale token: {v}"
+                );
+            }
+        }
+
+        /// int-bc6pqk#ac3: `bite index status` always carries `mail_disk`, the
+        /// token the indexer's worker wrote, or null; a word outside the four
+        /// never reaches the output, nor does anything it held.
+        #[test]
+        fn index_status_reports_mail_disk_as_a_token_or_null() {
+            for token in MAIL_DISK_STATES {
+                let v = healthy(json!({ "mail_disk": token, "mail_disk_at_ms": NOW - MINUTE }))
+                    .status();
+                assert_eq!(v["mail_disk"], token, "{v}");
+            }
+            // No crawl state, no key, an unreadable file: null, and there.
+            let v = Situation::new(None).status();
+            assert!(v.get("mail_disk").is_some_and(Value::is_null), "{v}");
+            let v = healthy(json!({})).status();
+            assert!(v.get("mail_disk").is_some_and(Value::is_null), "{v}");
+            let v = Situation::new(Some(json!({ "state": "unknown" }))).status();
+            assert!(v["mail_disk"].is_null(), "{v}");
+            for other in [
+                json!("/Users/someone/Library/Mail/V10/MailData"),
+                json!("someone@example.com"),
+                json!("READY"),
+            ] {
+                let v = healthy(json!({ "mail_disk": other, "mail_disk_at_ms": NOW - MINUTE }))
+                    .status();
+                assert!(v["mail_disk"].is_null(), "{v}");
+                let text = v.to_string();
+                assert!(!text.contains("someone"), "{text}");
+                assert!(!text.contains("READY"), "{text}");
+            }
+        }
+
+        /// int-bc6pqk#ac3: `no_access` names Full Disk Access and the command
+        /// that opens its pane, `unknown_schema` the command that prints the
+        /// layout; `ready`, `not_found` and no token give no hint. Neither
+        /// names a path, an account or a mailbox.
+        #[test]
+        fn the_mail_disk_hint_names_full_disk_access_or_the_layout_command() {
+            let hint = |token: Option<&str>| {
+                let extra = token.map_or(
+                    json!({}),
+                    |token| json!({ "mail_disk": token, "mail_disk_at_ms": NOW - MINUTE }),
+                );
+                healthy(extra).status().get("hint").cloned()
+            };
+            let no_access = hint(Some("no_access")).expect("a hint for no_access");
+            let no_access = no_access.as_str().expect("a string");
+            assert_eq!(
+                no_access,
+                "Mail reads can be much faster: add the `bite` that `bite daemon status` names \
+                 under `program` to System Settings > Privacy & Security > Full Disk Access \
+                 (`bite doctor --fix` opens the pane); nothing breaks without it"
+            );
+            let unknown = hint(Some("unknown_schema")).expect("a hint for unknown_schema");
+            assert_eq!(
+                unknown,
+                "Mail's database has a layout this bite does not know: `bite doctor --mail-disk` \
+                 prints its table and column names and counts (no mail) to share"
+            );
+            for quiet in [Some("ready"), Some("not_found"), None] {
+                assert_eq!(hint(quiet), None, "{quiet:?}");
+            }
+            for text in [no_access, unknown.as_str().unwrap()] {
+                assert!(
+                    !text.contains('/') && !text.contains('~') && !text.contains('@'),
+                    "{text}"
+                );
+            }
+        }
+
+        /// int-bc6pqk#ac3, dec-0z2t2q: the Mail disk hint is the last in the
+        /// order. Whatever else has a hint keeps it, the backfill gaps (the
+        /// last before it) included; it shows only when nothing else claims
+        /// the hint.
+        #[test]
+        fn every_other_hint_wins_over_the_mail_disk_hint() {
+            for token in ["no_access", "unknown_schema"] {
+                let disk = json!({ "mail_disk": token, "mail_disk_at_ms": NOW - MINUTE });
+
+                // the indexer is not installed
+                let mut s = healthy(disk.clone());
+                s.agent = agent(State::NotInstalled, false, 0);
+                assert!(
+                    s.hint().contains("`bite daemon install`"),
+                    "{token}: {}",
+                    s.hint()
+                );
+
+                // a mirror was refused
+                let mut s = healthy(disk.clone());
+                s.file.as_mut().unwrap()["mirrors"]["calendar"] =
+                    entry(false, Some("needs_permission"));
+                assert!(
+                    s.hint().starts_with("Calendar did not sync"),
+                    "{token}: {}",
+                    s.hint()
+                );
+
+                // Messages needs Full Disk Access: its own words, not Mail's
+                let mut s = healthy(disk.clone());
+                s.file.as_mut().unwrap()["mirrors"]["messages"] =
+                    entry(false, Some("full_disk_access"));
+                assert!(
+                    s.hint().starts_with("Messages needs Full Disk Access"),
+                    "{token}: {}",
+                    s.hint()
+                );
+
+                // staged batches
+                let mut s = healthy(disk.clone());
+                s.staged = 2;
+                assert!(
+                    s.hint().starts_with("2 staged batches"),
+                    "{token}: {}",
+                    s.hint()
+                );
+
+                // the backfill gaps, the hint before it
+                let mut extra = disk.clone();
+                extra["backfill_gaps"] = json!([{ "from_ms": 1, "to_ms": 2 }]);
+                let s = healthy(extra);
+                assert!(
+                    s.hint().starts_with("1 window of older Mail"),
+                    "{token}: {}",
+                    s.hint()
+                );
+
+                // and nothing else: the Mail disk hint
+                assert!(
+                    healthy(disk).hint().contains(if token == "no_access" {
+                        "Full Disk Access"
+                    } else {
+                        "`bite doctor --mail-disk`"
+                    }),
+                    "{token}"
+                );
+            }
+        }
+
         /// int-6e1r07#ac7: docs/protocol.md carries the `index_status`
         /// skeleton, and it matches what `status_json` emits, key for key at
         /// every nesting level, in both directions: a field added or renamed
@@ -7667,6 +7981,7 @@ mod tests {
                 "state": "failed", "job_id": "crawl-4", "failures": 2,
                 "window": "Mail is not running", "processed": 0, "found": 0,
                 "updated_at": rfc3339(NOW - 4 * MINUTE), "mail_completed_at": NOW - 62 * MINUTE,
+                "mail_disk": "no_access", "mail_disk_at_ms": NOW - 5 * MINUTE,
                 "mirrors": record(&[
                     ("calendar", entry(true, None)),
                     ("reminders", entry(false, Some("needs_permission"))),

@@ -31,6 +31,10 @@ pub struct DoctorReport {
     /// The crawl waits for a person: its state is `blocked` and no crawler
     /// is alive. None otherwise.
     pub crawl_block: Option<CrawlBlock>,
+    /// Whether Mail's own database can be read on disk, as this terminal
+    /// and as the indexer see it (int-bc6pqk#ac3). Never a problem: Mail is
+    /// read through Apple Events where the disk cannot be.
+    pub mail_disk: MailDiskViews,
     /// The indexer as a login item: registered, and whether its daemon is
     /// alive. The object `bite daemon status` prints.
     pub indexer: AgentStatus,
@@ -84,6 +88,22 @@ pub struct CrawlBlock {
     pub probe: Option<String>,
     /// How long ago the worker wrote it.
     pub age_ms: Option<u64>,
+}
+
+/// The two views of Mail's own database on disk (dec-7hgssw), each one of
+/// `ready`, `no_access`, `not_found` or `unknown_schema` (the tokens of
+/// `crate::index::MAIL_DISK_STATES`), or None when that view has nothing
+/// to say. Tokens only: no path, account or mailbox (dec-8rh1vh).
+#[derive(serde::Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailDiskViews {
+    /// `bite-crawl --mail-disk-probe` run as a child of doctor, so it
+    /// speaks for the terminal doctor runs in, not the indexer. None when
+    /// the worker is not installed, could not run or did not finish in
+    /// time, or printed anything but the probe's report.
+    pub terminal: Option<&'static str>,
+    /// The crawl state's `mail_disk`: what the indexer's worker saw when
+    /// its last pass began. None with no crawl state or no such token.
+    pub indexer: Option<&'static str>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -328,6 +348,22 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         crawl_block_from(&seen, crate::index::crawl_running(), crate::index::now_ms());
     problems = problems_with_crawl_block(problems, &crawl_block);
 
+    // ── Mail's own database on disk (int-bc6pqk#ac3) ──
+    // Two views: the worker's probe run from here (this terminal's access)
+    // and the token the indexer's worker left in the crawl state (its own).
+    // Neither is a problem: Mail is read through Apple Events without it.
+    let state = read_crawl_state_json();
+    let mail_disk = MailDiskViews {
+        terminal: crawl_bin
+            .exists()
+            .then(|| run_mail_disk_probe(&crawl_bin, false, MAIL_DISK_PROBE_TIMEOUT).ok())
+            .flatten()
+            .and_then(|out| mail_disk_report(&out, false))
+            .and_then(|report| crate::index::mail_disk_token(report.get("state"))),
+        indexer: crate::index::mail_disk_from_state(state.as_ref(), crate::index::now_ms()),
+    };
+    problems = problems_with_mail_disk(problems, &mail_disk);
+
     if fix {
         // Panes are deduped and settings-blind states skipped (see
         // fix_panes), and opened after every probe, so the checks above
@@ -341,17 +377,27 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         // person adds the program by hand, and the probe is not run for it.
         // A source the person left out of the index (dec-ksw310) gets no
         // pane and no ask: nothing will read it (int-qb8863#ac4).
-        let state = read_crawl_state_json();
+        // The indexer without Full Disk Access for Mail's database opens
+        // the same pane, once, and asks nothing either (dec-6z25pd).
         let excluded = bite_core::config::excluded_sources().sources;
         let mirrors = mirrors_needing_permission(state.as_ref(), &excluded);
         let full_disk_access = needs_full_disk_access(state.as_ref(), &excluded);
+        let mail_disk_access = mail_disk_needs_full_disk_access(&mail_disk);
         let asks = asks_from(crawl_block.as_ref(), mirrors);
         let block_fix = block_fix(&asks, &indexer);
-        for pane in panes_to_open(&apps, &asks, full_disk_access, &excluded) {
+        for pane in panes_to_open(
+            &apps,
+            &asks,
+            full_disk_access || mail_disk_access,
+            &excluded,
+        ) {
             open_settings_pane(pane);
         }
         if full_disk_access {
             eprintln!("        {YELLOW}→ {FULL_DISK_ACCESS_NOTE}{RESET}");
+        }
+        if mail_disk_access {
+            eprintln!("        {YELLOW}→ {MAIL_DISK_ACCESS_NOTE}{RESET}");
         }
         ask_as_indexer(block_fix, &asks);
     }
@@ -378,6 +424,7 @@ fn collect(fix: bool, probe: bool) -> Result<DoctorReport, bite_core::BiteError>
         apps,
         crawler_mail,
         crawl_block,
+        mail_disk,
         indexer,
         storage,
         dev_target,
@@ -685,6 +732,351 @@ const FULL_DISK_ACCESS_NOTE: &str = "Messages needs Full Disk Access, which noth
      under it, so the grant goes to that `bite`, not to `bite-crawl`) by hand in the Full Disk \
      Access pane that opened; the indexer reads Messages at its next pass";
 
+// ── Mail's own database on disk (int-bc6pqk#ac3, dec-7hgssw) ──
+
+/// How long doctor waits for the worker's plain Mail disk probe, which
+/// only opens the database and reads its table and column names.
+const MAIL_DISK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long `bite doctor --mail-disk` waits: the schema report also counts
+/// every table's rows, which takes longer on a large mailbox.
+const MAIL_DISK_SCHEMA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most of the probe's output doctor reads: its report is names and
+/// counts, far below this.
+const MAIL_DISK_PROBE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// What `--fix` says when the indexer may not read Mail's database. No
+/// path: the program is the one `bite daemon status` names.
+const MAIL_DISK_ACCESS_NOTE: &str = "Mail's own database needs Full Disk Access to be read on \
+     disk, which nothing can ask for: add the `bite` that `bite daemon status` names under \
+     `program` (the crawl worker runs under it, so the grant goes to that `bite`, not to \
+     `bite-crawl`) by hand in the Full Disk Access pane that opened; nothing breaks without it, \
+     since Mail is read through Apple Events";
+
+/// Run `worker --mail-disk-probe [--schema]` as a child of this process,
+/// with fixed arguments and no stdin, and return what it printed when it
+/// exits 0 within `timeout`. A child still running at the deadline is
+/// killed. The error says what went wrong, with no path.
+fn run_mail_disk_probe(
+    worker: &std::path::Path,
+    schema: bool,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(worker);
+    cmd.arg("--mail-disk-probe");
+    if schema {
+        cmd.arg("--schema");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "could not be run")?;
+    let stdout = child.stdout.take().ok_or("could not be read")?;
+    // Read on a thread, so a probe that prints more than a pipe holds is
+    // not stalled while this one waits for it to exit.
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.take(MAIL_DISK_PROBE_MAX_BYTES).read_to_end(&mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().map_err(|_| "could not be read")?;
+                return if status.success() {
+                    Ok(out)
+                } else {
+                    Err("ended with an error")
+                };
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("did not finish in time");
+            }
+        }
+    }
+}
+
+/// A name in the probe's report that can be shown: a table's or a column's,
+/// 1 to 128 bytes of printable ASCII with no quote (`"`, `'`, `` ` ``), no
+/// backslash and no control character, and no whitespace but single spaces
+/// between words. Anything else may be a value, or may not print as it
+/// reads, and is shown as `UNPRINTABLE_NAME`.
+fn is_schema_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'"' | b'\'' | b'`' | b'\\'))
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+        && !name.contains("  ")
+}
+
+/// What a name `is_schema_name` refuses is shown as, counted in
+/// `skipped_names`.
+const UNPRINTABLE_NAME: &str = "<unprintable name>";
+
+/// Why the worker's probe stopped short (`stopped`): its deadline, or more
+/// tables than it examines.
+const MAIL_DISK_STOPS: [&str; 2] = ["deadline", "too_many_tables"];
+
+/// A layout's name, as the worker's list of layouts names it
+/// (`envelope-v1`).
+fn is_layout_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The probe's output, checked against the shape dec-sq1dyx gives it and
+/// rebuilt from what was checked, keys sorted: `state` (one of the four
+/// tokens), `layout` (a layout name or null), `open_ms` and `count_ms`
+/// (non-negative integers), `stopped` when the worker sent one (one of
+/// `MAIL_DISK_STOPS`) and, with `schema` only, `tables`, each
+/// `{name, columns, rows}` with `rows` an integer or null, and
+/// `skipped_names`. A table or column name that `is_schema_name` refuses
+/// does not refuse the report, which is most needed when the layout is
+/// unknown: it is shown as `UNPRINTABLE_NAME` and counted in
+/// `skipped_names`, on top of the names the worker already left out (its
+/// own `skipped_names`, 0 when it sent none). Any other key, anywhere, or
+/// any value of another shape (a name that is not a string included)
+/// refuses the whole report: what is printed is names and counts, never a
+/// value from the database. Pure.
+fn mail_disk_report(bytes: &[u8], schema: bool) -> Option<Value> {
+    use serde_json::{Map, Value as V};
+
+    let report: V = serde_json::from_slice(bytes).ok()?;
+    let report = report.as_object()?;
+    let required: &[&str] = if schema {
+        &["count_ms", "layout", "open_ms", "state", "tables"]
+    } else {
+        &["count_ms", "layout", "open_ms", "state"]
+    };
+    let optional: &[&str] = if schema {
+        &["skipped_names", "stopped"]
+    } else {
+        &["stopped"]
+    };
+    if !required.iter().all(|key| report.contains_key(*key))
+        || !report
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+    {
+        return None;
+    }
+    let state = crate::index::mail_disk_token(report.get("state"))?;
+    let layout = match &report["layout"] {
+        V::Null => V::Null,
+        V::String(name) if is_layout_name(name) => V::String(name.clone()),
+        _ => return None,
+    };
+    let open_ms = report["open_ms"].as_u64()?;
+    let count_ms = report["count_ms"].as_u64()?;
+    let stopped = match report.get("stopped") {
+        None => None,
+        Some(word) => Some(
+            *MAIL_DISK_STOPS
+                .iter()
+                .find(|stop| word.as_str() == Some(**stop))?,
+        ),
+    };
+    // Inserted in sorted order, so the keys come out sorted whether or not
+    // the map keeps insertion order.
+    let mut out = Map::new();
+    out.insert("count_ms".to_string(), V::from(count_ms));
+    out.insert("layout".to_string(), layout);
+    out.insert("open_ms".to_string(), V::from(open_ms));
+    if schema {
+        let mut skipped = match report.get("skipped_names") {
+            None => 0,
+            Some(count) => count.as_u64()?,
+        };
+        let mut shown = |name: &V| -> Option<V> {
+            let name = name.as_str()?;
+            Some(if is_schema_name(name) {
+                V::from(name)
+            } else {
+                skipped = skipped.saturating_add(1);
+                V::from(UNPRINTABLE_NAME)
+            })
+        };
+        let mut tables = Vec::new();
+        for table in report["tables"].as_array()? {
+            let table = table.as_object()?;
+            let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            if keys != ["columns", "name", "rows"] {
+                return None;
+            }
+            let name = shown(&table["name"])?;
+            let mut columns = Vec::new();
+            for column in table["columns"].as_array()? {
+                columns.push(shown(column)?);
+            }
+            let rows = match &table["rows"] {
+                V::Null => V::Null,
+                rows => V::from(rows.as_u64()?),
+            };
+            let mut entry = Map::new();
+            entry.insert("columns".to_string(), V::Array(columns));
+            entry.insert("name".to_string(), name);
+            entry.insert("rows".to_string(), rows);
+            tables.push(V::Object(entry));
+        }
+        out.insert("skipped_names".to_string(), V::from(skipped));
+        out.insert("state".to_string(), V::from(state));
+        if let Some(stopped) = stopped {
+            out.insert("stopped".to_string(), V::from(stopped));
+        }
+        out.insert("tables".to_string(), V::Array(tables));
+    } else {
+        out.insert("state".to_string(), V::from(state));
+        if let Some(stopped) = stopped {
+            out.insert("stopped".to_string(), V::from(stopped));
+        }
+    }
+    Some(V::Object(out))
+}
+
+/// Problems counted from Mail's database on disk: none, whatever either
+/// view says. A database that cannot be read, or is laid out as this bite
+/// does not know, sends Mail reads through Apple Events, which work
+/// (dec-bjyev8). Pure and extracted like `problems_with_crawler`, so a
+/// change that starts counting it fails a test.
+fn problems_with_mail_disk(base: usize, _views: &MailDiskViews) -> usize {
+    base
+}
+
+/// Whether `--fix` opens the Full Disk Access pane for Mail's database:
+/// only when the indexer's own view is `no_access`. The terminal's view is
+/// this terminal's, and the indexer is what reads Mail. Pure.
+fn mail_disk_needs_full_disk_access(views: &MailDiskViews) -> bool {
+    views.indexer == Some("no_access")
+}
+
+/// `bite doctor --mail-disk`: run the worker's probe with `--schema` and
+/// print its report, once it is checked to hold only table and column
+/// names, row counts and timings (int-bc6pqk#ac2, #ac3), for a person to
+/// share. stdout carries the report only; what it is and how to send it
+/// go to stderr. Exit 0 with a report, 1 without.
+pub fn mail_disk_schema(json_out: bool) -> Result<i32, bite_core::BiteError> {
+    let worker = bite_core::config::data_dir().join("bin").join("bite-crawl");
+    if !worker.exists() {
+        eprintln!(
+            "the crawl worker is not installed, so Mail's database cannot be probed: run \
+             `bite install-helper --force`"
+        );
+        return Ok(1);
+    }
+    let printed = match run_mail_disk_probe(&worker, true, MAIL_DISK_SCHEMA_TIMEOUT) {
+        Ok(printed) => printed,
+        Err(why) => {
+            eprintln!("the probe {why}");
+            return Ok(1);
+        }
+    };
+    let Some(report) = mail_disk_report(&printed, true) else {
+        eprintln!("the probe's output was not the expected shape");
+        return Ok(1);
+    };
+    let text = if json_out {
+        report.to_string()
+    } else {
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    };
+    println!("{text}");
+    eprintln!(
+        "note: this shows only table and column names, row counts and timings: no mail, no \
+         address, no path and no account. To send it, save it with `bite doctor --mail-disk > \
+         mail-disk.json`, look it over, and attach it to an issue at \
+         https://github.com/ktesio/bite-mcp/issues"
+    );
+    if report["state"] == "no_access" {
+        eprintln!(
+            "note: it reads Mail's database as this terminal, which has no Full Disk Access: \
+             grant it in System Settings > Privacy & Security > Full Disk Access and run it again \
+             to see the tables"
+        );
+    }
+    if report["skipped_names"].as_u64().is_some_and(|n| n > 0) {
+        eprintln!(
+            "note: `skipped_names` counts names that could not be shown as they are: they read \
+             `{UNPRINTABLE_NAME}`, or are left out when they hold a NUL"
+        );
+    }
+    match report["stopped"].as_str() {
+        Some("deadline") => eprintln!(
+            "note: the probe stopped at its deadline, so the report is partial and the state is \
+             unknown_schema"
+        ),
+        Some(_) => eprintln!(
+            "note: the database has more tables than the probe examines, so the report lists the \
+             first of them and the state is unknown_schema"
+        ),
+        None => {}
+    }
+    Ok(0)
+}
+
+/// The human lines for Mail's database on disk: one `mail disk reads`
+/// line saying whose view it is, or one per view when they differ. ✓ for
+/// `ready` and ○ for the rest, never ✗: none of them is a problem. None
+/// when neither view has a token.
+fn mail_disk_lines(views: &MailDiskViews) -> Option<String> {
+    let line = |token: &str, whose: &str| -> String {
+        let label = format!("mail disk reads ({whose})");
+        let note = match token {
+            "ready" => return status_line(true, &label),
+            "no_access" if whose == "this terminal" => {
+                "this terminal has no Full Disk Access, so Mail is read through Apple Events here \
+                 (nothing breaks); it is granted in System Settings > Privacy & Security > Full \
+                 Disk Access, the pane `bite doctor --fix` opens for the indexer. This checks the \
+                 terminal doctor runs in, not the indexer"
+            }
+            "no_access" => {
+                "no Full Disk Access, so Mail is read through Apple Events (nothing breaks): add \
+                 the `bite` that `bite daemon status` names under `program` in the Full Disk \
+                 Access pane, which `bite doctor --fix` opens"
+            }
+            "unknown_schema" => {
+                "Mail's database has a layout this bite does not know, so Mail is read through \
+                 Apple Events: `bite doctor --mail-disk` prints its table and column names and \
+                 counts (no mail) to share"
+            }
+            _ => "Mail's folder was not found, so Mail is read through Apple Events",
+        };
+        warning_line(&label, note)
+    };
+    match (views.terminal, views.indexer) {
+        (None, None) => None,
+        (Some(terminal), Some(indexer)) if terminal == indexer => {
+            Some(line(indexer, "this terminal and the indexer"))
+        }
+        (terminal, indexer) => Some(
+            [
+                terminal.map(|token| line(token, "this terminal")),
+                indexer.map(|token| line(token, "the indexer")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ),
+    }
+}
+
 /// Where `open` is: `/usr/bin/open`, or `BITE_OPEN` when that is an
 /// absolute path to a file, which is how the tests stand in for it. Never
 /// a lookup on PATH.
@@ -956,6 +1348,11 @@ fn render_human(report: &DoctorReport) -> String {
     // ── A crawl that waits for a person ──
     if let Some(block) = &report.crawl_block {
         line!("{}", crawl_block_lines(block));
+    }
+
+    // ── Mail's own database on disk ──
+    if let Some(lines) = mail_disk_lines(&report.mail_disk) {
+        line!("{lines}");
     }
 
     // ── Storage ──
@@ -1523,6 +1920,7 @@ mod tests {
                 detail: Some("not authorized".to_string()),
             }),
             crawl_block: None,
+            mail_disk: MailDiskViews::default(),
             indexer: indexer_in(State::NotInstalled),
             storage: StorageReport {
                 data_dir: "/x/bite".to_string(),
@@ -1573,6 +1971,7 @@ mod tests {
             "apps",
             "crawler_mail",
             "crawl_block",
+            "mail_disk",
             "indexer",
             "storage",
             "clients",
@@ -1658,6 +2057,10 @@ mod tests {
             probe: Some("mail_automation:-1743".to_string()),
             age_ms: Some(120_000),
         });
+        report.mail_disk = MailDiskViews {
+            terminal: Some("ready"),
+            indexer: Some("no_access"),
+        };
         let live = serde_json::to_value(report).unwrap();
 
         fn assert_same_keys(path: &str, doc: &serde_json::Value, live: &serde_json::Value) {
@@ -2502,5 +2905,395 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("from your terminal"), "{text}");
+    }
+
+    // ── Mail's own database on disk (int-bc6pqk#ac3) ──
+
+    fn views(terminal: Option<&'static str>, indexer: Option<&'static str>) -> MailDiskViews {
+        MailDiskViews { terminal, indexer }
+    }
+
+    /// int-bc6pqk#ac3: `bite doctor` exits 0 whatever Mail's database says:
+    /// the counting adds nothing for any token, in either view, or none.
+    #[test]
+    fn mail_disk_adds_no_problem_in_any_state() {
+        let tokens = [
+            None,
+            Some("ready"),
+            Some("no_access"),
+            Some("not_found"),
+            Some("unknown_schema"),
+        ];
+        for terminal in tokens {
+            for indexer in tokens {
+                assert_eq!(
+                    problems_with_mail_disk(0, &views(terminal, indexer)),
+                    0,
+                    "{terminal:?} / {indexer:?}"
+                );
+                assert_eq!(problems_with_mail_disk(2, &views(terminal, indexer)), 2);
+            }
+        }
+    }
+
+    /// int-bc6pqk#ac3: the JSON report carries both views as tokens or null.
+    #[test]
+    fn the_json_report_carries_both_mail_disk_views() {
+        let mut r = sample_report();
+        r.mail_disk = views(Some("no_access"), Some("ready"));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v["mail_disk"],
+            json!({ "terminal": "no_access", "indexer": "ready" })
+        );
+        r.mail_disk = MailDiskViews::default();
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["mail_disk"],
+            json!({ "terminal": null, "indexer": null })
+        );
+    }
+
+    /// int-bc6pqk#ac3: the human line is ✓ for `ready` and ○ for the rest,
+    /// never ✗; it says whose view it is, names Full Disk Access and `bite
+    /// doctor --fix` for `no_access`, the `--mail-disk` command for
+    /// `unknown_schema`, and a folder not found; two views that differ are
+    /// two lines. Nothing at all with no view.
+    #[test]
+    fn the_mail_disk_line_says_whose_view_and_what_to_do() {
+        assert_eq!(mail_disk_lines(&MailDiskViews::default()), None);
+        for token in MAIL_DISK_TOKENS {
+            let text = mail_disk_lines(&views(Some(token), Some(token))).expect("a line");
+            assert!(
+                !text.contains('✗') && !text.contains(RED),
+                "{token}: {text}"
+            );
+            assert!(
+                text.contains("mail disk reads (this terminal and the indexer)"),
+                "{token}: {text}"
+            );
+            let first = text.lines().next().unwrap();
+            if token == "ready" {
+                assert!(first.contains('✓'), "{text}");
+                assert_eq!(text.lines().count(), 1, "{text}");
+            } else {
+                assert!(first.contains('○') && first.contains(YELLOW), "{text}");
+            }
+        }
+        let text = mail_disk_lines(&views(Some("no_access"), Some("no_access"))).unwrap();
+        assert!(text.contains("Full Disk Access"), "{text}");
+        assert!(text.contains("`bite doctor --fix`"), "{text}");
+        let text = mail_disk_lines(&views(None, Some("unknown_schema"))).unwrap();
+        assert!(text.contains("mail disk reads (the indexer)"), "{text}");
+        assert!(text.contains("`bite doctor --mail-disk`"), "{text}");
+        let text = mail_disk_lines(&views(Some("not_found"), None)).unwrap();
+        assert!(text.contains("mail disk reads (this terminal)"), "{text}");
+        assert!(text.contains("Mail's folder was not found"), "{text}");
+
+        // The views differ: one line each, the terminal's saying it checks
+        // the terminal, not the indexer.
+        let text = mail_disk_lines(&views(Some("no_access"), Some("ready"))).unwrap();
+        assert!(
+            text.contains("○\u{1b}[0m mail disk reads (this terminal)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("✓\u{1b}[0m mail disk reads (the indexer)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("checks the terminal doctor runs in, not the indexer"),
+            "{text}"
+        );
+        assert!(text.contains("Full Disk Access") && text.contains("`bite doctor --fix`"));
+
+        // In the report, after the crawl's lines, and still all checks passed.
+        let mut r = sample_report();
+        r.problems = 0;
+        r.mail_disk = views(Some("unknown_schema"), Some("no_access"));
+        let text = render_human(&r);
+        assert!(text.contains("mail disk reads (this terminal)"), "{text}");
+        assert!(text.contains("mail disk reads (the indexer)"), "{text}");
+        assert!(text.contains("all checks passed"), "{text}");
+    }
+
+    const MAIL_DISK_TOKENS: [&str; 4] = crate::index::MAIL_DISK_STATES;
+
+    /// int-bc6pqk#ac3: `--fix` opens the Full Disk Access pane for Mail's
+    /// database only when the indexer's own view is `no_access`, once
+    /// beside Messages', and asks nothing for it.
+    #[test]
+    fn fix_opens_full_disk_access_only_for_the_indexers_no_access() {
+        assert!(mail_disk_needs_full_disk_access(&views(
+            None,
+            Some("no_access")
+        )));
+        assert!(mail_disk_needs_full_disk_access(&views(
+            Some("ready"),
+            Some("no_access")
+        )));
+        for indexer in [
+            None,
+            Some("ready"),
+            Some("not_found"),
+            Some("unknown_schema"),
+        ] {
+            assert!(
+                !mail_disk_needs_full_disk_access(&views(Some("no_access"), indexer)),
+                "{indexer:?}: the terminal's view is the terminal's"
+            );
+        }
+        let asks = asks_from(None, Vec::new());
+        assert_eq!(
+            panes_to_open(&[], &asks, true, &[]),
+            [FULL_DISK_ACCESS_PANE],
+            "once, whether Messages, Mail's database or both need it"
+        );
+        assert!(!asks.any(), "nothing to ask launchd for");
+    }
+
+    /// A probe report as the worker prints it with `--schema`.
+    fn schema_report() -> Value {
+        json!({
+            "count_ms": 3,
+            "layout": "envelope-v1",
+            "open_ms": 12,
+            "state": "ready",
+            "tables": [
+                { "name": "addresses", "columns": ["ROWID", "address", "comment"], "rows": 912 },
+                { "name": "messages", "columns": ["ROWID", "subject", "date_received"], "rows": null },
+                { "name": "empty_one", "columns": [], "rows": 0 },
+            ],
+        })
+    }
+
+    fn bytes(v: &Value) -> Vec<u8> {
+        v.to_string().into_bytes()
+    }
+
+    /// int-bc6pqk#ac3: the probe's report is passed on only in its own
+    /// shape, rebuilt from what was checked; the plain probe has no tables.
+    #[test]
+    fn a_probe_report_in_its_shape_is_passed_on() {
+        let report = schema_report();
+        let mut expected = report.clone();
+        expected["skipped_names"] = json!(0);
+        assert_eq!(
+            mail_disk_report(&bytes(&report), true),
+            Some(expected.clone()),
+            "a worker that sends no skipped_names skipped none"
+        );
+        let mut sent = report.clone();
+        sent["skipped_names"] = json!(0);
+        assert_eq!(mail_disk_report(&bytes(&sent), true), Some(expected));
+        let printed = mail_disk_report(&bytes(&report), true).unwrap().to_string();
+        assert!(
+            printed.starts_with("{\"count_ms\":3,\"layout\":\"envelope-v1\",\"open_ms\":12,\"skipped_names\":0,\"state\":\"ready\",\"tables\":[{\"columns\":"),
+            "keys sorted: {printed}"
+        );
+        for token in MAIL_DISK_TOKENS {
+            let plain = json!({ "count_ms": 0, "layout": null, "open_ms": 1, "state": token });
+            assert_eq!(mail_disk_report(&bytes(&plain), false), Some(plain.clone()));
+            let mut with = plain.clone();
+            with["tables"] = json!([]);
+            let mut shown = with.clone();
+            shown["skipped_names"] = json!(0);
+            assert_eq!(
+                mail_disk_report(&bytes(&with), true),
+                Some(shown),
+                "{token}"
+            );
+        }
+        // a probe stopped at a limit says which, in either mode
+        for stop in MAIL_DISK_STOPS {
+            let plain = json!({ "count_ms": 0, "layout": null, "open_ms": 5000,
+                                "state": "unknown_schema", "stopped": stop });
+            assert_eq!(mail_disk_report(&bytes(&plain), false), Some(plain.clone()));
+            let mut with = plain.clone();
+            with["tables"] = json!([]);
+            with["skipped_names"] = json!(0);
+            assert_eq!(mail_disk_report(&bytes(&with), true), Some(with.clone()));
+            assert!(
+                mail_disk_report(&bytes(&with), true)
+                    .unwrap()
+                    .to_string()
+                    .contains(&format!(
+                        "\"state\":\"unknown_schema\",\"stopped\":\"{stop}\",\"tables\""
+                    )),
+                "keys sorted"
+            );
+        }
+    }
+
+    /// int-bc6pqk#ac2: a table or column name that may not print as it
+    /// reads (a quote, a backslash, a control character, a tab or a doubled
+    /// space, non-ASCII, empty, over 128 bytes) does not refuse the report:
+    /// it is shown as `<unprintable name>` and counted in `skipped_names`,
+    /// added to what the worker skipped itself. Printable names, a single
+    /// space or a slash in them included, are shown as they are.
+    #[test]
+    fn an_unprintable_name_is_replaced_and_counted_not_refused() {
+        for name in [
+            "my table",
+            "a/b",
+            "x-y.z:1",
+            "ROWID",
+            "a".repeat(128).as_str(),
+            "~!@#$%^&*()+=[]{}|;,<>?",
+        ] {
+            assert!(is_schema_name(name), "{name}");
+        }
+        for name in [
+            "",
+            " lead",
+            "trail ",
+            "two  spaces",
+            "tab\there",
+            "new\nline",
+            "nul\0name",
+            "say \"hi\"",
+            "it's",
+            "back`tick",
+            "back\\slash",
+            "caf\u{e9}",
+            "\u{7f}",
+            "a".repeat(129).as_str(),
+        ] {
+            assert!(!is_schema_name(name), "{name:?}");
+        }
+
+        let mut report = schema_report();
+        report["skipped_names"] = json!(2);
+        report["tables"][0]["name"] = json!("Dinner on \"Friday\"");
+        report["tables"][1]["columns"][1] = json!("caf\u{e9}");
+        report["tables"][1]["columns"][2] = json!("tab\there");
+        report["tables"][2]["name"] = json!("my table");
+        let shown = mail_disk_report(&bytes(&report), true).expect("a report, not a refusal");
+        assert_eq!(
+            shown["skipped_names"], 5,
+            "2 from the worker and 3 here: {shown}"
+        );
+        assert_eq!(shown["tables"][0]["name"], UNPRINTABLE_NAME);
+        assert_eq!(
+            shown["tables"][1]["columns"],
+            json!(["ROWID", UNPRINTABLE_NAME, UNPRINTABLE_NAME])
+        );
+        assert_eq!(shown["tables"][2]["name"], "my table");
+        assert_eq!(shown["tables"][0]["rows"], 912, "the shape kept");
+        let text = shown.to_string();
+        for leak in ["Dinner", "Friday", "caf", "\\t", "there"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+
+    /// int-bc6pqk#ac3: anything off the shape refuses the whole report: a
+    /// field that could hold a value, a name with a space or a slash, an
+    /// unknown state, a count that is not a count, and the wrong set of
+    /// keys for the mode.
+    #[test]
+    fn a_probe_report_off_its_shape_is_refused() {
+        let refused = |what: &str, edit: &dyn Fn(&mut Value), schema: bool| {
+            let mut report = schema_report();
+            if !schema {
+                report.as_object_mut().unwrap().remove("tables");
+            }
+            edit(&mut report);
+            assert_eq!(
+                mail_disk_report(&bytes(&report), schema),
+                None,
+                "{what}: {report}"
+            );
+        };
+        refused(
+            "a value-looking field",
+            &|r| r["subject"] = json!("Dinner on Friday"),
+            true,
+        );
+        refused(
+            "a value in a table entry",
+            &|r| r["tables"][0]["sample"] = json!("someone@example.com"),
+            true,
+        );
+        refused(
+            "a column that is not a string",
+            &|r| r["tables"][1]["columns"][1] = json!(7),
+            true,
+        );
+        refused(
+            "a table name that is not a string",
+            &|r| r["tables"][0]["name"] = json!(["messages"]),
+            true,
+        );
+        refused(
+            "skipped_names that is not a count",
+            &|r| r["skipped_names"] = json!("2"),
+            true,
+        );
+        refused(
+            "negative skipped_names",
+            &|r| r["skipped_names"] = json!(-1),
+            true,
+        );
+        refused(
+            "skipped_names without --schema",
+            &|r| r["skipped_names"] = json!(0),
+            false,
+        );
+        refused(
+            "an unknown stop",
+            &|r| r["stopped"] = json!("Users/x"),
+            false,
+        );
+        refused(
+            "a stop that is not a word",
+            &|r| r["stopped"] = json!(1),
+            true,
+        );
+        refused("a null stop", &|r| r["stopped"] = Value::Null, true);
+        refused("an unknown state", &|r| r["state"] = json!("denied"), true);
+        refused("an unknown state", &|r| r["state"] = json!("READY"), false);
+        refused(
+            "a state that is not a string",
+            &|r| r["state"] = json!(1),
+            false,
+        );
+        refused(
+            "a layout that names a path",
+            &|r| r["layout"] = json!("/Users/x"),
+            false,
+        );
+        refused(
+            "rows as text",
+            &|r| r["tables"][0]["rows"] = json!("912"),
+            true,
+        );
+        refused(
+            "negative rows",
+            &|r| r["tables"][0]["rows"] = json!(-1),
+            true,
+        );
+        refused("fractional ms", &|r| r["open_ms"] = json!(1.5), false);
+        refused(
+            "a missing key",
+            &|r| {
+                r.as_object_mut().unwrap().remove("count_ms");
+            },
+            false,
+        );
+        refused(
+            "tables without --schema",
+            &|r| r["tables"] = json!([]),
+            false,
+        );
+        refused(
+            "no tables with --schema",
+            &|r| {
+                r.as_object_mut().unwrap().remove("tables");
+            },
+            true,
+        );
+        refused("tables not a list", &|r| r["tables"] = json!({}), true);
+        assert_eq!(mail_disk_report(b"not json", false), None);
+        assert_eq!(mail_disk_report(b"[\"ready\"]", false), None);
+        assert_eq!(mail_disk_report(b"", false), None);
     }
 }

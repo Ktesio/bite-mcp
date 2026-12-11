@@ -1528,9 +1528,15 @@ fn doctor_exits_2_while_a_crawl_is_blocked_and_0_after() {
     assert!(home.calls().is_empty(), "doctor asks nothing of launchd");
     assert!(opened(&home).is_empty(), "and opens nothing");
     let asked = crawl_calls(&home);
-    assert!(!asked.is_empty(), "the worker's Mail check ran");
     assert!(
-        asked.iter().all(|args| args == "--probe-mail"),
+        asked.iter().any(|args| args == "--probe-mail"),
+        "the worker's Mail check ran: {asked:?}"
+    );
+    // Beside it, the Mail disk probe (int-bc6pqk#ac3), which asks nothing.
+    assert!(
+        asked
+            .iter()
+            .all(|args| args == "--probe-mail" || args == "--mail-disk-probe"),
         "never with the flag that asks: {asked:?}"
     );
 }
@@ -1624,4 +1630,317 @@ fn daemon_probe_records_a_grant_and_reports_a_refusal() {
         home.calls().is_empty(),
         "a probe a person runs asks nothing of launchd"
     );
+}
+
+// ── Mail's own database on disk (int-bc6pqk#ac3) ──
+
+const FULL_DISK_ACCESS_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+
+/// The stand-in crawl worker (the fake helper, named `bite-crawl`) in the
+/// data dir, its Mail disk probe answering `said`: a state token, or a
+/// whole report to print as it is. Installed once: a binary copied over
+/// in place may be refused at its next start (its code signature).
+fn mail_disk_worker(home: &Home, said: &str) {
+    let data = data_dir(home);
+    if !data.join("bin").join("bite-crawl").exists() {
+        common::install_worker(&data, &common::fake_helper_path());
+    }
+    std::fs::write(data.join("fake-mail-disk"), said).expect("the probe's answer");
+}
+
+/// The clock as the worker stamps `mail_disk_at_ms`, `ago` back.
+fn stamp_ms(ago: Duration) -> u64 {
+    (SystemTime::now() - ago)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_millis() as u64
+}
+
+/// A crawl state whose `mail_disk` the indexer's worker stamped a minute
+/// ago: fresh, so doctor and the status show it.
+fn done_with_mail_disk(token: &str) -> Value {
+    json!({
+        "state": "done", "failures": 0, "mail_disk": token,
+        "mail_disk_at_ms": stamp_ms(Duration::from_secs(60)),
+    })
+}
+
+/// The `mail disk reads` lines of a human report.
+fn mail_disk_lines(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("mail disk reads"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// int-bc6pqk#ac3: `bite doctor` reports Mail's database in two views, the
+/// probe it runs as its child (this terminal) and the crawl state's token
+/// (the indexer), each one of the four tokens, and exits 0 for every one:
+/// a fallback to Apple Events is not a problem. The human line is ✓ or ○,
+/// never ✗, says whose view it is, and splits when the views differ. A
+/// probe that prints anything but its report is no view. Nothing is
+/// opened and launchd is asked nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_reports_mail_disk_in_two_views_and_exits_0_for_each_state() {
+    let home = Home::new();
+    for token in ["ready", "no_access", "not_found", "unknown_schema"] {
+        mail_disk_worker(&home, token);
+        crawl_state(&home, done_with_mail_disk(token));
+        let out = doctor(&home, &["--json"]);
+        let report = ok(&out, &format!("bite doctor --json ({token})"));
+        assert_eq!(
+            report["mail_disk"],
+            json!({ "terminal": token, "indexer": token }),
+            "{token}"
+        );
+        assert_eq!(report["problems"], 0, "{token}: {report}");
+
+        let out = doctor(&home, &[]);
+        assert_eq!(out.status.code(), Some(0), "{token}: {}", said(&out));
+        let lines = mail_disk_lines(&out);
+        assert_eq!(lines.len(), 1, "{token}: {lines:?}");
+        assert!(
+            lines[0].contains("mail disk reads (this terminal and the indexer)"),
+            "{token}: {lines:?}"
+        );
+        assert!(
+            lines[0].contains(if token == "ready" { '✓' } else { '○' }),
+            "{token}: {lines:?}"
+        );
+        assert!(!lines[0].contains('✗'), "{token}: {lines:?}");
+    }
+    let out = doctor(&home, &[]);
+    assert!(
+        said(&out).contains("`bite doctor --mail-disk`"),
+        "unknown_schema names the command: {}",
+        said(&out)
+    );
+
+    // The views differ: one line each, the terminal's saying so.
+    mail_disk_worker(&home, "no_access");
+    crawl_state(&home, done_with_mail_disk("ready"));
+    let out = doctor(&home, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let lines = mail_disk_lines(&out);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].contains("○") && lines[0].contains("(this terminal)"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains("✓") && lines[1].contains("(the indexer)"),
+        "{lines:?}"
+    );
+    let printed = said(&out);
+    assert!(printed.contains("Full Disk Access"), "{printed}");
+    assert!(printed.contains("`bite doctor --fix`"), "{printed}");
+    assert!(
+        printed.contains("checks the terminal doctor runs in, not the indexer"),
+        "{printed}"
+    );
+
+    // A probe that prints a value is no view; a crawl state without the
+    // key is none either.
+    mail_disk_worker(
+        &home,
+        r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","subject":"Dinner on Friday"}"#,
+    );
+    crawl_state(&home, json!({ "state": "done", "failures": 0 }));
+    let out = doctor(&home, &["--json"]);
+    let report = ok(&out, "bite doctor --json");
+    assert_eq!(
+        report["mail_disk"],
+        json!({ "terminal": null, "indexer": null })
+    );
+    assert!(!said(&out).contains("Dinner"), "{}", said(&out));
+    assert!(mail_disk_lines(&doctor(&home, &[])).is_empty());
+
+    assert!(home.calls().is_empty(), "doctor asks nothing of launchd");
+    assert!(opened(&home).is_empty(), "and opens nothing");
+}
+
+/// int-bc6pqk#ac3: `bite doctor --mail-disk` runs the worker's probe with
+/// `--schema` and prints its report, table and column names and counts
+/// only, with a note on stderr of what it holds and how to send it. A
+/// report off its shape (a field that holds a value, a table name with a
+/// space or a slash, an unknown state) prints nothing on stdout, says so
+/// and exits 1, and so does a data dir with no worker.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_mail_disk_prints_the_schema_report_and_refuses_any_other() {
+    let home = Home::new();
+    let out = doctor(&home, &["--mail-disk"]);
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(out.stdout.is_empty(), "{}", said(&out));
+    assert!(
+        said(&out).contains("`bite install-helper --force`"),
+        "{}",
+        said(&out)
+    );
+
+    mail_disk_worker(&home, "ready");
+    let out = doctor(&home, &["--mail-disk", "--json"]);
+    let report = ok(&out, "bite doctor --mail-disk --json");
+    assert_eq!(
+        report,
+        json!({
+            "count_ms": 2,
+            "layout": "envelope-v1",
+            "open_ms": 1,
+            "skipped_names": 0,
+            "state": "ready",
+            "tables": [
+                { "name": "addresses", "columns": ["ROWID", "address", "comment"], "rows": 3 },
+                { "name": "messages", "columns": ["ROWID", "subject", "sender", "date_received", "mailbox", "read"], "rows": 3 },
+            ],
+        })
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("only table and column names, row counts and timings: no mail"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("attach it to an issue"), "{stderr}");
+    // Without --json the same report, pretty.
+    let out = doctor(&home, &["--mail-disk"]);
+    let pretty: Value = serde_json::from_slice(&out.stdout).expect("the report");
+    assert_eq!(pretty, report);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\n  "));
+
+    for (what, printed) in [
+        (
+            "a field that holds a value",
+            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","tables":[{"name":"messages","columns":["subject"],"rows":1,"sample":"Dinner on Friday"}]}"#,
+        ),
+        (
+            "a table name that is not a string",
+            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"ready","tables":[{"name":["Dinner on Friday"],"columns":[],"rows":1}]}"#,
+        ),
+        (
+            "an unknown stop",
+            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"unknown_schema","stopped":"Users/someone","tables":[]}"#,
+        ),
+        (
+            "an unknown state",
+            r#"{"count_ms":0,"layout":null,"open_ms":1,"state":"Dinner on Friday","tables":[]}"#,
+        ),
+    ] {
+        mail_disk_worker(&home, printed);
+        let out = doctor(&home, &["--mail-disk"]);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", said(&out));
+        assert!(out.stdout.is_empty(), "{what}: {}", said(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("the probe's output was not the expected shape"),
+            "{what}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Dinner") && !stderr.contains("someone"),
+            "{what}: {stderr}"
+        );
+    }
+
+    // A name that may not print as it reads is replaced and counted, and
+    // the report, most needed when the layout is unknown, still prints.
+    mail_disk_worker(
+        &home,
+        r#"{"count_ms":0,"layout":null,"open_ms":1,"skipped_names":1,"state":"unknown_schema","tables":[{"name":"Dinner \"on\" Friday","columns":["ok col","caf\u00e9"],"rows":1}]}"#,
+    );
+    let out = doctor(&home, &["--mail-disk", "--json"]);
+    let report = ok(&out, "bite doctor --mail-disk --json, a name replaced");
+    assert_eq!(
+        report["tables"],
+        json!([{ "name": "<unprintable name>", "columns": ["ok col", "<unprintable name>"], "rows": 1 }])
+    );
+    assert_eq!(report["skipped_names"], 3, "{report}");
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !printed.contains("Dinner") && !printed.contains("caf"),
+        "{printed}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`skipped_names` counts names"),
+        "{}",
+        said(&out)
+    );
+    assert!(home.calls().is_empty(), "launchd was asked nothing");
+    assert!(opened(&home).is_empty(), "nothing was opened");
+}
+
+/// int-bc6pqk#ac3, dec-6z25pd: with the indexer's view `no_access`, `bite
+/// doctor --fix` opens only the Full Disk Access pane, says the grant goes
+/// to the `bite` `bite daemon status` names, and asks launchd nothing:
+/// nothing can ask for Full Disk Access. The terminal's view opens
+/// nothing: it is not what reads Mail for the index. Exit 0 both times.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_fix_opens_full_disk_access_for_the_indexers_mail_disk_and_asks_nothing() {
+    let home = Home::new();
+    ok(&home.daemon("install"), "bite daemon install");
+    let before = home.calls().len();
+    mail_disk_worker(&home, "ready");
+    crawl_state(&home, done_with_mail_disk("no_access"));
+    set_plist_time(&home.plist(), SystemTime::now());
+
+    let out = doctor(&home, &["--fix", "--json"]);
+    let report = ok(&out, "bite doctor --fix --json");
+    assert_eq!(report["problems"], 0, "{report}");
+    assert_eq!(
+        report["mail_disk"],
+        json!({ "terminal": "ready", "indexer": "no_access" })
+    );
+    assert_eq!(
+        home.calls()[before..],
+        [] as [String; 0],
+        "no launchctl: nothing asks for Full Disk Access"
+    );
+    assert_eq!(opened(&home), [FULL_DISK_ACCESS_PANE], "only that pane");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Mail's own database needs Full Disk Access"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the `bite` that `bite daemon status` names under `program`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("asked launchd"), "{stderr}");
+
+    // The terminal without it and the indexer with it: nothing opens.
+    mail_disk_worker(&home, "no_access");
+    crawl_state(&home, done_with_mail_disk("ready"));
+    set_plist_time(&home.plist(), SystemTime::now());
+    let out = doctor(&home, &["--fix", "--json"]);
+    ok(&out, "bite doctor --fix --json");
+    assert_eq!(opened(&home).len(), 1, "nothing more opened");
+    assert_eq!(home.calls()[before..], [] as [String; 0]);
+
+    // The indexer's `no_access` stamped over an hour ago, ahead of the
+    // clock, or not at all: not fresh, so unknown, and nothing opens.
+    for at in [
+        json!(stamp_ms(Duration::from_secs(2 * 3600))),
+        json!(stamp_ms(Duration::ZERO) + 2 * 3600 * 1000),
+        Value::Null,
+    ] {
+        crawl_state(
+            &home,
+            json!({ "state": "done", "failures": 0, "mail_disk": "no_access", "mail_disk_at_ms": at }),
+        );
+        set_plist_time(&home.plist(), SystemTime::now());
+        let out = doctor(&home, &["--fix", "--json"]);
+        let report = ok(&out, "bite doctor --fix --json, a stale token");
+        assert_eq!(
+            report["mail_disk"]["indexer"],
+            Value::Null,
+            "{at}: {report}"
+        );
+        assert_eq!(opened(&home).len(), 1, "{at}: nothing more opened");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("Mail's own database needs"),
+            "{at}"
+        );
+    }
 }

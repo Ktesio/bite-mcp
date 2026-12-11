@@ -49,6 +49,19 @@
 //!   failures as they were, and exit 0
 //! - `fail`             report `failed` with the failure count raised, stage nothing
 //! - `crash`            exit non-zero after `running`, with no terminal state
+//!
+//! Every mode's first write also records `mail_disk`, as the worker's probe
+//! at the start of a pass does: the state a file `fake-mail-disk` in the
+//! data dir names (`not_found` without one), stamped `mail_disk_at_ms` with
+//! the time of that write, and every later write keeps both.
+//!
+//! Named `bite-crawl`, it also answers the worker's one-shot probes that
+//! `bite doctor` runs, with no crawl behaviour set and nothing written:
+//! `--probe-mail` prints an authorized Mail with one account, and
+//! `--mail-disk-probe [--schema]` prints the Mail disk report
+//! (docs/protocol.md) whose state `fake-mail-disk` in the data dir it is
+//! installed in (`<data dir>/bin/bite-crawl`) names, or, when that file
+//! holds a JSON object, that object as it is.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -58,6 +71,24 @@ use std::process::exit;
 use serde_json::Value;
 
 fn main() {
+    // The worker's one-shot probes come first: `bite doctor` runs them
+    // with no crawl behaviour set, and they write nothing.
+    if executable_is_named_bite_crawl() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        match args.first().map(String::as_str) {
+            Some("--mail-disk-probe") => {
+                fake_mail_disk_probe(args.iter().any(|arg| arg == "--schema"))
+            }
+            Some("--probe-mail") => {
+                println!(
+                    "{}",
+                    serde_json::json!({ "mail_automation": "authorized", "accounts": 1 })
+                );
+                exit(0);
+            }
+            _ => {}
+        }
+    }
     // The crawl stand-in shares this binary and nothing else: it never
     // speaks the helper protocol.
     if let (Ok(mode), Ok(dir)) = (
@@ -214,9 +245,75 @@ fn main() {
 /// Serializes response printing across handler threads.
 static PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Stand in for `bite-crawl`. Same files as the real worker writes
-/// (`batches/*.jsonl`, `crawl-state.json`), written the same way: born
-/// 0600, through a temporary and a rename. Never returns.
+/// The four words of the worker's Mail disk probe (dec-sq1dyx).
+const MAIL_DISK_STATES: [&str; 4] = ["ready", "no_access", "not_found", "unknown_schema"];
+
+/// The data dir of a stand-in installed as `<data dir>/bin/bite-crawl`.
+fn worker_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.to_path_buf())
+}
+
+/// What `fake-mail-disk` in the data dir says, trimmed: a state token, or
+/// a whole report to print as it is (it starts with `{`). `not_found`
+/// when there is no such file.
+fn fake_mail_disk(data: Option<&Path>) -> String {
+    data.and_then(|data| std::fs::read_to_string(data.join("fake-mail-disk")).ok())
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|| "not_found".to_string())
+}
+
+/// The token the stand-in crawl worker records as `mail_disk`: the state
+/// `fake-mail-disk` names, or a report's `state`, when it is one of the
+/// four; None otherwise, and the file's own is kept.
+fn fake_mail_disk_token(data: &Path) -> Option<String> {
+    let said = fake_mail_disk(Some(data));
+    let state = if said.starts_with('{') {
+        serde_json::from_str::<Value>(&said)
+            .ok()?
+            .get("state")?
+            .as_str()?
+            .to_string()
+    } else {
+        said
+    };
+    MAIL_DISK_STATES.contains(&state.as_str()).then_some(state)
+}
+
+/// `bite-crawl --mail-disk-probe [--schema]`: the worker's report, one
+/// JSON object with sorted keys, its state from `fake-mail-disk` in the
+/// data dir (`not_found` without one). A `ready` database has two tables
+/// with `--schema`; any other state none. A file holding a report (`{...}`)
+/// is printed as it is, so a test can hand doctor a report of any shape.
+/// Reads only; exits 0, as the worker does whatever the state.
+fn fake_mail_disk_probe(schema: bool) -> ! {
+    let said = fake_mail_disk(worker_data_dir().as_deref());
+    if said.starts_with('{') {
+        println!("{said}");
+        exit(0);
+    }
+    let ready = said == "ready";
+    let mut report = serde_json::json!({
+        "count_ms": if schema && ready { 2 } else { 0 },
+        "layout": if ready { Value::from("envelope-v1") } else { Value::Null },
+        "open_ms": 1,
+        "state": said,
+    });
+    if schema {
+        report["skipped_names"] = Value::from(0);
+        report["tables"] = if ready {
+            serde_json::json!([
+                { "name": "addresses", "columns": ["ROWID", "address", "comment"], "rows": 3 },
+                { "name": "messages", "columns": ["ROWID", "subject", "sender", "date_received", "mailbox", "read"], "rows": 3 },
+            ])
+        } else {
+            serde_json::json!([])
+        };
+    }
+    println!("{report}");
+    exit(0);
+}
+
 /// Is this binary running under the name a test gives the crawl worker?
 fn executable_is_named_bite_crawl() -> bool {
     std::env::current_exe()
@@ -225,6 +322,9 @@ fn executable_is_named_bite_crawl() -> bool {
         .unwrap_or(false)
 }
 
+/// Stand in for `bite-crawl`. Same files as the real worker writes
+/// (`batches/*.jsonl`, `crawl-state.json`), written the same way: born
+/// 0600, through a temporary and a rename. Never returns.
 fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -308,11 +408,13 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         })
     }
     /// The keys every write carries from the file unless it moves them.
-    const CARRIED: [&str; 4] = [
+    const CARRIED: [&str; 6] = [
         "mail_completed_at",
         "backfill_edge_ms",
         "backfill_complete",
         "mirrors",
+        "mail_disk",
+        "mail_disk_at_ms",
     ];
 
     /// The crawl state the file holds, as an object (empty when there is
@@ -459,16 +561,16 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     drop(args_log);
 
     let job = format!("fake-{pid}");
-    // The pass begins: `running`, every mirror pending.
+    // The pass begins: `running`, every mirror pending, and what the probe
+    // saw of Mail's database, before anything talks to Mail.
     let start_ms = now_ms();
     let begun = begun_mirrors(&data, &job, start_ms);
-    write_state(
-        &data,
-        &job,
-        "running",
-        0,
-        serde_json::json!({ "mirrors": begun }),
-    );
+    let mut first = serde_json::json!({ "mirrors": begun });
+    if let Some(token) = fake_mail_disk_token(&data) {
+        first["mail_disk"] = Value::from(token);
+        first["mail_disk_at_ms"] = Value::from(start_ms);
+    }
+    write_state(&data, &job, "running", 0, first);
     let failed = |data: &Path| {
         write_state(
             data,
