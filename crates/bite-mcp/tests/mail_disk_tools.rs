@@ -41,6 +41,10 @@ impl Mcp {
             .prefix("bite-mail-disk-")
             .tempdir()
             .expect("isolated data dir");
+        Self::start_in(home, env)
+    }
+
+    fn start_in(home: tempfile::TempDir, env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bite"));
         cmd.arg("mcp")
             .env("BITE_HELPER_BIN", common::fake_helper_path())
@@ -302,4 +306,121 @@ fn the_cli_continues_on_the_existing_path_after_a_fallback() {
     assert!(accounts.get("source").is_none());
     let search = cli(home.path(), &env, &["mail", "search"]);
     assert_eq!(search["disk_fallback"], json!("no_access"));
+}
+
+/// What every way of not answering looks like to the caller: the tool still
+/// answers on the existing path, with `helper_error`, and no error.
+fn assert_helper_error_fallback(mcp: &mut Mcp, label: &str) {
+    for tool in TOOLS {
+        let result = mcp.call(tool, args(tool));
+        assert_eq!(result["isError"], json!(false), "{label} {tool}: {result}");
+        let value = &result["structuredContent"];
+        assert_eq!(
+            value["disk_fallback"],
+            json!("helper_error"),
+            "{label} {tool}"
+        );
+        assert_ne!(value["source"], json!("disk"), "{label} {tool}");
+    }
+    // The search without force_live takes the empty-index degrade branch.
+    let result = mcp.call("mail_messages_search", json!({ "mailbox": "INBOX" }));
+    assert_eq!(result["isError"], json!(false), "{label} degrade: {result}");
+    assert_eq!(
+        result["structuredContent"]["disk_fallback"],
+        json!("helper_error"),
+        "{label} degrade"
+    );
+}
+
+// int-gjwx9v#ac2
+#[test]
+fn a_helper_that_dies_in_the_disk_call_is_replaced_for_the_fallback() {
+    let mut mcp = Mcp::start(&[("BITE_FAKE_MAIL_DISK", "die")]);
+    assert_helper_error_fallback(&mut mcp, "die");
+}
+
+// int-gjwx9v#ac2
+#[test]
+fn a_helper_that_never_answers_the_disk_call_is_a_fallback_after_the_bound() {
+    let mut mcp = Mcp::start(&[
+        ("BITE_FAKE_MAIL_DISK", "hang"),
+        ("BITE_MAIL_DISK_TIMEOUT_MS", "300"),
+    ]);
+    assert_helper_error_fallback(&mut mcp, "hang");
+}
+
+// int-gjwx9v#ac2
+#[test]
+fn a_reply_that_is_neither_a_disk_answer_nor_a_known_token_is_a_helper_error() {
+    for mode in [
+        "garbage_array",
+        "garbage_number",
+        "garbage_error",
+        "garbage_source",
+        "garbage_token",
+        "garbage_nonstring",
+    ] {
+        let mut mcp = Mcp::start(&[("BITE_FAKE_MAIL_DISK", mode)]);
+        assert_helper_error_fallback(&mut mcp, mode);
+    }
+}
+
+// int-gjwx9v#ac2
+#[test]
+fn the_live_gate_defers_with_the_token_and_no_source() {
+    let mut mcp = Mcp::start(&[("BITE_FAKE_MAIL_DISK", "no_access")]);
+    for (tool, params) in [
+        ("mail_accounts", json!({})),
+        ("mail_mailboxes_list", json!({})),
+    ] {
+        let result = mcp.call(tool, params);
+        assert_eq!(result["isError"], json!(false), "{tool}: {result}");
+        let value = &result["structuredContent"];
+        assert_eq!(value["deferred"], json!(true), "{tool}");
+        assert_eq!(value["disk_fallback"], json!("no_access"), "{tool}");
+        assert!(value.get("source").is_none(), "{tool}: {value}");
+    }
+}
+
+// int-gjwx9v#ac2
+#[test]
+fn a_live_search_that_times_out_is_not_ready_with_the_token() {
+    let mut mcp = Mcp::start(&[
+        ("BITE_FAKE_MAIL_DISK", "unsupported"),
+        ("BITE_FAKE_MAIL_LIVE_SLEEP_MS", "4000"),
+        ("BITE_TIMEOUT_SECS", "1"),
+    ]);
+    let result = mcp.call("mail_messages_search", json!({ "mailbox": "INBOX" }));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let value = &result["structuredContent"];
+    assert_eq!(value["disk_fallback"], json!("unsupported"), "{value}");
+    assert_eq!(value["source"], json!("not_ready"), "{value}");
+}
+
+// int-gjwx9v#ac2
+#[cfg(target_os = "macos")]
+#[test]
+fn an_index_hit_keeps_its_source_and_gains_the_token() {
+    let home = tempfile::Builder::new()
+        .prefix("bite-mail-disk-")
+        .tempdir()
+        .expect("isolated data dir");
+    let batches = home.path().join("Library/Application Support/bite/batches");
+    std::fs::create_dir_all(&batches).unwrap();
+    let at: u64 = 1_900_000_000_000;
+    let row = json!({
+        "app": "mail", "id": "m1", "account": "Fake", "container": "INBOX",
+        "title": "Hello", "content": "hello there", "participants": "a@example.com",
+        "start_ms": at, "updated_ms": at,
+    });
+    std::fs::write(batches.join("crawl-1-0.jsonl"), format!("{row}\n")).unwrap();
+    // `index status` ingests what is staged.
+    let status = cli(home.path(), &[], &["index", "status"]);
+    assert_eq!(status["pending_batches"], json!(0), "{status}");
+    let mut mcp = Mcp::start_in(home, &[("BITE_FAKE_MAIL_DISK", "no_access")]);
+    let result = mcp.call("mail_messages_search", json!({ "mailbox": "INBOX" }));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let value = &result["structuredContent"];
+    assert_eq!(value["source"], json!("index"), "{value}");
+    assert_eq!(value["disk_fallback"], json!("no_access"));
 }

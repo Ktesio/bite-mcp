@@ -306,12 +306,33 @@ fn mail_fixture(method: &str, disk: bool) -> Option<Value> {
 fn fake_mail_reply(method: &str, id: &Value) -> Option<Value> {
     if method.starts_with("mail.disk_") {
         let mode = fake_mail_disk_mode()?;
-        let result = if mode == "ready" {
-            mail_fixture(method, false)?
-        } else {
-            serde_json::json!({ "fallback": mode })
+        let result = match mode.as_str() {
+            "ready" => mail_fixture(method, false)?,
+            // The helper dies in the call, before any reply.
+            "die" => exit(1),
+            // The helper never answers this call (or any after it).
+            "hang" => loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            },
+            // Replies that are no disk answer and no fallback token.
+            "garbage_array" => serde_json::json!([1, 2]),
+            "garbage_number" => serde_json::json!(7),
+            "garbage_error" => serde_json::json!({ "error": { "code": "x", "message": "y" } }),
+            "garbage_source" => serde_json::json!({ "source": "apple", "accounts": [] }),
+            "garbage_token" => serde_json::json!({ "fallback": "mystery" }),
+            "garbage_nonstring" => serde_json::json!({ "fallback": 5 }),
+            _ => serde_json::json!({ "fallback": mode }),
         };
         return Some(serde_json::json!({ "id": id, "result": result }));
+    }
+    if method == "mail.messages_search" {
+        // A live search that outlasts the caller's window.
+        if let Some(ms) = std::env::var("BITE_FAKE_MAIL_LIVE_SLEEP_MS")
+            .ok()
+            .and_then(|ms| ms.parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
     }
     let apple_events = matches!(
         method,

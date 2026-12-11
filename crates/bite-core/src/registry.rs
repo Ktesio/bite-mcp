@@ -258,12 +258,12 @@ pub static TOOLS: &[Tool] = &[
         ]),
 
     // ─── Mail ───────────────────────────────────────────────────────────────
-    t("mail_accounts", App::Mail, "mail.accounts", "List configured mail accounts. Returns fast deferred feedback while indexing runs unless force_live.", ps![ParamSpec::opt("force_live", ParamKind::Bool, "accept a slow live query during indexing")]),
+    t("mail_accounts", App::Mail, "mail.accounts", "List configured mail accounts. Asks Mail's own database first (milliseconds, Mail need not run): the reply then carries `source: \"disk\"`. Otherwise Apple Events answer (fast deferred feedback while indexing runs unless force_live) and the reply carries `disk_fallback` with a reason.", ps![ParamSpec::opt("force_live", ParamKind::Bool, "accept a slow live query during indexing")]),
     t("mail_mailboxes_list", App::Mail, "mail.mailboxes",
-        "List mailboxes (with unread counts).",
+        "List mailboxes (with unread counts). Asks Mail's own database first (milliseconds, Mail need not run): the reply then carries `source: \"disk\"`. Otherwise Apple Events answer and the reply carries `disk_fallback` with a reason.",
         ps![ParamSpec::opt("account", ParamKind::Str, "account name filter")]),
     t("mail_messages_search", App::Mail, "mail.messages_search",
-        "Search messages in a mailbox, newest first. Served from the entity index (instant) once indexing completes; while indexing runs, returns fast deferred feedback unless force_live. Message bodies are not included — use mail_message_get.",
+        "Search messages in a mailbox, newest first. Asks Mail's own database first (milliseconds, Mail need not run): the reply then carries `source: \"disk\"`. Otherwise the entity index answers once indexing completes (instant), or fast deferred feedback while it runs unless force_live, and the reply carries `disk_fallback` with a reason. Message bodies are not included — use mail_message_get.",
         ps![
             ParamSpec::opt("force_live", ParamKind::Bool, "accept a slow live Apple Events query even while indexing is in progress"),
             ParamSpec::opt("account", ParamKind::Str, "account name filter"),

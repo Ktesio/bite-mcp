@@ -763,7 +763,7 @@ fn mail_read(handle: &mut BridgeHandle, tool: &str, params: Value) -> Result<Val
         None => call(handle, tool, params)?,
     };
     Ok(match token {
-        Some(token) => crate::maildisk::annotate(tool, value, &token),
+        Some(token) => crate::maildisk::annotate(tool, value, &token, false),
         None => value,
     })
 }
