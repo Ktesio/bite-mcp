@@ -358,6 +358,14 @@ public enum MailCrawler {
         return (reason, probe)
     }
 
+    /// The `mail_disk` token the state file holds, nil when it holds none or
+    /// one outside the vocabulary (a file edited, or written by another build).
+    static func existingMailDisk() -> MailDiskState? {
+        guard let data = try? Data(contentsOf: statePath()),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return (obj["mail_disk"] as? String).flatMap(MailDiskState.init(rawValue:))
+    }
+
     /// `reason` and `probe` (additive keys, dec-39q2g1) are written only
     /// when given: they describe this one write, so a later `running` or
     /// `done` carries none. The one exception is a `blocked` write that
@@ -466,6 +474,12 @@ public enum MailCrawler {
         // began no pass (a bulk job) carries the record it found, as it was.
         if let mirrors = MirrorLog.shared.current() {
             dict["mirrors"] = mirrors
+        }
+        // What the crawl pass saw of Mail's database on disk (`mail_disk`,
+        // MailDiskLog): set once at the start of the pass, then kept like
+        // the cursor; a bulk job or a filtered crawl copies the file's.
+        if let disk = (coversAllMail ? MailDiskLog.shared.current() : nil) ?? existingMailDisk() {
+            dict["mail_disk"] = disk.rawValue
         }
         var block = (reason: reason, probe: probe)
         if state == "blocked" && reason == nil && probe == nil {

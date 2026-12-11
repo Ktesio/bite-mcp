@@ -16,6 +16,10 @@
 //                               only --ask may show the automation dialog,
 //                               and then the Calendar, Reminders,
 //                               Contacts and Notes automation dialogs too)
+//   --mail-disk-probe [--schema] whether Mail's own database can be read
+//                               here: one JSON object with the state token
+//                               and, with --schema, table names, column
+//                               names and row counts, never a value
 //
 // ALL Mail access happens in THIS process through the OSA transport
 // (NSAppleScript on a serialized executor — raw Apple Event sending returns
@@ -43,6 +47,8 @@ var setFlagged: Bool?
 var setJunk: Bool?
 var probeMail = false
 var askRequested = false
+var mailDiskProbe = false
+var mailDiskSchema = false
 
 func fatalArg(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("[worker] \(msg)\n".utf8))
@@ -136,8 +142,16 @@ while let arg = it.next() {
         setJunk = v
     case "--probe-mail": probeMail = true
     case "--ask": askRequested = true
+    case "--mail-disk-probe": mailDiskProbe = true
+    case "--schema": mailDiskSchema = true
     default: break
     }
+}
+if mailDiskProbe {
+    // Mail's database on disk (dec-7hgssw): read-only, no Apple Event, no
+    // path, account or value in the output; exits 0 whatever the state.
+    print(MailDisk.probe(schema: mailDiskSchema).json())
+    exit(0)
 }
 if probeMail {
     // Doctor diagnostic: can THIS binary read Mail data through OSA?
@@ -198,6 +212,14 @@ let progress: (String, Int, Int) -> Void = { state, processed, found in
 if workerMode == "crawl" {
     MirrorLog.shared.begin(jobID: jobID, atMs: Int64(Date().timeIntervalSince1970 * 1000),
                            excluding: skipMirrors)
+    // what Mail's database on disk looks like to this pass (`mail_disk`),
+    // probed before anything talks to Mail so it is there while Mail is
+    // closed; a crawl filtered to one mailbox copies the file's instead.
+    // The probe answers with a state whatever it finds and never fails the
+    // crawl.
+    if mailboxFilter == nil {
+        MailDiskLog.shared.begin { MailDisk.probe(schema: false) }
+    }
 }
 MailCrawler.writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil)
 

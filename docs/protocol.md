@@ -249,8 +249,9 @@ state and refreshes `updated_at`). Keys: `job_id`, `state`, `processed`,
 ms), `backfill_edge_ms` and `backfill_complete` (the backfill cursor, see
 Coverage below), `backfill_skip_count`, `backfill_skip_edge_ms` and
 `backfill_gaps` (the backfill's retry cap, see Coverage below; each absent
-while it has nothing to say), and on a `blocked` write only, `reason` and
-`probe`. The watermark, the cursor and the retry cap's keys are written
+while it has nothing to say), `mail_disk` (what the crawl pass saw of Mail's
+own database on disk, see below), and on a `blocked` write only, `reason`
+and `probe`. The watermark, the cursor and the retry cap's keys are written
 only by the crawl that moves them;
 every other write (heartbeats, `failed`, `cancelled`, bulk jobs, a crawl
 filtered to one mailbox) keeps what the file holds. Within the worker each
@@ -453,6 +454,58 @@ out); neither fails the crawl, and an empty list runs all five.
 job runs no mirrors and carries the record it found untouched. The record
 is additive: a state file with no `mirrors` key was last written by a
 worker that predates the record, or by a bulk job before any crawl pass.
+
+`mail_disk` is one token saying whether the worker could read Mail's own
+database on disk when its crawl pass began (dec-bjyev8, dec-7hgssw):
+
+| token | meaning |
+|-------|---------|
+| `ready` | the database opened read-only and a known layout recognized its tables and columns |
+| `no_access` | the Mail folder, a version folder or the database file was refused (EPERM or EACCES on its own `stat`, listing or read-only `open`): the process has no Full Disk Access |
+| `not_found` | there is no `Library/Mail` under HOME, or no `V<n>/MailData/Envelope Index` in it |
+| `unknown_schema` | the file is there but is not a database SQLite can read, its table list could not be read (a lock, an I/O error or CANTOPEN that did not clear on a second try 200 ms later), or no known layout matches its tables |
+
+A crawl pass probes once, at its start, before anything talks to Mail (so
+the key is there while Mail is closed), and its first write records the
+token; every later write of the pass keeps it, and a bulk job or a crawl
+filtered to one mailbox copies the file's untouched, like the cursor. A
+probe that fails never fails the crawl. The key is additive: a state file
+without it was written by a worker that predates it, or by a bulk job
+before any crawl pass; a token outside the four is not carried. The key
+names no path, account or mailbox. No SQLite error is ever `no_access`.
+
+`bite-crawl --mail-disk-probe [--schema]` prints the same probe as one JSON
+object with sorted keys and exits 0 whatever the state. It reads the
+highest-numbered `<HOME>/Library/Mail/V<n>` that holds `MailData/Envelope
+Index` (HOME as the process has it). Keys: `state` (the token), `layout`
+(the name of the layout that recognized the database, null otherwise),
+`open_ms` (finding, opening and reading the table and column names),
+`count_ms` (the row counts, 0 when none were taken), and with `--schema`
+only, `tables`: every table but SQLite's own (`sqlite_*`), sorted by name,
+each `{name, columns, rows}` with its declared columns in order and its
+row count (null when the count could not be taken), an empty list when
+nothing could be read. It never prints a cell value, a path, an account, a
+mailbox or a subject: names and counts only, so a person can share it. The
+database is opened read-only with a busy timeout (`SQLITE_OPEN_READONLY`):
+nothing is created, written or checkpointed beside it, and no statement
+but reads of `sqlite_master`, `pragma_table_info` and `COUNT(*)` runs. A
+WAL database whose `-wal` and `-shm` are gone (Mail closed) says CANTOPEN
+to a read-only connection; it is then opened as `immutable` through a
+`file:` URI, only while Mail is not running (seen through the running
+applications, no Apple Event, so Mail is never launched), since immutable
+is safe only with no writer.
+
+A layout is data: named required tables, each with required columns
+(case-sensitive). The first layout whose every required table and column
+the database has is the answer; extra tables and columns never fail a
+match, and a table's rowid counts as its `ROWID` column whether or not it
+is declared (`tables` lists only declared columns). The one layout today,
+`envelope-v1`, requires `messages` (`ROWID`, `subject`, `sender`,
+`date_received`, `mailbox`, `read`), `mailboxes` (`ROWID`, `url`),
+`subjects` (`ROWID`, `subject`) and `addresses` (`ROWID`, `address`). It
+is a community-documented guess at the Envelope Index, not seen on macOS 27,
+until the output of a real probe run in a Terminal with Full Disk Access
+confirms it; a layout learned from that output is a change to the list.
 
 ### `index_status` shape
 
