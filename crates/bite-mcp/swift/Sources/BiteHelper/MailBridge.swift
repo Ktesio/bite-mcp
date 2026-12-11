@@ -1,5 +1,6 @@
 import Foundation
 import ScriptingBridge
+import BiteCrawlCore
 
 /// Apple Mail via dynamic ScriptingBridge.
 ///
@@ -15,6 +16,93 @@ let MAIL_BUNDLE = "com.apple.mail"
 
 private func mailApp() throws -> SBApplication {
     try sbApp(bundleID: MAIL_BUNDLE, name: "Mail")
+}
+
+/// The reader the `mail.disk_*` methods use. A test points it at fixture
+/// folders; the default reads the real home and asks whether Mail runs.
+enum MailDiskHook {
+    static var reader: () -> MailDiskReader = {
+        MailDiskReader(source: MailDiskReadSource(home: MailDisk.home(), mailRunning: { MailDisk.isMailRunning() }))
+    }
+}
+
+/// `mail.disk_accounts`, `mail.disk_mailboxes` and `mail.disk_messages_search`
+/// (int-gjwx9v): the Apple Events handlers' JSON from Mail's own database,
+/// plus `"source": "disk"`; or `{"fallback": "<reason>"}`, an ordinary
+/// answer and never an error, when the disk cannot answer. Nothing here
+/// touches `mailApp()`, ScriptingBridge or an AppleScript, so Mail is never
+/// launched. A fallback names no path, account or address.
+enum MailDiskRPC {
+    static func fallback(_ reason: String) -> [String: Any] { ["fallback": reason] }
+
+    /// A reader's failure as the reason token (the reader only throws its own type).
+    static func reason(_ error: Error) -> String {
+        (error as? MailDiskReadError)?.token ?? MailDiskReadError.queryError.token
+    }
+
+    private static func present(_ p: [String: Any], _ key: String) -> Bool {
+        p[key] != nil && !(p[key] is NSNull)
+    }
+
+    /// True when `key` is given with a type the disk path cannot honour.
+    private static func mistyped(_ p: [String: Any], strings: [String], bools: [String], ints: [String]) -> Bool {
+        strings.contains { present(p, $0) && !(p[$0] is String) }
+            || bools.contains { present(p, $0) && !(p[$0] is Bool) }
+            || ints.contains { present(p, $0) && !(p[$0] is NSNumber) }
+    }
+
+    static func accounts(_ params: [String: Any]) -> [String: Any] {
+        do {
+            let rows = try MailDiskHook.reader().accounts()
+            return ["accounts": rows.map { ["name": $0.name, "email": $0.email] as [String: Any] }, "source": "disk"]
+        } catch { return fallback(reason(error)) }
+    }
+
+    static func mailboxes(_ params: [String: Any]) -> [String: Any] {
+        if mistyped(params, strings: ["account"], bools: [], ints: []) { return fallback("unsupported") }
+        do {
+            let rows = try MailDiskHook.reader().mailboxes(account: J.optStr(params, "account"))
+            return ["mailboxes": rows.map { ["name": $0.name, "account": $0.account, "unread": $0.unread] as [String: Any] },
+                    "source": "disk"]
+        } catch { return fallback(reason(error)) }
+    }
+
+    static func search(_ params: [String: Any]) -> [String: Any] {
+        if present(params, "body"), !(params["body"] is String) || J.optStr(params, "body") != nil {
+            return fallback(params["body"] is String ? "body_filter" : "unsupported")
+        }
+        if mistyped(params, strings: ["account", "from", "to", "subject", "mailbox", "since", "until"],
+                    bools: ["unread", "flagged", "skip_count"], ints: ["limit"]) { return fallback("unsupported") }
+        let since: Date?, until: Date?
+        do { since = try D.optDate(params, "since"); until = try D.optDate(params, "until") } catch {
+            return fallback("unsupported")  // the Apple Events path words the invalid_params error
+        }
+        let limit = max(1, J.optInt(params, "limit") ?? 20)
+        let skipCount = J.optBool(params, "skip_count") ?? false
+        let query = MailDiskSearchQuery(
+            mailbox: J.optStr(params, "mailbox") ?? "INBOX", account: J.optStr(params, "account"),
+            from: J.optStr(params, "from"), to: J.optStr(params, "to"), subject: J.optStr(params, "subject"),
+            unread: J.optBool(params, "unread"), flagged: J.optBool(params, "flagged"),
+            since: since, until: until, limit: limit, skip: 0, skipCount: skipCount)
+        do {
+            let found = try MailDiskHook.reader().search(query)
+            let messages: [[String: Any]] = found.messages.map { m in
+                var d: [String: Any] = [
+                    "id": m.id, "mailbox": m.mailbox, "subject": m.subject, "from": m.from,
+                    "date": D.format(m.date) ?? "", "read": m.read, "flagged": m.flagged,
+                ]
+                if !m.to.isEmpty { d["to"] = m.to }
+                return d
+            }
+            let truncated = found.count.map { $0 > messages.count } ?? (messages.count == min(limit, MailDiskReader.maxLimit))
+            var out: [String: Any] = [
+                "messages": messages, "scanned": messages.count, "truncated": truncated,
+                "order": "newest_first", "source": "disk",
+            ]
+            if let count = found.count { out["count"] = count }
+            return out
+        } catch { return fallback(reason(error)) }
+    }
 }
 
 enum MailBridge {
@@ -186,6 +274,11 @@ enum MailBridge {
     // MARK: registration
 
     static func register(_ d: Dispatcher) {
+        // Answer from Mail's database, never over Apple Events (int-gjwx9v).
+        d.register("mail.disk_accounts") { MailDiskRPC.accounts($0.params) }
+        d.register("mail.disk_mailboxes") { MailDiskRPC.mailboxes($0.params) }
+        d.register("mail.disk_messages_search") { MailDiskRPC.search($0.params) }
+
         d.register("mail.accounts") { req in
             try withWatchdog(30) {
                 let app = try mailApp()

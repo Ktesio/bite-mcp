@@ -83,9 +83,9 @@ final class MailDiskTests: XCTestCase {
         exec(db, "PRAGMA journal_mode=\(journal)")
         exec(db, """
             CREATE TABLE messages (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, remote_id TEXT,
-                                   subject INTEGER, sender INTEGER, date_sent INTEGER, date_received INTEGER,
+                                   subject INTEGER, subject_prefix TEXT, sender INTEGER, date_sent INTEGER, date_received INTEGER,
                                    mailbox INTEGER, read INTEGER, flagged INTEGER, deleted INTEGER);
-            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT UNIQUE);
+            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT UNIQUE, unread_count INTEGER);
             CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
             CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT, comment TEXT);
             CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY, message INTEGER, address INTEGER,
@@ -139,10 +139,11 @@ final class MailDiskTests: XCTestCase {
     // ── the recognizer (int-bc6pqk#ac1) ──
 
     private static let envelope: [String: [String]] = [
-        "messages": ["ROWID", "subject", "sender", "date_received", "mailbox", "read"],
-        "mailboxes": ["ROWID", "url"],
+        "messages": ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted"],
+        "mailboxes": ["ROWID", "url", "unread_count"],
         "subjects": ["ROWID", "subject"],
-        "addresses": ["ROWID", "address"],
+        "addresses": ["ROWID", "address", "comment"],
+        "recipients": ["message", "address", "type"],
     ]
 
     /// int-bc6pqk#ac1: a schema with every required table and column of
@@ -167,7 +168,7 @@ final class MailDiskTests: XCTestCase {
     /// another case, matches no layout.
     func testARenamedOrMissingRequiredColumnIsUnknown() {
         var renamed = Self.envelope
-        renamed["messages"] = ["ROWID", "subject", "sender", "date_received", "mailbox_id", "read"]
+        renamed["messages"] = ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox_id", "read", "flagged", "deleted"]
         XCTAssertNil(MailDiskRecognizer.recognize(schema: renamed))
         var missing = Self.envelope
         missing["mailboxes"] = ["ROWID"]
@@ -220,7 +221,7 @@ final class MailDiskTests: XCTestCase {
             for table in tables { XCTAssertEqual(table.rows, Self.counts[table.name], table.name) }
             XCTAssertEqual(tables.first { $0.name == "addresses" }?.columns, ["ROWID", "address", "comment"])
             XCTAssertEqual(tables.first { $0.name == "messages" }?.columns,
-                           ["ROWID", "message_id", "remote_id", "subject", "sender", "date_sent", "date_received",
+                           ["ROWID", "message_id", "remote_id", "subject", "subject_prefix", "sender", "date_sent", "date_received",
                             "mailbox", "read", "flagged", "deleted"])
 
             let json = report.json()
@@ -258,7 +259,7 @@ final class MailDiskTests: XCTestCase {
         let report = probe(schema: true)
         XCTAssertEqual(report.state, .unknownSchema)
         XCTAssertNil(report.layout)
-        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["ROWID", "url_string"])
+        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["ROWID", "url_string", "unread_count"])
         XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.rows, 2)
         let json = report.json()
         assertNoValueOrPath(json)
@@ -273,15 +274,17 @@ final class MailDiskTests: XCTestCase {
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(dbURL().path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
         exec(db, """
-            CREATE TABLE messages (subject INTEGER, sender INTEGER, date_received INTEGER, mailbox INTEGER, read INTEGER);
-            CREATE TABLE mailboxes (url TEXT);
+            CREATE TABLE messages (subject INTEGER, subject_prefix TEXT, sender INTEGER, date_sent INTEGER, date_received INTEGER,
+                                   mailbox INTEGER, read INTEGER, flagged INTEGER, deleted INTEGER);
+            CREATE TABLE mailboxes (url TEXT, unread_count INTEGER);
             CREATE TABLE subjects (subject TEXT);
-            CREATE TABLE addresses (address TEXT);
+            CREATE TABLE addresses (address TEXT, comment TEXT);
+            CREATE TABLE recipients (message INTEGER, address INTEGER, type INTEGER);
             """)
         sqlite3_close_v2(db)
         let report = probe(schema: true)
         XCTAssertEqual(report.state, .ready)
-        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["url"])
+        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["url", "unread_count"])
         XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.rows, 0)
     }
 
@@ -731,7 +734,7 @@ final class MailDiskTests: XCTestCase {
         let report = MailDisk.probe(home: home.path, schema: true, mailRunning: { looks += 1; return false })
         XCTAssertEqual(report.state, .unknownSchema)
         XCTAssertEqual(looks, 2, "once before the immutable open, once after its read")
-        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["ROWID", "url_string"])
+        XCTAssertEqual(report.tables?.first { $0.name == "mailboxes" }?.columns, ["ROWID", "url_string", "unread_count"])
         XCTAssertEqual(try listing(), ["Envelope Index"], "nothing created")
     }
 

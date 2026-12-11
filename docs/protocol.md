@@ -579,6 +579,42 @@ The token reaches people in three places, as a token and nothing more
   refuse the report: it is printed as `<unprintable name>`, and the
   printed `skipped_names` (always there) adds those to the worker's own.
 
+### Mail tools answered from disk
+
+`mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` ask the
+helper's internal methods `mail.disk_accounts`, `mail.disk_mailboxes` and
+`mail.disk_messages_search` first (dec-wchc5x, dec-bjyev8), before the index,
+the live gate or any Apple Event. They are listed in the registry's
+`INTERNAL_METHODS` and are not tools. A method answers with the Apple Events
+handler's JSON plus `"source": "disk"`, or with `{"fallback": <token>}`,
+never with an error. The disk call is bounded (10 s), and a bridge error,
+a timeout, an unknown method or a reply that is neither shape reads
+`helper_error`; a dead or hung helper is dropped so the fallback runs on a
+fresh one.
+
+| `fallback` / `disk_fallback` | meaning |
+|-------|---------|
+| `no_access` | the Mail folder or database was refused: the program has no Full Disk Access |
+| `not_found` | no Mail folder or no database in it |
+| `unknown_schema` | a database whose layout bite does not know |
+| `open_failed` | the file is there but could not be opened read-only |
+| `query_error` | a statement failed or ran out of its time budget |
+| `account_names_unavailable` | an account name or address could not be read (Accounts database) |
+| `body_filter` | the search has a `body` filter (bodies are not read from disk yet) |
+| `unsupported` | a parameter the disk path cannot honour (wrong type, unparsable date) |
+| `helper_error` | the disk call itself failed, timed out, or answered with something else |
+
+On a fallback the tool runs the path it always did and the final object
+gains `disk_fallback` (the token). Its `source` stays what that path says
+(`index`, `live`, `not_ready`); `mail_accounts` and `mail_mailboxes_list`
+answered by Apple Events say `source: "apple_events"` (not when deferred or
+an error). The tokens name no path, account or address. The disk reader
+returns the newest-first page and, unless `skip_count`, an exact `count`;
+its `scanned` is the rows returned, `order` is `newest_first`, an id is the
+message's row id in Mail's database, and a name filter matches the first
+mailbox of that name (the default INBOX is a top-level one). `max_scan` and
+`force_live` do not apply to it.
+
 ### `index_status` shape
 
 What `bite index status` and the `index_status` tool print: one object,

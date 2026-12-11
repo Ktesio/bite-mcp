@@ -1,0 +1,309 @@
+import XCTest
+import SQLite3
+import BiteCrawlCore
+@testable import bite_helper
+
+/// int-gjwx9v: the helper's `mail.disk_accounts`, `mail.disk_mailboxes` and
+/// `mail.disk_messages_search`, called through the dispatcher the way the
+/// control plane calls them, over fixture databases in a temporary HOME.
+final class MailDiskRPCTests: XCTestCase {
+    private var home: URL!
+    private var dispatcher: Dispatcher!
+    private var appleEventUses = 0
+    private let savedReader = MailDiskHook.reader
+
+    override func setUpWithError() throws {
+        home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bite-maildiskrpc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        dispatcher = Dispatcher()
+        MailBridge.register(dispatcher)
+        appleEventUses = 0
+        // the stand-in app layer: any Apple Event or launch fails loudly (ac3)
+        AppleEventSeam.onUse = { [unowned self] bundle in
+            self.appleEventUses += 1
+            throw BridgeError.internalError("Apple Events used for \(bundle)")
+        }
+        let path = home.path
+        MailDiskHook.reader = {
+            MailDiskReader(source: MailDiskReadSource(home: path, mailRunning: { false }))
+        }
+    }
+
+    override func tearDownWithError() throws {
+        AppleEventSeam.onUse = nil
+        MailDiskHook.reader = savedReader
+        if let paths = FileManager.default.enumerator(atPath: home.path) {
+            for case let rel as String in paths {
+                _ = try? FileManager.default.setAttributes([.posixPermissions: 0o700],
+                                                           ofItemAtPath: home.appendingPathComponent(rel).path)
+            }
+        }
+        try? FileManager.default.removeItem(at: home)
+    }
+
+    // ── helpers ──
+
+    /// The `result` of one call; fails the test when the reply is an error.
+    private func call(_ method: String, _ params: [String: Any] = [:],
+                      file: StaticString = #filePath, line: UInt = #line) -> [String: Any] {
+        let reply = dispatcher.respond(Incoming(id: 1, method: method, params: params))
+        XCTAssertNil(reply["error"], "\(reply)", file: file, line: line)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(reply), file: file, line: line)
+        return (reply["result"] as? [String: Any]) ?? [:]
+    }
+
+    private let methods = ["mail.disk_accounts", "mail.disk_mailboxes", "mail.disk_messages_search"]
+
+    private func expectFallback(_ token: String, _ results: [[String: Any]],
+                                file: StaticString = #filePath, line: UInt = #line) {
+        for r in results {
+            XCTAssertEqual(r as NSDictionary, ["fallback": token] as NSDictionary, file: file, line: line)
+        }
+    }
+
+    private func allThree(_ search: [String: Any] = [:]) -> [[String: Any]] {
+        [call("mail.disk_accounts"), call("mail.disk_mailboxes"), call("mail.disk_messages_search", search)]
+    }
+
+    /// JSON type names of a value: what the golden shapes are written in.
+    private func kind(_ v: Any) -> String {
+        if v is String { return "String" }
+        if let n = v as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID() ? "Bool" : "Int"
+        }
+        if v is [String] { return "[String]" }
+        if v is [Any] { return "[Any]" }
+        return "\(type(of: v))"
+    }
+
+    /// `value` against `golden`: no key beyond `required` + `optional`, every
+    /// required key present, every present key of the golden type.
+    private func assertShape(_ value: [String: Any], required: [String: String], optional: [String: String] = [:],
+                             file: StaticString = #filePath, line: UInt = #line) {
+        let golden = required.merging(optional) { a, _ in a }
+        XCTAssertEqual(Set(value.keys).subtracting(golden.keys), [], "extra keys", file: file, line: line)
+        XCTAssertEqual(Set(required.keys).subtracting(value.keys), [], "missing keys", file: file, line: line)
+        for (k, v) in value { if let want = golden[k] { XCTAssertEqual(kind(v), want, k, file: file, line: line) } }
+    }
+
+    // ── ac1: success shape, same as the Apple Events handlers ──
+
+    // int-gjwx9v#ac1
+    func testShapesMatchTheAppleEventsHandlers() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+
+        // mail.accounts: {"accounts": [{name, email}]}
+        let accounts = call("mail.disk_accounts")
+        assertShape(accounts, required: ["accounts": "[Any]", "source": "String"])
+        XCTAssertEqual(accounts["source"] as? String, "disk")
+        let accountRows = try XCTUnwrap(accounts["accounts"] as? [[String: Any]])
+        XCTAssertEqual(accountRows.count, 2)
+        for row in accountRows { assertShape(row, required: ["name": "String", "email": "String"]) }
+        XCTAssertEqual(accountRows.first?["name"] as? String, "Personal")
+
+        // mail.mailboxes: {"mailboxes": [{name, account, unread}]}
+        let boxes = call("mail.disk_mailboxes")
+        assertShape(boxes, required: ["mailboxes": "[Any]", "source": "String"])
+        XCTAssertEqual(boxes["source"] as? String, "disk")
+        let boxRows = try XCTUnwrap(boxes["mailboxes"] as? [[String: Any]])
+        XCTAssertFalse(boxRows.isEmpty)
+        for row in boxRows { assertShape(row, required: ["name": "String", "account": "String", "unread": "Int"]) }
+        let work = call("mail.disk_mailboxes", ["account": "work"])
+        XCTAssertEqual((work["mailboxes"] as? [[String: Any]])?.count, 5)
+
+        // mail.messages_search: {messages, scanned, truncated, order, count?}; `to` only when there is one
+        let search = call("mail.disk_messages_search")
+        assertShape(search, required: ["messages": "[Any]", "scanned": "Int", "truncated": "Bool", "order": "String",
+                                       "source": "String"], optional: ["count": "Int"])
+        XCTAssertEqual(search["source"] as? String, "disk")
+        XCTAssertEqual(search["order"] as? String, "newest_first")
+        XCTAssertEqual(search["count"] as? Int, 6)
+        XCTAssertEqual(search["scanned"] as? Int, 6)
+        XCTAssertEqual(search["truncated"] as? Bool, false)
+        let rows = try XCTUnwrap(search["messages"] as? [[String: Any]])
+        XCTAssertEqual(rows.map { $0["id"] as? String }, ["3", "2", "1", "9", "8", "7"])
+        for row in rows {
+            assertShape(row, required: ["id": "String", "mailbox": "String", "subject": "String", "from": "String",
+                                        "date": "String", "read": "Bool", "flagged": "Bool"],
+                        optional: ["to": "[String]"])
+        }
+        XCTAssertNotNil(rows[0]["to"], "message 3 has a recipient")
+        XCTAssertNil(rows[3]["to"], "message 9 has none, and the key is left out as the Apple Events path leaves it")
+        let sent = D.format(Date(timeIntervalSince1970: TimeInterval(MailDiskFixture.t0 + 300)))
+        XCTAssertEqual(rows[0]["date"] as? String, sent, "date is D.format's")
+        XCTAssertEqual(rows[0]["subject"] as? String, "Re: quarterly REPORT")
+        XCTAssertEqual(rows[0]["from"] as? String, "Alice Smith <alice@example.com>")
+    }
+
+    // int-gjwx9v#ac1
+    func testSearchFiltersLimitCountAndTruncation() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let page = call("mail.disk_messages_search", ["limit": 2])
+        XCTAssertEqual((page["messages"] as? [Any])?.count, 2)
+        XCTAssertEqual(page["scanned"] as? Int, 2)
+        XCTAssertEqual(page["count"] as? Int, 6)
+        XCTAssertEqual(page["truncated"] as? Bool, true, "more rows exist than the limit")
+        let skip = call("mail.disk_messages_search", ["limit": 6, "skip_count": true])
+        XCTAssertNil(skip["count"], "count is left out with skip_count")
+        XCTAssertEqual(skip["truncated"] as? Bool, true, "no count: a full page may have more")
+        let few = call("mail.disk_messages_search", ["limit": 10, "skip_count": true])
+        XCTAssertEqual(few["truncated"] as? Bool, false)
+        let unread = call("mail.disk_messages_search", ["unread": true, "flagged": true, "subject": "quarterly"])
+        XCTAssertEqual((unread["messages"] as? [[String: Any]])?.map { $0["id"] as? String }, ["3"])
+        let sent = call("mail.disk_messages_search", ["mailbox": "Sent Mail", "account": "Work"])
+        XCTAssertEqual((sent["messages"] as? [[String: Any]])?.map { $0["id"] as? String }, ["5"])
+        let ranged = call("mail.disk_messages_search", ["since": "2023-11-14T22:15:00Z", "until": "2023-11-14T22:19:00Z"])
+        XCTAssertNil(ranged["fallback"])
+        // max_scan is accepted and ignored; an unknown key is ignored
+        let ignored = call("mail.disk_messages_search", ["max_scan": 5, "no_such_param": 1])
+        XCTAssertEqual(ignored["count"] as? Int, 6)
+        XCTAssertEqual(ignored["source"] as? String, "disk")
+    }
+
+    // ── ac3: nothing reaches Apple Events or launches Mail ──
+
+    // int-gjwx9v#ac3
+    func testNothingTouchesAppleEventsWithMailNotRunning() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let results = allThree()
+        for r in results { XCTAssertEqual(r["source"] as? String, "disk") }
+        // and on every fallback path too
+        try FileManager.default.removeItem(at: MailDiskFixture.accountsURL(home))
+        _ = allThree()
+        _ = call("mail.disk_messages_search", ["body": "x"])
+        _ = call("mail.disk_messages_search", ["since": "not a date"])
+        XCTAssertEqual(appleEventUses, 0, "no Apple Event, no launch")
+        // the stand-in is live: the one door to an app fails loudly and is counted
+        XCTAssertThrowsError(try sbApp(bundleID: MAIL_BUNDLE, name: "Mail"))
+        XCTAssertEqual(appleEventUses, 1)
+    }
+
+    // ── ac2: every way the disk cannot answer is a fallback, not an error ──
+
+    // int-gjwx9v#ac2
+    func testNoAccessIsAFallback() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        if geteuid() == 0 { throw XCTSkip("root reads anything") }
+        chmod(MailDiskFixture.dbURL(home).path, 0)
+        expectFallback("no_access", allThree())
+    }
+
+    // int-gjwx9v#ac2
+    func testNotFoundIsAFallback() {
+        expectFallback("not_found", allThree())
+    }
+
+    // int-gjwx9v#ac2
+    func testUnknownSchemaIsAFallback() throws {
+        try FileManager.default.createDirectory(at: MailDiskFixture.dataDir(home), withIntermediateDirectories: true)
+        let db = MailDiskFixture.openRW(MailDiskFixture.dbURL(home))
+        MailDiskFixture.exec(db, "CREATE TABLE other (a INTEGER, b TEXT); INSERT INTO other VALUES (1, 'x')")
+        sqlite3_close_v2(db)
+        expectFallback("unknown_schema", allThree())
+    }
+
+    // int-gjwx9v#ac2
+    func testAnUnopenableDatabaseIsAFallback() throws {
+        try FileManager.default.createDirectory(at: MailDiskFixture.dataDir(home), withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 4096).write(to: MailDiskFixture.dbURL(home))
+        expectFallback("open_failed", allThree())
+    }
+
+    // int-gjwx9v#ac2
+    func testAQueryErrorIsAFallback() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        // `recipients.position` is not part of the recognized layout, so the
+        // database is recognized and the page's recipient lookup then fails
+        let db = MailDiskFixture.openRW(MailDiskFixture.dbURL(home))
+        MailDiskFixture.exec(db, "ALTER TABLE recipients DROP COLUMN position")
+        sqlite3_close_v2(db)
+        expectFallback("query_error", [call("mail.disk_messages_search")])
+        XCTAssertNotNil(call("mail.disk_accounts")["accounts"], "the reads that do not touch recipients still answer")
+    }
+
+    // int-gjwx9v#ac2
+    func testMissingAccountNamesAreAFallbackExceptForAnUnfilteredSearch() throws {
+        try MailDiskFixture.makeFixture(home)
+        expectFallback("account_names_unavailable", [call("mail.disk_accounts"), call("mail.disk_mailboxes"),
+                                                     call("mail.disk_messages_search", ["account": "Work"])])
+        let search = call("mail.disk_messages_search")
+        XCTAssertEqual(search["source"] as? String, "disk", "an unfiltered search needs no names")
+        XCTAssertEqual(search["count"] as? Int, 6)
+    }
+
+    // int-gjwx9v#ac2
+    func testABodyFilterAndUnsupportedParamsAreFallbacks() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        expectFallback("body_filter", [call("mail.disk_messages_search", ["body": "invoice"]),
+                                       call("mail.disk_messages_search", ["body": "invoice", "from": 5])])
+        XCTAssertEqual(call("mail.disk_messages_search", ["body": ""])["source"] as? String, "disk", "an empty body filters nothing")
+        for bad: [String: Any] in [["from": 5], ["unread": "yes"], ["limit": "ten"], ["since": "not a date"],
+                                  ["mailbox": ["INBOX"]], ["body": 7]] {
+            expectFallback("unsupported", [call("mail.disk_messages_search", bad)])
+        }
+        expectFallback("unsupported", [call("mail.disk_mailboxes", ["account": 3])])
+    }
+
+    // int-gjwx9v#ac2
+    func testAFallbackNamesNoPathAccountOrAddress() throws {
+        try MailDiskFixture.makeFixture(home)
+        for r in allThree(["account": "Work", "from": "alice@example.com"]) {
+            let text = String(data: try JSONSerialization.data(withJSONObject: r), encoding: .utf8) ?? ""
+            XCTAssertFalse(text.contains(home.path))
+            XCTAssertFalse(text.contains("Work"))
+            XCTAssertFalse(text.contains("@"))
+            XCTAssertEqual(Set(r.keys), ["fallback"])
+        }
+        let tokens = Set(["no_access", "not_found", "unknown_schema", "open_failed", "query_error",
+                          "account_names_unavailable"])
+        XCTAssertEqual(tokens, Set(MailDiskReadError.allCases.map(\.token)), "tokens are the reader's, unprefixed")
+    }
+
+    // int-gjwx9v#ac3: the seam only sees sbApp, so also pin the source: no other route
+    // to Mail (Scripting Bridge, AppleScript, a launch, a child process) in the disk code.
+    func testTheDiskCodeNamesNoRouteToMailButTheDatabase() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources")
+        let bridge = try String(contentsOf: sources.appendingPathComponent("BiteHelper/MailBridge.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(bridge.range(of: "enum MailDiskHook"))
+        let end = try XCTUnwrap(bridge.range(of: "enum MailBridge {"))
+        let rpc = String(bridge[start.lowerBound..<end.lowerBound])
+        let reader = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailDiskRead.swift"), encoding: .utf8)
+        for (name, whole) in [("MailDiskRPC", rpc), ("MailDiskRead", reader)] {
+            // comments may name what the code must not use
+            let text = whole.split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            for token in ["SBApplication", "sbApp(", "mailApp()", "NSAppleScript", "NSWorkspace",
+                          "Process(", "osascript", "launchApplication", "NSRunningApplication"] {
+                XCTAssertFalse(text.contains(token), "\(name) must not use \(token)")
+            }
+        }
+    }
+
+    // int-gjwx9v#ac1: with the count skipped a page capped by the reader's own limit is "maybe more".
+    func testASkippedCountPageCappedByTheReaderIsTruncated() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let db = try XCTUnwrap(MailDiskFixture.openRW(MailDiskFixture.dbURL(home)))
+        MailDiskFixture.exec(db, """
+            INSERT INTO messages (sender, subject, date_sent, date_received, mailbox, read, flagged, deleted)
+            SELECT m.sender, m.subject, m.date_sent - c.n, m.date_received - c.n, m.mailbox, m.read, m.flagged, 0
+            FROM (SELECT * FROM messages WHERE mailbox = (SELECT ROWID FROM mailboxes WHERE url LIKE '%/INBOX' LIMIT 1) LIMIT 1) m,
+                 (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1100) SELECT n FROM c) c
+            """)
+        sqlite3_close_v2(db)
+        let page = call("mail.disk_messages_search", ["limit": 5000, "skip_count": true])
+        XCTAssertEqual((page["messages"] as? [Any])?.count, MailDiskReader.maxLimit)
+        XCTAssertEqual(page["truncated"] as? Bool, true)
+        XCTAssertNil(page["count"])
+    }
+}

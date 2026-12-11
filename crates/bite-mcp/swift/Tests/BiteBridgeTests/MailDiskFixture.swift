@@ -1,0 +1,126 @@
+import XCTest
+import SQLite3
+@testable import BiteCrawlCore
+
+/// Fixture Mail databases in a temporary HOME, shared by the reader tests
+/// and the helper RPC tests (never the real ~/Library/Mail). The tables and
+/// columns are the ones a read-only probe measured on a macOS 27 Mac
+/// (layout `envelope-v1`).
+enum MailDiskFixture {
+    static let uuidA = "AAAAAAAA-0000-4000-8000-00000000000A"
+    static let uuidB = "BBBBBBBB-0000-4000-8000-00000000000B"
+    static let t0: Int64 = 1_700_000_000
+
+    // ── fixtures ──
+
+    static func dataDir(_ home: URL) -> URL {
+        home.appendingPathComponent("Library/Mail/V10/MailData", isDirectory: true)
+    }
+    static func dbURL(_ home: URL) -> URL { dataDir(home).appendingPathComponent("Envelope Index") }
+    static func accountsURL(_ home: URL) -> URL {
+        home.appendingPathComponent("Library/Accounts/Accounts4.sqlite")
+    }
+
+    static func exec(_ db: OpaquePointer?, _ sql: String, file: StaticString = #filePath, line: UInt = #line) {
+        var err: UnsafeMutablePointer<CChar>?
+        let rc = sqlite3_exec(db, sql, nil, nil, &err)
+        XCTAssertEqual(rc, SQLITE_OK, err.map { String(cString: $0) } ?? "", file: file, line: line)
+        sqlite3_free(err)
+    }
+
+    /// The tables and columns of the real layout, as measured; the indexes
+    /// are an assumption (Mail's own are not known): one on
+    /// messages(mailbox, date_sent), one on messages(mailbox, read) and
+    /// one on recipients(message).
+    static let schema = """
+        CREATE TABLE messages (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER, global_message_id INTEGER,
+            remote_id INTEGER, document_id TEXT, sender INTEGER, subject_prefix TEXT, subject INTEGER, summary INTEGER,
+            date_sent INTEGER, date_received INTEGER, mailbox INTEGER, remote_mailbox INTEGER, flags INTEGER,
+            read INTEGER, flagged INTEGER, deleted INTEGER, size INTEGER, conversation_id INTEGER,
+            date_last_viewed INTEGER, list_id_hash INTEGER, unsubscribe_type INTEGER, searchable_message INTEGER,
+            brand_indicator INTEGER, display_date INTEGER, flag_color INTEGER, is_urgent INTEGER, color TEXT,
+            type INTEGER, fuzzy_ancestor INTEGER, automated_conversation INTEGER, root_status INTEGER);
+        CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT, total_count INTEGER, unread_count INTEGER,
+            deleted_count INTEGER, unseen_count INTEGER, unread_count_adjusted_for_duplicates INTEGER,
+            change_identifier TEXT, source INTEGER, alleged_change_identifier TEXT);
+        CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+        CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT, comment TEXT);
+        CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY, message INTEGER, address INTEGER, type INTEGER, position INTEGER);
+        CREATE TABLE summaries (ROWID INTEGER PRIMARY KEY, summary TEXT);
+        CREATE TABLE sender_addresses (address INTEGER, sender INTEGER);
+        CREATE TABLE message_global_data (ROWID INTEGER PRIMARY KEY, message_id INTEGER, message_id_header TEXT);
+        CREATE INDEX messages_mailbox_date_sent ON messages(mailbox, date_sent);
+        CREATE INDEX messages_mailbox_read ON messages(mailbox, read);
+        CREATE INDEX recipients_message ON recipients(message);
+        """
+
+    static func openRW(_ url: URL) -> OpaquePointer? {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        return db
+    }
+
+    /// The small fixture with known rows (see the comments on each test).
+    @discardableResult
+    static func makeFixture(_ home: URL, journal: String = "DELETE") throws -> URL {
+        try FileManager.default.createDirectory(at: Self.dataDir(home), withIntermediateDirectories: true)
+        let url = Self.dbURL(home)
+        let db = openRW(url)
+        defer { sqlite3_close_v2(db) }
+        Self.exec(db, "PRAGMA journal_mode=\(journal)")
+        Self.exec(db, Self.schema)
+        let t = Self.t0
+        Self.exec(db, """
+            INSERT INTO mailboxes (ROWID, url, unread_count) VALUES
+                (1, 'imap://\(Self.uuidA)/INBOX', 2),
+                (2, 'imap://\(Self.uuidA)/%5BGmail%5D/Sent%20Mail', 0),
+                (3, 'imap://\(Self.uuidB)/INBOX', 1),
+                (4, 'imap://\(Self.uuidA)/Archive', 0),
+                (5, 'imap://\(Self.uuidA)/Projects/INBOX', 0),
+                (6, 'imap://olduser@host.example/INBOX', 0),
+                (7, 'imap://\(Self.uuidA)/Intl', 0);
+            INSERT INTO addresses (ROWID, address, comment) VALUES
+                (1, 'alice@example.com', 'Alice Smith'), (2, 'bob@example.com', NULL),
+                (3, 'carol@example.com', 'Carol'), (4, 'dave@example.com', 'Dave D'), (5, 'me@example.com', NULL),
+                (6, 'jm@example.com', 'Jörg Müller'), (7, 'bob2@example.com', 'Bob');
+            INSERT INTO subjects (ROWID, subject) VALUES
+                (1, 'Quarterly Report'), (2, 'Lunch 100% off'), (3, 'quarterly REPORT'), (4, 'Deleted one'),
+                (5, 'Sent thing'), (6, 'Personal note'), (7, 'a_c literal'), (8, 'abc thing'), (9, '1000 reasons'), (10, 'Nested'), (11, 'Orphan'), (12, 'Grüße von Müller'), (13, 'No date'),
+                (14, hex(zeroblob(1500)));
+            INSERT INTO messages (ROWID, subject, subject_prefix, sender, date_sent, date_received, mailbox, read, flagged, deleted) VALUES
+                (1, 1, NULL, 1, \(t + 100), \(t + 101), 1, 0, 0, 0),
+                (2, 2, NULL, 2, \(t + 200), \(t + 201), 1, 1, 1, 0),
+                (3, 3, 'Re: ', 1, \(t + 300), \(t + 301), 1, 0, 1, 0),
+                (4, 4, NULL, 1, \(t + 400), \(t + 401), 1, 0, 0, 1),
+                (5, 5, NULL, 5, \(t + 250), \(t + 251), 2, 1, 0, 0),
+                (6, 6, NULL, 4, \(t + 150), \(t + 151), 3, 0, 0, 0),
+                (7, 7, NULL, 3, \(t + 50), \(t + 51), 1, 1, 0, 0),
+                (8, 8, NULL, 3, \(t + 60), \(t + 61), 1, 1, 0, 0),
+                (9, 9, NULL, 3, \(t + 70), \(t + 71), 1, 1, 0, 0),
+                (10, 10, NULL, 1, \(t + 500), \(t + 501), 5, 0, 0, 0),
+                (11, 11, NULL, 1, \(t + 510), \(t + 511), 6, 0, 0, 0),
+                (12, 12, NULL, 6, \(t + 10), \(t + 11), 7, 1, 0, 0),
+                (13, 13, NULL, 2, 0, 0, 7, 1, 0, 0),
+                (14, 14, NULL, 7, \(t + 20), \(t + 21), 7, 1, 0, 0);
+            INSERT INTO recipients (message, address, type, position) VALUES
+                (1, 2, 0, 0), (1, 3, 0, 1), (2, 1, 0, 0), (3, 2, 0, 0), (5, 1, 0, 0), (5, 3, 1, 1);
+            """)
+        return url
+    }
+
+    @discardableResult
+    static func makeAccounts(_ home: URL, rows: [(String, String, String)]? = nil, table: String = "ZACCOUNT") throws -> URL {
+        let url = Self.accountsURL(home)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let db = openRW(url)
+        defer { sqlite3_close_v2(db) }
+        Self.exec(db, """
+            CREATE TABLE \(table) (Z_PK INTEGER PRIMARY KEY, ZACCOUNTDESCRIPTION TEXT, ZUSERNAME TEXT, ZIDENTIFIER TEXT);
+            """)
+        let list = rows ?? [(Self.uuidA, "Work", "work@example.com"), (Self.uuidB, "Personal", "me@example.org")]
+        for (id, name, email) in list {
+            Self.exec(db, "INSERT INTO \(table) (ZACCOUNTDESCRIPTION, ZUSERNAME, ZIDENTIFIER) VALUES ('\(name)', '\(email)', '\(id)')")
+        }
+        return url
+    }
+}
