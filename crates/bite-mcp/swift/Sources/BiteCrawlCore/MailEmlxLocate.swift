@@ -653,17 +653,22 @@ extension MailDiskReader {
     /// What the row of one message gives the locator and the reply.
     struct EmlxRow {
         let rowid: Int64
+        /// The number Mail names the message's file by: `remote_id` (the IMAP
+        /// uid) when the row has one, else the row id (asm-kmhj1p, measured on a
+        /// real Mac: seven of ten IMAP messages had `<remote_id>.emlx`, none
+        /// had `<ROWID>.emlx`).
+        let fileNumber: Int64
         let url: String?
         let read: Bool
         let flagged: Bool
         let dateReceived: Date?
     }
 
-    private static let emlxSelect = "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received "
+    static let emlxSelect = "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received, m.remote_id "
         + "FROM messages m LEFT JOIN mailboxes b ON b.ROWID = m.mailbox "
 
     /// The rows of a statement whose parameters are all integers.
-    private func emlxRows(_ db: OpaquePointer, _ sql: String, _ values: [Int64]) throws -> [EmlxRow] {
+    func emlxRows(_ db: OpaquePointer, _ sql: String, _ values: [Int64]) throws -> [EmlxRow] {
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.queryError }
@@ -681,7 +686,8 @@ extension MailDiskReader {
                              as: UTF8.self)
             }
             let received = sqlite3_column_int64(stmt, 4)
-            out.append(EmlxRow(rowid: sqlite3_column_int64(stmt, 0), url: url,
+            let remote = sqlite3_column_int64(stmt, 5)
+            out.append(EmlxRow(rowid: sqlite3_column_int64(stmt, 0), fileNumber: remote > 0 ? remote : sqlite3_column_int64(stmt, 0), url: url,
                                read: sqlite3_column_int64(stmt, 2) != 0, flagged: sqlite3_column_int64(stmt, 3) != 0,
                                dateReceived: received > 0 ? Date(timeIntervalSince1970: TimeInterval(received)) : nil))
         }
@@ -689,7 +695,7 @@ extension MailDiskReader {
     }
 
     /// The resolved `V<n>` the database is in, or the reader's failure.
-    private func mailRoot() -> Result<String, MailEmlxReadError> {
+    func mailRoot() -> Result<String, MailEmlxReadError> {
         switch MailDisk.locate(home: source.home) {
         case .success(let found): return .success(found.folder)
         case .failure(.noAccess): return .failure(.noAccess)
@@ -718,7 +724,7 @@ extension MailDiskReader {
         let clock = source.clock
         let fetched = MailDisk.within(ms: MailEmlxLocate.fileDeadlineMs) { () -> Result<(Data, MailEmlxLocation.Via), MailEmlxReadError> in
             let budget = MailDiskBudget(ms: MailEmlxLocate.fileDeadlineMs, clock: clock)
-            return MailEmlxLocate.fetch(rowid: rowid, mailboxURL: url, root: root, layout: layout, bounds: bounds,
+            return MailEmlxLocate.fetch(rowid: row.fileNumber, mailboxURL: url, root: root, layout: layout, bounds: bounds,
                                         budget: budget)
         }
         switch fetched {
@@ -770,7 +776,7 @@ extension MailDiskReader {
                     return MailEmlxProbeEntry(found: false, kind: "missing", shape: nil, via: nil, size: nil,
                                               reason: MailEmlxReadError.missing.token)
                 }
-                switch MailEmlxLocate.locate(rowid: row.rowid, mailboxURL: url, root: root, layout: layout,
+                switch MailEmlxLocate.locate(rowid: row.fileNumber, mailboxURL: url, root: root, layout: layout,
                                              bounds: bounds, budget: budget) {
                 case .failure(let error):
                     return MailEmlxProbeEntry(found: false, kind: "missing", shape: nil, via: nil, size: nil,
@@ -779,7 +785,7 @@ extension MailDiskReader {
                     let reason: String? = found.kind == .partial ? MailEmlxReadError.partial.token
                         : found.size > Int64(MailEmlxLocate.maxFileBytes) ? MailEmlxReadError.tooLarge.token : nil
                     return MailEmlxProbeEntry(found: true, kind: found.kind.rawValue,
-                                              shape: MailEmlxLocate.shape(found.relative, names: layout.fileNames(row.rowid)),
+                                              shape: MailEmlxLocate.shape(found.relative, names: layout.fileNames(row.fileNumber)),
                                               via: found.via.rawValue, size: MailEmlxLocate.sizeClass(found.size),
                                               reason: reason)
                 }

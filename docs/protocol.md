@@ -541,7 +541,8 @@ match, and a table's rowid counts as its `ROWID` column whether or not it
 is declared (`tables` lists only declared columns). The one layout today,
 `envelope-v1` (`MailDiskLayout.known`), requires what the disk reader
 reads: `messages` (`ROWID`, `subject`, `subject_prefix`, `sender`,
-`date_sent`, `date_received`, `mailbox`, `read`, `flagged`, `deleted`),
+`date_sent`, `date_received`, `mailbox`, `read`, `flagged`, `deleted`,
+`remote_id`),
 `mailboxes` (`ROWID`, `url`, `unread_count`), `subjects` (`ROWID`,
 `subject`), `addresses` (`ROWID`, `address`, `comment`) and `recipients`
 (`message`, `address`, `type`). It started from community notes on the
@@ -627,8 +628,10 @@ top-level one). `max_scan` and `force_live` do not apply to it.
 returns), a decimal string; any other id, or a `mailbox` or `account` that is
 not the message's own, is a fallback (`unsupported`), never another message.
 The helper finds the message's `.emlx` file (the mailbox's folder under
-`~/Library/Mail/V<n>`, then the `Data` subfolders its row id implies, then a
-bounded search), reads it and parses it. The reply is the Apple Events
+`~/Library/Mail/V<n>`, then the `Data` subfolders its file number implies,
+then a bounded search), reads it and parses it. Mail names the file by the
+message's `remote_id` (the IMAP uid) where it has one, and by the row id
+where it has none. The reply is the Apple Events
 `mail.message_get` shape (`message` with `id`, `mailbox`, `subject`, `from`,
 `date`, `read`, `flagged`, `to`, `content`, `date_received`, `attachments`)
 plus `source: "disk"`; `attachments` entries also carry `size` (the decoded
@@ -656,6 +659,13 @@ one entry per newest message with `found`, `kind` (`emlx`, `partial`,
 `uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed` or
 `search`), `size` (a class such as `<100KB`) and `reason`. No subject,
 address, name, id or real path is ever printed.
+
+`bite-crawl --mail-disk-probe --emlx-census [--emlx-count N]` is for when
+those files are not found: it walks Mail's folders (never into
+`Attachments`, never through a link) and prints one JSON object with the
+folder shapes and file-name classes it saw, counts, and for the newest
+messages their id numbers and where a file named by one of them is. No
+folder, account, mailbox or subject name and no path is printed.
 
 ### The Mail pass read from disk
 

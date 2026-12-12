@@ -45,7 +45,7 @@ final class MailDiskCrawlTests: XCTestCase {
     private var snapshot: URL { home.appendingPathComponent("data/\(MailDiskCrawl.snapshotName)") }
     private var source: MailDiskReadSource { MailDiskReadSource(home: home.path, mailRunning: { false }) }
 
-    private func pass(_ sink: MailDiskCrawlSink, body: MailDiskCrawlBody? = { _, _ in .success("body") },
+    private func pass(_ sink: MailDiskCrawlSink, body: MailDiskCrawlBody? = { _, _, _ in .success("body") },
                       probe: (() -> MailDiskState)? = nil, nowMs: Int64 = MailDiskCrawlTests.nowMs,
                       rowBudget: Int = MailDiskCrawl.defaultRowBudget, pageRows: Int = MailDiskCrawl.pageRows,
                       snapshotLimit: Int = MailDiskCrawl.maxSnapshotRows,
@@ -409,7 +409,7 @@ final class MailDiskCrawlTests: XCTestCase {
         _ = pass(collect.sink)
         edit("UPDATE messages SET read = 1 WHERE ROWID = 3")
         collect.reset()
-        let held = pass(collect.sink, body: { rowid, _ in rowid == 3 ? .failure(.unreadable) : .success("body") })
+        let held = pass(collect.sink, body: { rowid, _, _ in rowid == 3 ? .failure(.unreadable) : .success("body") })
         XCTAssertNil(held.stopped)
         XCTAssertTrue(collect.records.isEmpty, "no content-less record over the indexed body")
         XCTAssertEqual(held.held, 1)
@@ -570,7 +570,7 @@ final class MailDiskCrawlTests: XCTestCase {
         try MailDiskFixture.makeFixture(home)
         try MailDiskFixture.makeAccounts(home)
         var asked = 0
-        let body: MailDiskCrawlBody = { rowid, _ in
+        let body: MailDiskCrawlBody = { rowid, _, _ in
             if rowid == 2 { asked += 1; return .failure(.missing) }
             return .success("b")
         }

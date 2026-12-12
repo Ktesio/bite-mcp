@@ -455,6 +455,66 @@ final class MailEmlxLocateTests: XCTestCase {
         }
     }
 
+    // Mail names an IMAP message's file by remote_id (its uid), in the digit
+    // folders of that number; the row id is used only when there is none.
+    func testAMessageWithARemoteIdIsFoundByItNotByItsRowId() throws {
+        let db = MailDiskFixture.openRW(MailDiskFixture.dbURL(home))
+        MailDiskFixture.exec(db, "UPDATE messages SET remote_id = 1446 WHERE ROWID = \(Self.rowid)")
+        sqlite3_close_v2(db)
+        // a file under the row id is not this message's
+        try put(computedDir, "\(Self.rowid).emlx")
+        XCTAssertThrowsError(try reader().emlx(rowid: Self.rowid)) {
+            XCTAssertEqual($0 as? MailEmlxReadError, .missing)
+        }
+        let dir = vFolder.appendingPathComponent("\(Self.uuidA)/INBOX.mbox/\(Self.store)/Data/1/Messages")
+        try put(dir, "1446.emlx")
+        XCTAssertEqual(try reader().emlx(rowid: Self.rowid).via, .computed)
+        let report = reader().emlxProbe(count: 20)
+        let found = try XCTUnwrap(report.messages.first { $0.found })
+        XCTAssertEqual(found.shape, "uuid/mbox/guid/Data/digit/Messages/ROWID.emlx")
+        XCTAssertEqual(found.via, "computed")
+    }
+
+    func testARemoteIdOfZeroFallsBackToTheRowId() throws {
+        let db = MailDiskFixture.openRW(MailDiskFixture.dbURL(home))
+        MailDiskFixture.exec(db, "UPDATE messages SET remote_id = 0 WHERE ROWID = \(Self.rowid)")
+        sqlite3_close_v2(db)
+        try put(computedDir, "\(Self.rowid).emlx")
+        XCTAssertEqual(try reader().emlx(rowid: Self.rowid).via, .computed)
+    }
+
+    func testTheCensusSaysShapesAndRowIdsNeverNames() throws {
+        try put(computedDir, "49371.emlx")
+        let intl = vFolder.appendingPathComponent("\(Self.uuidA)/Intl.mbox/\(Self.store)")
+        try put(intl.appendingPathComponent("deep/er/Messages"), "13.emlx")
+        try put(intl.appendingPathComponent("deep/er/Messages"), "13.emlxpart")
+        let report = reader().emlxCensus(count: 20)
+        XCTAssertEqual(report.state, "ready")
+        let text = report.json()
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(Set(obj.keys), ["state", "messages", "shapes", "file_number_min", "file_number_max",
+                                       "sample_row_ids", "folders", "stopped", "elapsed_ms"])
+        let messages = try XCTUnwrap(obj["messages"] as? [[String: String]])
+        let found = try XCTUnwrap(messages.first { $0["row_id"] == "49371" })
+        XCTAssertEqual(found["files_named_by_row_id"], "1")
+        XCTAssertTrue(try XCTUnwrap(found["file_shapes"]).hasPrefix("rowid uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx"))
+        XCTAssertTrue(try XCTUnwrap(found["file_shapes"]).hasSuffix("digit_folders_match_number=true"))
+        XCTAssertEqual(found["mailbox_components_found"], found["mailbox_components"])
+        let deep = try XCTUnwrap(messages.first { $0["row_id"] == "13" })
+        XCTAssertEqual(deep["file_shapes"], "rowid uuid/mbox/guid/name/name/Messages/ROWID.emlx digit_folders_match_number=false")
+        let shapes = try XCTUnwrap(obj["shapes"] as? [String: [String: Int]])
+        XCTAssertEqual(shapes["uuid/mbox/guid/name/name/Messages"]?["file *.emlxpart"], 1)
+        XCTAssertEqual(obj["file_number_min"] as? Int, 13)
+        for leak in [home.path, realRoot, Self.uuidA, Self.store, "INBOX", "Intl", Self.subject, Self.address,
+                     "alice@example.com", "Quarterly", "example", "deep"] {
+            XCTAssertFalse(text.contains(leak), "the census printed \(leak)")
+        }
+        try FileManager.default.removeItem(at: home.appendingPathComponent("Library/Mail"))
+        let gone = reader().emlxCensus()
+        XCTAssertEqual(gone.state, "not_found")
+        XCTAssertEqual(gone.shapes.count, 0)
+    }
+
     func testTheProbeCountIsClampedAndAFailureIsAState() throws {
         XCTAssertLessThanOrEqual(reader().emlxProbe(count: 1000).messages.count, MailEmlxLocate.probeMaxCount)
         XCTAssertEqual(reader().emlxProbe(count: 0).messages.count, 1)

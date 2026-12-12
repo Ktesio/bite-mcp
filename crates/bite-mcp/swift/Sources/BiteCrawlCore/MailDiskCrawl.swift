@@ -161,7 +161,7 @@ public struct MailDiskCrawlSink {
 
 /// The plain-text body of one message, from its row id and its mailbox url;
 /// a failure is the locator's or the parser's token.
-public typealias MailDiskCrawlBody = (_ rowid: Int64, _ mailboxURL: String) -> Result<String, MailEmlxReadError>
+public typealias MailDiskCrawlBody = (_ rowid: Int64, _ fileNumber: Int64, _ mailboxURL: String) -> Result<String, MailEmlxReadError>
 
 public enum MailDiskCrawl {
     /// Rows the sweep reads per page (one read-only open of the database each).
@@ -230,7 +230,7 @@ public enum MailDiskCrawl {
                                   bounds: MailEmlxSearchBounds = .standard) -> MailDiskCrawlBody {
         var root: Result<String, MailEmlxReadError>?
         let clock = source.clock
-        return { rowid, url in
+        return { _, rowid, url in
             if root == nil {
                 switch MailDisk.locate(home: source.home) {
                 case .success(let found): root = .success(found.folder)
@@ -386,7 +386,7 @@ public enum MailDiskCrawl {
                 staged += 1
                 var entry = current
                 let content: String?
-                switch readBody(row.rowid, box.url) {
+                switch readBody(row.rowid, row.fileNumber, box.url) {
                 case .success(let text): content = text
                 case .failure:
                     content = nil
@@ -469,6 +469,8 @@ public enum MailDiskCrawl {
         let read: Bool
         let flagged: Bool
         let dateSec: Int64
+        /// The number the message's file is named by: remote_id when > 0, else the row id.
+        let fileNumber: Int64
     }
 
     struct FullRow {
@@ -586,12 +588,13 @@ public enum MailDiskCrawl {
 
     static func sweepRows(_ db: OpaquePointer, after: Int64, limit: Int, horizonSec: Int64) throws -> [SweepRow] {
         var out: [SweepRow] = []
-        let sql = "SELECT m.ROWID, m.mailbox, m.read, m.flagged, m.date_sent FROM messages m "
+        let sql = "SELECT m.ROWID, m.mailbox, m.read, m.flagged, m.date_sent, m.remote_id FROM messages m "
             + "WHERE m.ROWID > ? AND \(liveInHorizon) ORDER BY m.ROWID LIMIT ?"
         try each(db, sql, [after, horizonSec, Int64(limit)]) { stmt in
             out.append(SweepRow(rowid: sqlite3_column_int64(stmt, 0), mailbox: sqlite3_column_int64(stmt, 1),
                                 read: sqlite3_column_int64(stmt, 2) != 0, flagged: sqlite3_column_int64(stmt, 3) != 0,
-                                dateSec: sqlite3_column_int64(stmt, 4)))
+                                dateSec: sqlite3_column_int64(stmt, 4),
+                                fileNumber: sqlite3_column_int64(stmt, 5) > 0 ? sqlite3_column_int64(stmt, 5) : sqlite3_column_int64(stmt, 0)))
         }
         return out
     }
