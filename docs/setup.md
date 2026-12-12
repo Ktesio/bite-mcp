@@ -246,11 +246,11 @@ bite mail search --mailbox INBOX --unread --limit 10
 ```
 
 Then ask your agent. In Claude Code / ZCode the tools are namespaced
-under the `bite` MCP server; elsewhere the 45 tools (`calendar_search`,
-`mail_send`, `notes_create`, `messages_send`, `contacts_search`, …)
-appear in the client's normal tool list. Mail searches stay fast because
-the indexer builds the index in the background on its own, from the
-moment setup registered it — see the README's Performance section.
+under the `bite` MCP server; elsewhere the 46 tools
+(`calendar_events_search`, `mail_send`, `notes_create`, `messages_send`,
+`contacts_search`, …) appear in the client's normal tool list. Mail searches
+stay fast because the indexer builds the index in the background on its own,
+from the moment setup registered it — see the README's Performance section.
 
 ## Uninstall / clean slate
 

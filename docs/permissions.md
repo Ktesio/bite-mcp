@@ -221,8 +221,9 @@ when nothing else needs a person.
 `mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` read the
 database in the helper that `bite mcp` starts, and macOS credits that file
 access to the app that started the server (Claude, a terminal, an editor),
-not to `bite`. So the disk path serves those three tools only when that
-app has Full Disk Access; the indexer's grant (above) is a separate one.
+not to `bite`. So the disk path serves those three tools, and
+`mail_message_get` (below), only when that app has Full Disk Access; the
+indexer's grant (above) is a separate one.
 Without it nothing breaks: the call is answered the way it was before and
 its reply says `disk_fallback: "no_access"`. `mail_message_get` reads the
 message's own file under the same grant (its headers, plain-text body and
