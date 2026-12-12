@@ -86,26 +86,37 @@ final class MailDiskWorkerTests: XCTestCase {
 
     /// The real disk pass over the fixture, as the worker runs it, staging
     /// into the scratch data dir; `snapshots` hears what each call was given.
-    private func realDisk(jobID: String, seq: SeqCounter, snapshots: Recorder) -> (URL) -> MailDiskCrawlResult {
-        { [unowned self] url in
+    private func realDisk(jobID: String, seq: SeqCounter, snapshots: Recorder,
+                          sink: MailDiskCrawlSink? = nil, pageRows: Int = MailDiskCrawl.pageRows,
+                          isCancelled: @escaping () -> Bool = { false },
+                          progress: @escaping (Int, Int) -> Void = { _, _ in })
+        -> (MailCrawler.MailDiskPassRequest) -> MailDiskCrawlResult {
+        { [unowned self] request in
             snapshots.calls += 1
-            snapshots.watermarks.append(MailDiskSnapshot.load(url)?.watermark)
-            return MailDiskCrawl.run(source: self.source, nowMs: { Self.nowMs }, snapshot: url,
-                                     sink: .staging(self.staging, jobID: jobID, seq: seq))
+            snapshots.requests.append(request)
+            snapshots.watermarks.append(MailDiskSnapshot.load(request.snapshot)?.watermark)
+            return MailDiskCrawl.run(source: self.source, nowMs: { Self.nowMs }, snapshot: request.snapshot,
+                                     sink: sink ?? .staging(self.staging, jobID: jobID, seq: seq),
+                                     pageRows: pageRows, restageAll: request.restageAll,
+                                     acceptRemovals: request.acceptRemovals, isCancelled: isCancelled,
+                                     progress: progress)
         }
     }
 
     private final class Recorder {
         var calls = 0
         var watermarks: [MailDiskWatermark?] = []
+        var requests: [MailCrawler.MailDiskPassRequest] = []
         var states: [String] = []
     }
 
     /// A disk runner that returns `result` without reading anything.
-    private func stubDisk(_ result: MailDiskCrawlResult, _ rec: Recorder) -> (URL) -> MailDiskCrawlResult {
-        { url in
+    private func stubDisk(_ result: MailDiskCrawlResult, _ rec: Recorder)
+        -> (MailCrawler.MailDiskPassRequest) -> MailDiskCrawlResult {
+        { request in
             rec.calls += 1
-            rec.watermarks.append(MailDiskSnapshot.load(url)?.watermark)
+            rec.requests.append(request)
+            rec.watermarks.append(MailDiskSnapshot.load(request.snapshot)?.watermark)
             return result
         }
     }
@@ -119,11 +130,12 @@ final class MailDiskWorkerTests: XCTestCase {
     }
 
     private func pass(jobID: String = "crawl-1", mailboxFilter: String? = nil, forceFull: Bool = false,
-                      probe: MailDiskState?, nowMs: Int64 = MailDiskWorkerTests.nowMs,
-                      disk: (URL) -> MailDiskCrawlResult, appleEvents: () -> String,
+                      probe: MailDiskState?, nowMs: Int64 = MailDiskWorkerTests.nowMs, snapshot: URL? = nil,
+                      disk: (MailCrawler.MailDiskPassRequest) -> MailDiskCrawlResult, appleEvents: () -> String,
                       rec: Recorder? = nil) -> String {
         MailCrawler.runMailPass(jobID: jobID, mailboxFilter: mailboxFilter, forceFull: forceFull, probe: probe,
-                                snapshot: snapshot, nowMs: { nowMs }, disk: disk, appleEvents: appleEvents,
+                                snapshot: snapshot ?? self.snapshot, nowMs: { nowMs }, disk: disk,
+                                appleEvents: appleEvents,
                                 progress: { s, _, _ in rec?.states.append(s) })
     }
 
@@ -131,7 +143,8 @@ final class MailDiskWorkerTests: XCTestCase {
         { XCTFail("the Apple Events crawl ran", file: file, line: line); return "failed" }
     }
 
-    private func neverDisk(file: StaticString = #filePath, line: UInt = #line) -> (URL) -> MailDiskCrawlResult {
+    private func neverDisk(file: StaticString = #filePath, line: UInt = #line)
+        -> (MailCrawler.MailDiskPassRequest) -> MailDiskCrawlResult {
         { _ in XCTFail("the disk pass ran", file: file, line: line); return MailDiskCrawlResult() }
     }
 
@@ -237,7 +250,7 @@ final class MailDiskWorkerTests: XCTestCase {
     func testADiskPassThatStopsNotReadyFallsBackInTheSamePass() throws {
         let fallbacks: [MailDiskCrawlStop] = [.noAccess, .notFound, .unknownSchema, .openFailed,
                                               .accountNamesUnavailable, .suspiciousRemoval, .queryError,
-                                              .tooManyRows]
+                                              .tooManyRows, .snapshotWriteFailed]
         XCTAssertEqual(Set(fallbacks.map(\.token)).union(["write_failed", "cancelled"]),
                        Set(MailDiskCrawlStop.allCases.map(\.token)), "every stop is pinned here")
         for stop in fallbacks {
@@ -313,20 +326,23 @@ final class MailDiskWorkerTests: XCTestCase {
         for key in Self.backfillKeys { XCTAssertNil(third[key], "\(key) outlived the disk pass") }
     }
 
-    // int-20h904#ac5: --full, and a state with no watermark (a first crawl, a wiped or rebuilt index),
-    // start the disk pass from an empty snapshot; a usable watermark resumes from the stored one.
-    func testFullOrNoWatermarkStartsFromAnEmptySnapshot() throws {
+    // int-20h904#ac5: a state with no usable watermark (a first crawl, a wiped or rebuilt index) starts
+    // the disk pass from an empty snapshot; a usable watermark keeps the stored one, and --full over it
+    // asks for every row again and accepts the removals, still against that snapshot.
+    func testNoWatermarkStartsEmptyAndFullKeepsTheSnapshot() throws {
         let kept = MailDiskSnapshot(watermark: MailDiskWatermark(rowid: 7, dateMs: 1000), rows: [:])
         var complete = MailDiskCrawlResult()
         complete.watermark = kept.watermark
         let cases: [(name: String, full: Bool, watermark: Int64?, resumes: Bool)] = [
             ("delta", false, Self.nowMs - Self.day, true),
-            ("full", true, Self.nowMs - Self.day, false),
+            ("full", true, Self.nowMs - Self.day, true),
             ("no watermark", false, nil, false),
+            ("full, no watermark", true, nil, false),
             ("future watermark", false, Self.nowMs + Self.day, false),
         ]
         for c in cases {
             XCTAssertTrue(kept.write(to: snapshot))
+            MailDiskCrawl.setSuspiciousCount(2, snapshot: snapshot)
             var obj: [String: Any] = ["state": "done"]
             if let w = c.watermark { obj["mail_completed_at"] = w }
             try seed(obj)
@@ -335,6 +351,10 @@ final class MailDiskWorkerTests: XCTestCase {
             XCTAssertEqual(pass(forceFull: c.full, probe: .ready, disk: stubDisk(complete, rec),
                                 appleEvents: neverAppleEvents()), "done", c.name)
             XCTAssertEqual(rec.watermarks, [c.resumes ? kept.watermark : nil], c.name)
+            XCTAssertEqual(rec.requests.first?.restageAll, c.full && c.resumes, c.name)
+            XCTAssertEqual(rec.requests.first?.acceptRemovals, c.full, c.name)
+            XCTAssertEqual(MailDiskCrawl.suspiciousCount(snapshot: snapshot), c.resumes ? 2 : 0,
+                           "\(c.name): the count goes with the snapshot")
         }
     }
 
@@ -367,13 +387,24 @@ final class MailDiskWorkerTests: XCTestCase {
 
     // ── a disk pass that ends without finishing ──
 
-    // int-20h904#ac5: a cancelled disk pass writes the cancelled state the Apple Events crawl writes:
-    // failures as they were, the watermark and the cursor kept, no fallback.
+    // int-20h904#ac5: a disk pass cancelled after its first page (the real pass's isCancelled check)
+    // writes the cancelled state the Apple Events crawl writes: failures as they were, the watermark,
+    // the cursor and the snapshot kept, no fallback.
     func testACancelledDiskPassWritesCancelled() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let kept = MailDiskSnapshot(watermark: MailDiskWatermark(rowid: 3, dateMs: 1000), rows: [:])
+        XCTAssertTrue(kept.write(to: snapshot))
+        let before = try Data(contentsOf: snapshot)
         try seedAppleEventsBackfill(watermark: Self.nowMs - Self.day, failures: 2)
         let rec = Recorder()
-        let terminal = pass(probe: .ready, disk: stubDisk(stopped(.cancelled), rec),
+        var pages = 0
+        let terminal = pass(probe: .ready,
+                            disk: realDisk(jobID: "crawl-1", seq: SeqCounter(0), snapshots: Recorder(), pageRows: 2,
+                                           isCancelled: { pages >= 1 }, progress: { _, _ in pages += 1 }),
                             appleEvents: neverAppleEvents(), rec: rec)
+        XCTAssertEqual(pages, 1, "stopped after the first page")
+        XCTAssertEqual(try Data(contentsOf: snapshot), before)
         XCTAssertEqual(terminal, "cancelled")
         XCTAssertEqual(rec.states.last, "cancelled")
         let s = try state()
@@ -430,5 +461,224 @@ final class MailDiskWorkerTests: XCTestCase {
         XCTAssertEqual(plan.first?.kind, "delta")
         XCTAssertEqual(plan.last?.window.fromMs, MailCrawler.horizonMs(nowMs: Self.nowMs),
                        "the whole horizon, as a first crawl")
+    }
+
+    // ── --full, mass removals and the snapshot write (review follow-up) ──
+
+    private final class Collect {
+        var batches: [[CrawlRecord]] = []
+        var fail = false
+        var records: [CrawlRecord] { batches.flatMap { $0 }.filter { $0.removed == nil } }
+        var removals: [CrawlRecord] { batches.flatMap { $0 }.filter { $0.removed == true } }
+        var sink: MailDiskCrawlSink {
+            MailDiskCrawlSink { [unowned self] in
+                if self.fail { return false }
+                self.batches.append($0)
+                return true
+            }
+        }
+    }
+
+    private func edit(_ sql: String) {
+        let db = MailDiskFixture.openRW(MailDiskFixture.dbURL(home))
+        defer { sqlite3_close_v2(db) }
+        MailDiskFixture.exec(db, sql)
+    }
+
+    /// `n` live messages in account A's INBOX, ROWIDs 1...n, inside the horizon.
+    private func makeBulk(_ n: Int) throws {
+        try MailDiskFixture.makeSchema(home)
+        try MailDiskFixture.makeAccounts(home)
+        edit("""
+            INSERT INTO mailboxes (ROWID, url, unread_count) VALUES (1, 'imap://\(MailDiskFixture.uuidA)/INBOX', 0);
+            INSERT INTO addresses (ROWID, address, comment) VALUES (1, 'alice@example.com', NULL);
+            INSERT INTO subjects (ROWID, subject) VALUES (1, 'Bulk');
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(n))
+            INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted)
+                SELECT i, 1, 1, \(Self.t0) + i, 1, 0, 0, 0 FROM n;
+            """)
+    }
+
+    /// A first disk pass through the worker: the snapshot then knows every live row.
+    private func firstPass() throws -> Data {
+        let collect = Collect()
+        XCTAssertEqual(pass(probe: .ready, disk: realDisk(jobID: "crawl-0", seq: SeqCounter(0), snapshots: Recorder(),
+                                                          sink: collect.sink),
+                            appleEvents: neverAppleEvents()), "done")
+        XCTAssertNotNil(try state()["mail_completed_at"] as? Int64, "a usable watermark for the next pass")
+        resetShared()
+        return try Data(contentsOf: snapshot)
+    }
+
+    // int-20h904#ac4: --full over a kept snapshot still finds removals against it and re-stages every
+    // live row once: 100 known, 40 deleted => 40 removals and the 60 live rows.
+    func testFullStillRemovesAndRestagesEveryLiveRow() throws {
+        try makeBulk(100)
+        _ = try firstPass()
+        edit("UPDATE messages SET deleted = 1 WHERE ROWID <= 40")
+        let collect = Collect()
+        XCTAssertEqual(pass(forceFull: true, probe: .ready,
+                            disk: realDisk(jobID: "crawl-1", seq: SeqCounter(0), snapshots: Recorder(),
+                                           sink: collect.sink),
+                            appleEvents: neverAppleEvents()), "done")
+        XCTAssertEqual(Set(collect.removals.map(\.id)), Set((1...40).map(String.init)))
+        XCTAssertEqual(Set(collect.records.map(\.id)), Set((41...100).map(String.init)))
+        XCTAssertEqual(collect.records.count, 60, "each live row once")
+        XCTAssertEqual(MailDiskSnapshot.load(snapshot)?.rows.count, 60)
+    }
+
+    // int-20h904#ac5: a --full that is cancelled or whose batch cannot be written leaves the old
+    // snapshot as it was.
+    func testAFullThatStopsLeavesTheSnapshot() throws {
+        try makeBulk(100)
+        let before = try firstPass()
+        var pages = 0
+        XCTAssertEqual(pass(forceFull: true, probe: .ready,
+                            disk: realDisk(jobID: "crawl-1", seq: SeqCounter(0), snapshots: Recorder(),
+                                           sink: Collect().sink, pageRows: 10,
+                                           isCancelled: { pages >= 1 }, progress: { _, _ in pages += 1 }),
+                            appleEvents: neverAppleEvents()), "cancelled")
+        XCTAssertEqual(try Data(contentsOf: snapshot), before, "a cancelled --full")
+
+        resetShared()
+        let failing = Collect()
+        failing.fail = true
+        XCTAssertEqual(pass(forceFull: true, probe: .ready,
+                            disk: realDisk(jobID: "crawl-2", seq: SeqCounter(0), snapshots: Recorder(),
+                                           sink: failing.sink),
+                            appleEvents: neverAppleEvents()), "failed")
+        XCTAssertEqual(try Data(contentsOf: snapshot), before, "a failed --full")
+    }
+
+    // int-20h904#ac4: a mass removal stops the pass (Apple Events for it) at most three passes in a
+    // row; the fourth accepts the removals and rewrites the snapshot. A pass that finishes in between
+    // starts the count over.
+    func testSuspiciousRemovalsAreAcceptedAfterThreeStopsInARow() throws {
+        try makeBulk(200)
+        _ = try firstPass()
+        let ae = Recorder()
+        func suspiciousPass(_ expect: String = "done") throws -> Collect {
+            resetShared()
+            let collect = Collect()
+            XCTAssertEqual(pass(probe: .ready,
+                                disk: realDisk(jobID: "crawl-n", seq: SeqCounter(0), snapshots: Recorder(),
+                                               sink: collect.sink),
+                                appleEvents: { ae.calls += 1; return "done" }), expect)
+            return collect
+        }
+
+        edit("UPDATE messages SET deleted = 1 WHERE ROWID <= 120")
+        for n in 1...2 {
+            XCTAssertTrue(try suspiciousPass().removals.isEmpty)
+            XCTAssertEqual(MailDiskCrawl.suspiciousCount(snapshot: snapshot), n)
+            XCTAssertEqual(try state()["mail_source_reason"] as? String, "suspicious_removal")
+        }
+        XCTAssertEqual(ae.calls, 2)
+
+        // the rows come back: a normal pass, and the count starts over
+        edit("UPDATE messages SET deleted = 0")
+        XCTAssertTrue(try suspiciousPass().removals.isEmpty)
+        XCTAssertEqual(try state()["mail_source"] as? String, "disk")
+        XCTAssertEqual(MailDiskCrawl.suspiciousCount(snapshot: snapshot), 0)
+
+        edit("UPDATE messages SET deleted = 1 WHERE ROWID <= 120")
+        for n in 1...3 {
+            XCTAssertTrue(try suspiciousPass().removals.isEmpty, "stop \(n)")
+            XCTAssertEqual(MailDiskCrawl.suspiciousCount(snapshot: snapshot), n)
+        }
+        XCTAssertEqual(ae.calls, 5)
+        let fourth = try suspiciousPass()
+        XCTAssertEqual(fourth.removals.count, 120, "the fourth pass accepts them")
+        XCTAssertEqual(ae.calls, 5)
+        XCTAssertEqual(try state()["mail_source"] as? String, "disk")
+        XCTAssertEqual(MailDiskCrawl.suspiciousCount(snapshot: snapshot), 0)
+        XCTAssertEqual(MailDiskSnapshot.load(snapshot)?.rows.count, 80)
+    }
+
+    // int-20h904#ac4: --full accepts a mass removal at once: a person asked for a rebuild.
+    func testFullAcceptsAMassRemovalAtOnce() throws {
+        try makeBulk(200)
+        _ = try firstPass()
+        edit("UPDATE messages SET deleted = 1 WHERE ROWID <= 120")
+        let collect = Collect()
+        XCTAssertEqual(pass(forceFull: true, probe: .ready,
+                            disk: realDisk(jobID: "crawl-1", seq: SeqCounter(0), snapshots: Recorder(),
+                                           sink: collect.sink),
+                            appleEvents: neverAppleEvents()), "done")
+        XCTAssertEqual(collect.removals.count, 120)
+        XCTAssertEqual(collect.records.count, 80)
+        XCTAssertEqual(MailDiskCrawl.suspiciousCount(snapshot: snapshot), 0)
+    }
+
+    // int-20h904#ac4: the real pass stages its new rows, then stops on a mass removal: the Apple Events
+    // runner takes the pass, the snapshot's bytes are unchanged, no removal was staged, and nothing the
+    // disk staged is staged again by the fallback.
+    func testARealSuspiciousStopFallsBackWithNothingRemoved() throws {
+        try makeBulk(150)
+        let before = try firstPass()
+        let batchesBefore = try batchFiles()
+        edit("""
+            UPDATE messages SET deleted = 1 WHERE ROWID <= 100;
+            WITH RECURSIVE n(i) AS (SELECT 151 UNION ALL SELECT i + 1 FROM n WHERE i < 160)
+            INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted)
+                SELECT i, 1, 1, \(Self.t0) + i, 1, 0, 0, 0 FROM n;
+            """)
+        let seq = SeqCounter(0)
+        var atFallback: [String] = []
+        let ae = Recorder()
+        XCTAssertEqual(pass(jobID: "crawl-1", probe: .ready,
+                            disk: realDisk(jobID: "crawl-1", seq: seq, snapshots: Recorder()),
+                            appleEvents: { [unowned self] in
+                                ae.calls += 1
+                                atFallback = (try? self.batchFiles()) ?? []
+                                return "done"
+                            }), "done")
+        XCTAssertEqual(ae.calls, 1)
+        XCTAssertEqual(try Data(contentsOf: snapshot), before, "the snapshot is untouched")
+        let staged = try batchFiles().filter { !batchesBefore.contains($0) }
+        XCTAssertEqual(staged, ["crawl-1-0.jsonl"], "the ten new rows, one batch")
+        XCTAssertEqual(try batchFiles(), atFallback, "the fallback staged nothing again")
+        let text = try String(contentsOf: staging.appendingPathComponent("crawl-1-0.jsonl"), encoding: .utf8)
+        let ids = text.split(separator: "\n").compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }
+        XCTAssertEqual(Set(ids.compactMap { $0["id"] as? String }), Set((151...160).map(String.init)))
+        XCTAssertTrue(ids.allSatisfy { $0["removed"] == nil }, "no removal staged")
+        let s = try state()
+        XCTAssertEqual(s["mail_source"] as? String, "apple_events")
+        XCTAssertEqual(s["mail_source_reason"] as? String, "suspicious_removal")
+    }
+
+    // int-20h904#ac5: every batch staged but the snapshot not written falls back to Apple Events with
+    // snapshot_write_failed; a batch that cannot be written still ends the crawl failed.
+    func testASnapshotWriteFailureFallsBackAndABatchWriteFailureFails() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let blocker = home.appendingPathComponent("data/blocker")
+        try Data("x".utf8).write(to: blocker)
+        let unwritable = blocker.appendingPathComponent(MailDiskCrawl.snapshotName)
+        let collect = Collect()
+        let ae = Recorder()
+        XCTAssertEqual(pass(probe: .ready, snapshot: unwritable,
+                            disk: realDisk(jobID: "crawl-1", seq: SeqCounter(0), snapshots: Recorder(),
+                                           sink: collect.sink),
+                            appleEvents: { ae.calls += 1; return "done" }), "done")
+        XCTAssertEqual(collect.records.count, 11, "every batch was staged")
+        XCTAssertEqual(ae.calls, 1)
+        var s = try state()
+        XCTAssertEqual(s["mail_source"] as? String, "apple_events")
+        XCTAssertEqual(s["mail_source_reason"] as? String, "snapshot_write_failed")
+        XCTAssertEqual(s["window"] as? String, "mail pass: apple_events (snapshot_write_failed)")
+
+        resetShared()
+        let failing = Collect()
+        failing.fail = true
+        XCTAssertEqual(pass(probe: .ready,
+                            disk: realDisk(jobID: "crawl-2", seq: SeqCounter(0), snapshots: Recorder(),
+                                           sink: failing.sink),
+                            appleEvents: neverAppleEvents()), "failed")
+        s = try state()
+        XCTAssertEqual(s["state"] as? String, "failed")
+        XCTAssertEqual(s["window"] as? String, "mail pass: disk (write_failed)")
     }
 }

@@ -1991,15 +1991,17 @@ public enum MailCrawler {
         let terminal = runMailPass(
             jobID: jobID, mailboxFilter: mailboxFilter, forceFull: forceFull,
             probe: MailDiskLog.shared.current(), snapshot: MailDiskCrawl.snapshotURL(),
-            disk: { snapshot in
+            disk: { request in
                 let staging = stagingDir()
                 sweepStaleTmp(at: staging)
                 // the probe said ready moments ago; the pass's own opens
                 // still stop with a typed reason if that changed since
                 return MailDiskCrawl.run(probe: { .ready },
                                          body: storeBody ? nil : { _, _ in .failure(.missing) },
-                                         snapshot: snapshot,
+                                         snapshot: request.snapshot,
                                          sink: .staging(staging, jobID: jobID, seq: seq),
+                                         restageAll: request.restageAll,
+                                         acceptRemovals: request.acceptRemovals,
                                          isCancelled: { CrawlState.shared.isCancelled },
                                          progress: { rows, staged in progress("running", rows, staged) })
             },
@@ -2029,6 +2031,14 @@ public enum MailCrawler {
         FileHandle.standardError.write(Data("[worker] \(line)\n".utf8))
     }
 
+    /// What the worker asks of one disk pass (`MailDiskCrawl.run`'s
+    /// `snapshot`, `restageAll` and `acceptRemovals`).
+    public struct MailDiskPassRequest: Equatable {
+        public let snapshot: URL
+        public let restageAll: Bool
+        public let acceptRemovals: Bool
+    }
+
     /// How a disk pass ended for `runMailPass`.
     enum DiskPassOutcome: Equatable {
         /// The terminal state written: `done`, `cancelled` or `failed`.
@@ -2047,13 +2057,17 @@ public enum MailCrawler {
     ///
     /// - `probe` (the state `MailDiskLog` holds for this pass) is `ready`:
     ///   `disk` runs with `snapshot`, which holds the disk watermark (no
-    ///   copy of it goes in the crawl state). The snapshot is deleted first,
-    ///   so the pass re-stages every live row of the horizon, on `--full`
-    ///   (`forceFull`) and when the state has no usable `mail_completed_at`
-    ///   (a first crawl, a wiped or rebuilt index, whose rows a kept snapshot
-    ///   would wrongly say are there), as the Apple Events crawl resets its
-    ///   backfill cursor then; otherwise it resumes from it, whatever passes
-    ///   ran in between. Finished: `done` with `mail_completed_at` stamped
+    ///   copy of it goes in the crawl state). With no usable
+    ///   `mail_completed_at` (a first crawl, a wiped or rebuilt index, whose
+    ///   rows a kept snapshot would wrongly say are there) the snapshot and
+    ///   its suspicious-stop count are deleted first, so the pass re-stages
+    ///   every live row of the horizon, as the Apple Events crawl resets its
+    ///   backfill cursor then; otherwise it resumes from the snapshot,
+    ///   whatever passes ran in between. `--full` (`forceFull`) with a usable
+    ///   watermark keeps the snapshot, so removals are still found against
+    ///   it, and asks the pass to re-stage every live row (`restageAll`) and
+    ///   to accept a mass removal (`acceptRemovals`: a person asked for a
+    ///   rebuild); a `--full` that stops leaves the snapshot as it was. Finished: `done` with `mail_completed_at` stamped
     ///   with the pass's start and every backfill key dropped (the disk
     ///   covers the horizon in one pass), or, when rows were left to the
     ///   next pass by the row budget, the same stamp with the backfill
@@ -2063,7 +2077,9 @@ public enum MailCrawler {
     ///   over); `cancelled` as the Apple Events crawl writes it; a
     ///   batch or snapshot that could not be written is `failed`, counted.
     ///   Any other stop (a not-ready reason, `query_error`, `too_many_rows`,
-    ///   `suspicious_removal`) falls back to Apple Events for this pass.
+    ///   `suspicious_removal`, `snapshot_write_failed`: every batch staged
+    ///   but the snapshot not replaced) falls back to Apple Events for this
+    ///   pass.
     /// - not `ready` (or no probe ran): Apple Events, as before.
     ///
     /// Every Apple Events pass writes `mail_source: apple_events` with the
@@ -2075,7 +2091,7 @@ public enum MailCrawler {
     static func runMailPass(jobID: String, mailboxFilter: String?, forceFull: Bool,
                             probe: MailDiskState?, snapshot: URL,
                             nowMs: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-                            disk: (URL) -> MailDiskCrawlResult,
+                            disk: (MailDiskPassRequest) -> MailDiskCrawlResult,
                             appleEvents: () -> String,
                             progress: (String, Int, Int) -> Void) -> String {
         CrawlState.shared.setMailboxFiltered(mailboxFilter != nil)
@@ -2101,12 +2117,18 @@ public enum MailCrawler {
 
     /// One disk pass and its terminal write; see `runMailPass`.
     static func diskPass(jobID: String, forceFull: Bool, snapshot: URL, nowMs: () -> Int64,
-                         disk: (URL) -> MailDiskCrawlResult,
+                         disk: (MailDiskPassRequest) -> MailDiskCrawlResult,
                          progress: (String, Int, Int) -> Void) -> DiskPassOutcome {
         let started = nowMs()
-        if forceFull || usableWatermark(nowMs: started, existingMailCompletedAtMs()) == nil {
+        let resumable = usableWatermark(nowMs: started, existingMailCompletedAtMs()) != nil
+        if !resumable {
+            // nothing the snapshot says is known can be trusted to be in the
+            // index: start from nothing, its suspicious-stop count with it
             try? FileManager.default.removeItem(at: snapshot)
+            MailDiskCrawl.setSuspiciousCount(0, snapshot: snapshot)
         }
+        let request = MailDiskPassRequest(snapshot: snapshot, restageAll: forceFull && resumable,
+                                          acceptRemovals: forceFull)
         // only this pass's own finish stamps the watermark: a `done` written
         // after it (the post-mirror one) keeps that stamp, or the file's
         CrawlState.shared.setJobWatermark(nil)
@@ -2116,7 +2138,7 @@ public enum MailCrawler {
         logMailPass(label)
         writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: label)
 
-        let result = disk(snapshot)
+        let result = disk(request)
         let processed = result.rowsRead
         let found = result.recordsStaged
         func terminal(_ state: String, window: String?, cursor: BackfillCursor? = nil) -> DiskPassOutcome {
@@ -2139,7 +2161,8 @@ public enum MailCrawler {
         case nil:
             CrawlState.shared.tally(processedAdd: processed, foundAdd: found)
             logMailPass("mail pass: disk done rows=\(processed) staged=\(found) removed=\(result.removed) "
-                        + "deferred=\(result.deferred)")
+                        + "deferred=\(result.deferred)"
+                        + (result.removalsAccepted ? " removals_accepted" : ""))
             // complete: an empty cursor writes none of the backfill keys, and
             // later writes copy none. Rows left to the next pass by the row
             // budget: a cursor that starts over at the pass's start, so the

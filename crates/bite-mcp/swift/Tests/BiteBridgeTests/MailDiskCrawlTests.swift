@@ -624,7 +624,8 @@ final class MailDiskCrawlTests: XCTestCase {
     func testStopTokensAreStable() {
         XCTAssertEqual(Set(MailDiskCrawlStop.allCases.map(\.token)),
                        ["no_access", "not_found", "unknown_schema", "open_failed", "account_names_unavailable",
-                        "too_many_rows", "suspicious_removal", "query_error", "write_failed", "cancelled"])
+                        "too_many_rows", "suspicious_removal", "query_error", "write_failed", "snapshot_write_failed",
+                        "cancelled"])
         for error in MailDiskReadError.allCases {
             XCTAssertEqual(MailDiskCrawlStop(error).token, error.token)
         }

@@ -26,8 +26,12 @@
 //     removed nor staged. When the removals look like a broken read rather
 //     than the person's mail (more than `massRemovalMaxPercent` of a snapshot
 //     of at least `massRemovalMinRows` rows, or no live row left at all) the
-//     pass stops as `suspicious_removal` and stages none of them.
-//  4. The snapshot (and with it the watermark) is replaced atomically.
+//     pass stops as `suspicious_removal` and stages none of them, unless
+//     `suspiciousAcceptAfter` passes in a row already stopped on them (a
+//     sidecar beside the snapshot counts them) or `--full` asked for a
+//     rebuild: then the removals are staged.
+//  4. The snapshot (and with it the watermark) is replaced atomically; a
+//     snapshot that cannot be written is `snapshot_write_failed`.
 // A read error, a failed write, a cancel, a snapshot over its limit or a
 // suspicious removal stops the pass with a typed reason before step 4, so the
 // snapshot and the watermark stay as they were and the next pass redoes the
@@ -68,7 +72,12 @@ public enum MailDiskCrawlStop: String, Error, CaseIterable {
     case suspiciousRemoval = "suspicious_removal"
     // mid-pass: batches already staged stand, the snapshot is not written
     case queryError = "query_error"
+    /// A batch could not be staged: the crawl fails.
     case writeFailed = "write_failed"
+    /// Every batch was staged but the snapshot could not be replaced: the
+    /// worker falls back to Apple Events for the pass (nothing is lost, the
+    /// next pass redoes the work from the old snapshot).
+    case snapshotWriteFailed = "snapshot_write_failed"
     case cancelled
 
     public var token: String { rawValue }
@@ -121,6 +130,10 @@ public struct MailDiskCrawlResult: Equatable {
     public var deferred = 0
     /// Live rows whose mailbox belongs to no account the Accounts database names.
     public var unresolved = 0
+    /// The removals looked like a mass removal and were staged anyway:
+    /// asked for (`acceptRemovals`, `--full`) or after
+    /// `MailDiskCrawl.suspiciousAcceptAfter` passes in a row stopped on them.
+    public var removalsAccepted = false
     /// The watermark after the pass; the stored one when it stopped.
     public var watermark: MailDiskWatermark?
     /// Nil when the pass ran to its end (the snapshot was written).
@@ -165,6 +178,12 @@ public enum MailDiskCrawl {
     public static let massRemovalMinRows = 100
     /// More removals than this share of the snapshot, in percent, stops the pass.
     public static let massRemovalMaxPercent = 50
+    /// Passes in a row that stopped as `suspicious_removal` after which the
+    /// next one accepts the removals: a removal Mail keeps showing is the
+    /// person's, not a broken read.
+    public static let suspiciousAcceptAfter = 3
+    /// The sidecar beside the snapshot counting those passes.
+    public static let suspiciousName = "mail-disk-suspicious"
     /// Test seam: called each time the pass reads the Accounts database.
     static var onAccountsRead: (() -> Void)?
     /// The snapshot's file name in the data dir.
@@ -172,6 +191,36 @@ public enum MailDiskCrawl {
 
     public static func snapshotURL(dataDir: URL = MailCrawler.dataDir()) -> URL {
         dataDir.appendingPathComponent(snapshotName)
+    }
+
+    static func suspiciousURL(snapshot: URL) -> URL {
+        snapshot.deletingLastPathComponent().appendingPathComponent(suspiciousName)
+    }
+
+    /// Consecutive passes that stopped as `suspicious_removal`: the sidecar
+    /// holds 1 to 3 ASCII digits; missing, larger or anything else is 0.
+    public static func suspiciousCount(snapshot: URL) -> Int {
+        let url = suspiciousURL(snapshot: snapshot)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int, (1...3).contains(size),
+              let data = try? Data(contentsOf: url), data.allSatisfy({ (0x30...0x39).contains($0) }),
+              let n = Int(String(decoding: data, as: UTF8.self)) else { return 0 }
+        return n
+    }
+
+    /// 0 removes the sidecar; anything else replaces it atomically, born
+    /// 0600, capped at 999. A failed write leaves it as it was.
+    public static func setSuspiciousCount(_ n: Int, snapshot: URL) {
+        let url = suspiciousURL(snapshot: snapshot)
+        guard n > 0 else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let tmp = url.deletingLastPathComponent()
+            .appendingPathComponent("\(suspiciousName).\(ProcessInfo.processInfo.globallyUniqueString).tmp")
+        guard FileManager.default.createFile(atPath: tmp.path, contents: Data(String(min(n, 999)).utf8),
+                                             attributes: [.posixPermissions: 0o600]) else { return }
+        if !MailCrawler.atomicReplace(tmp: tmp, dst: url) { try? FileManager.default.removeItem(at: tmp) }
     }
 
     /// Bodies read from Mail's files: the `.emlx` found by the locator (a
@@ -216,6 +265,12 @@ public enum MailDiskCrawl {
     /// `MailDisk.probe` over `source`, `body` to `fileBodies(source:)`,
     /// `nowMs` to the wall clock (the horizon is counted back from it).
     /// `progress` hears (rowsRead, recordsStaged) after each page: counts only.
+    /// `restageAll` (`--full` over a kept snapshot) stages every live row
+    /// again while removals are still found against the snapshot;
+    /// `acceptRemovals` (`--full` too) stages a mass removal at once instead
+    /// of stopping as `suspicious_removal`, as the pass does by itself after
+    /// `suspiciousAcceptAfter` such stops in a row (counted in the sidecar
+    /// beside the snapshot, reset by a pass that writes its snapshot).
     public static func run(source: MailDiskReadSource = MailDiskReadSource(),
                            probe: (() -> MailDiskState)? = nil,
                            body: MailDiskCrawlBody? = nil,
@@ -226,6 +281,8 @@ public enum MailDiskCrawl {
                            rowBudget: Int = MailDiskCrawl.defaultRowBudget,
                            pageRows: Int = MailDiskCrawl.pageRows,
                            snapshotLimit: Int = MailDiskCrawl.maxSnapshotRows,
+                           restageAll: Bool = false,
+                           acceptRemovals: Bool = false,
                            isCancelled: () -> Bool = { false },
                            progress: (Int, Int) -> Void = { _, _ in }) -> MailDiskCrawlResult {
         let previous = MailDiskSnapshot.load(snapshotURL)
@@ -294,7 +351,7 @@ public enum MailDiskCrawl {
                 read = try reader.withEnvelope { db, budget in
                     try readPage(db, budget, reader: reader, after: cursor, limit: page, horizonSec: horizonSec,
                                  names: names, boxes: boxes, asked: asked, unresolvable: unresolvableBoxes,
-                                 old: old, budgetLeft: max(0, rowBudget - staged))
+                                 old: old, budgetLeft: max(0, rowBudget - staged), restageAll: restageAll)
                 }
             } catch let error as MailDiskReadError {
                 return stop(MailDiskCrawlStop(error))
@@ -318,7 +375,7 @@ public enum MailDiskCrawl {
                 }
                 let current = MailDiskSnapshot.Row(mailbox: row.mailbox, dateSec: row.dateSec, account: box.account,
                                                    read: row.read, flagged: row.flagged, bodyTries: 0)
-                guard let why = needs(current, was) else { next[row.rowid] = was; continue }
+                guard let why = needs(current, was, restageAll: restageAll) else { next[row.rowid] = was; continue }
                 guard let full = read.full[row.rowid] else {
                     // over the budget: left for a later pass, as the snapshot knew it
                     result.deferred += 1
@@ -365,7 +422,12 @@ public enum MailDiskCrawl {
         let vanished = old.keys.sorted().filter { next[$0] == nil && old[$0]!.dateSec >= horizonSec }
         if old.count >= massRemovalMinRows
             && (next.isEmpty || vanished.count * 100 > old.count * massRemovalMaxPercent) {
-            return stop(.suspiciousRemoval)
+            let stops = suspiciousCount(snapshot: snapshotURL)
+            if !acceptRemovals && stops < suspiciousAcceptAfter {
+                setSuspiciousCount(stops + 1, snapshot: snapshotURL)
+                return stop(.suspiciousRemoval)
+            }
+            result.removalsAccepted = true
         }
         if next.count > snapshotLimit { return stop(.tooManyRows) }
         for removal in renamed + vanished.map({ CrawlRecord.removal(app: "mail", account: old[$0]!.account, id: String($0)) }) {
@@ -380,7 +442,8 @@ public enum MailDiskCrawl {
         let snapshot = MailDiskSnapshot(
             watermark: top.map { MailDiskWatermark(rowid: $0.key, dateMs: $0.value.dateSec * 1000) },
             rows: next)
-        guard snapshot.write(to: snapshotURL) else { return stop(.writeFailed) }
+        guard snapshot.write(to: snapshotURL) else { return stop(.snapshotWriteFailed) }
+        setSuspiciousCount(0, snapshot: snapshotURL)
         result.watermark = snapshot.watermark
         return result
     }
@@ -427,8 +490,10 @@ public enum MailDiskCrawl {
     enum Need { case unknown, changed, bodyRetry }
 
     /// Why a live row is staged, or nil when the snapshot already has it as it is.
-    static func needs(_ now: MailDiskSnapshot.Row, _ was: MailDiskSnapshot.Row?) -> Need? {
+    /// `restageAll` makes every known row changed.
+    static func needs(_ now: MailDiskSnapshot.Row, _ was: MailDiskSnapshot.Row?, restageAll: Bool = false) -> Need? {
         guard let was else { return .unknown }
+        if restageAll { return .changed }
         if was.mailbox != now.mailbox || was.account != now.account || was.read != now.read
             || was.flagged != now.flagged { return .changed }
         if was.bodyTries > 0 && was.bodyTries < maxBodyRetries { return .bodyRetry }
@@ -453,7 +518,8 @@ public enum MailDiskCrawl {
     static func readPage(_ db: OpaquePointer, _ budget: MailDiskBudget, reader: MailDiskReader, after: Int64,
                          limit: Int, horizonSec: Int64, names: [String: String], boxes: [Int64: Box],
                          asked: Set<String>, unresolvable: Set<Int64>,
-                         old: [Int64: MailDiskSnapshot.Row], budgetLeft: Int) throws -> PageRead {
+                         old: [Int64: MailDiskSnapshot.Row], budgetLeft: Int,
+                         restageAll: Bool = false) throws -> PageRead {
         let sweep = try sweepRows(db, after: after, limit: limit, horizonSec: horizonSec)
         var names = names
         var boxes = boxes
@@ -477,7 +543,7 @@ public enum MailDiskCrawl {
             guard let box = boxes[row.mailbox] else { continue }
             let now = MailDiskSnapshot.Row(mailbox: row.mailbox, dateSec: row.dateSec, account: box.account,
                                            read: row.read, flagged: row.flagged, bodyTries: 0)
-            if needs(now, old[row.rowid]) != nil { wanted.append(row.rowid) }
+            if needs(now, old[row.rowid], restageAll: restageAll) != nil { wanted.append(row.rowid) }
         }
         let full = try fullRows(db, wanted)
         let recipients = try reader.toRecipients(db, wanted)
