@@ -116,8 +116,10 @@ extension MailDiskRPC {
 
     /// `mail.disk_message_get`: the Apple Events `mail.message_get` shape from
     /// the message's `.emlx` file, plus `size` on each attachment and
-    /// `"source": "disk"`. `id` is the message row id; `mailbox` and
-    /// `account`, when given, must name the row's own, else `unsupported`
+    /// `"source": "disk"`. A `.partial.emlx` is served when it holds the
+    /// text (`MailEmlxLocate.message(_:partial:)`), with `partial: true` in
+    /// the message; otherwise it is the `partial` fallback. `id` is the
+    /// message row id; `mailbox` and `account`, when given, must name the row's own, else `unsupported`
     /// (another mailbox's message is never returned for them).
     static func messageGet(_ params: [String: Any]) -> [String: Any] {
         guard let id = params["id"] as? String, !id.isEmpty,
@@ -133,7 +135,7 @@ extension MailDiskRPC {
                 guard let name = try reader.accountName(id: file.accountID),
                       name.caseInsensitiveCompare(account) == .orderedSame else { return fallback("unsupported") }
             }
-            let parsed = try MailEmlx.parse(file.data)
+            let parsed = try MailEmlxLocate.message(file.data, partial: file.partial)
             var d: [String: Any] = [
                 "id": id, "mailbox": file.mailbox, "subject": parsed.subject, "from": parsed.from,
                 "date": D.format(parsed.date) ?? "", "read": file.read, "flagged": file.flagged,
@@ -142,6 +144,7 @@ extension MailDiskRPC {
             if !parsed.to.isEmpty { d["to"] = parsed.to }
             if let received = parsed.dateReceived ?? file.dateReceived { d["date_received"] = D.format(received) ?? "" }
             if parsed.bodyTruncated { d["body_truncated"] = true }
+            if file.partial { d["partial"] = true }
             if !parsed.attachments.isEmpty {
                 d["attachments"] = parsed.attachments.map {
                     ["name": $0.name, "index": $0.index, "size": $0.size] as [String: Any]

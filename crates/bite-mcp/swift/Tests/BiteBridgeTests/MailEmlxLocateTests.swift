@@ -169,10 +169,25 @@ final class MailEmlxLocateTests: XCTestCase {
 
     // ── ac2: partial and missing ──
 
-    // int-p4r0ks#ac2
-    func testOnlyAPartialFileIsPartial() throws {
+    // asm-r7d5kp: a partial file is read and handed on as partial; a full file beside it wins
+    func testOnlyAPartialFileIsReadAsPartial() throws {
         try put(computedDir, "49371.partial.emlx")
-        XCTAssertEqual(failure(Self.rowid), .partial)
+        let got = try reader().emlx(rowid: Self.rowid)
+        XCTAssertTrue(got.partial)
+        XCTAssertEqual(got.data, Self.emlxBytes())
+        XCTAssertEqual(try MailEmlxLocate.message(got.data, partial: got.partial).body, "hello body")
+        try put(computedDir, "49371.emlx")
+        XCTAssertFalse(try reader().emlx(rowid: Self.rowid).partial)
+    }
+
+    // int-p4r0ks#ac2: a partial file that does not hold the text is still `partial`
+    func testAPartialFileWithoutItsTextIsPartial() throws {
+        let message = "Subject: s\r\nFrom: a@example.com\r\nContent-Type: text/plain\r\nX-Apple-Content-Length: 80\r\n\r\n"
+        try put(computedDir, "49371.partial.emlx", Data("\(message.utf8.count)\n\(message)".utf8))
+        let got = try reader().emlx(rowid: Self.rowid)
+        XCTAssertThrowsError(try MailEmlxLocate.message(got.data, partial: got.partial)) {
+            XCTAssertEqual($0 as? MailEmlxReadError, .partial)
+        }
     }
 
     // int-p4r0ks#ac2
@@ -395,7 +410,8 @@ final class MailEmlxLocateTests: XCTestCase {
         for m in messages { XCTAssertEqual(Set(m.keys), ["found", "kind", "shape", "via", "size", "reason"]) }
         // newest by row id first: 50002, 50001 (refused urls), 49372 (no mailbox), 49371, 14, 13
         XCTAssertEqual(messages.map { $0["kind"] as? String }, ["missing", "missing", "missing", "emlx", "partial", "missing"])
-        XCTAssertEqual(messages.map { $0["reason"] as? String }, ["malformed", "malformed", "missing", nil, "partial", "missing"])
+        // a partial file has no reason: it is served when it holds the text, and the probe reads no bytes
+        XCTAssertEqual(messages.map { $0["reason"] as? String }, ["malformed", "malformed", "missing", nil, nil, "missing"])
         XCTAssertEqual(messages[3]["shape"] as? String, "uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx")
         XCTAssertEqual(messages[3]["via"] as? String, "computed")
         XCTAssertEqual(messages[3]["size"] as? String, "<1KB")

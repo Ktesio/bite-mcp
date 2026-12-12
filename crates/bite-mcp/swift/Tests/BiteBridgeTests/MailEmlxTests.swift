@@ -296,16 +296,112 @@ final class MailEmlxTests: XCTestCase {
         XCTAssertNotNil(try? MailEmlx.parse(emlx(body, declared: body.count - 2)))
         // not a number, negative, missing newline, empty, zero
         for (name, d) in [("negative", "-5\nabc"), ("text", "abc\nabc"), ("no newline", "12345"), ("empty file", ""),
-                          ("empty line", "\nabc"), ("zero", "0\nabc"), ("spaces", " 5\nabcde"), ("hex", "0x10\nabcdefghijklmnopq"),
-                          ("long digits no newline", String(repeating: "9", count: 40) + "\n")] {
+                          ("empty line", "\nabc"), ("zero", "0\nabc"), ("hex", "0x10\nabcdefghijklmnopq"),
+                          ("blanks only", "     \nabc"), ("blank inside", "1 2\nabcdefghijklmn"), ("sign", "+5\nabcde"),
+                          ("long digits no newline", String(repeating: "9", count: MailEmlx.maxLengthLineBytes + 6) + "\n")] {
             XCTAssertEqual(failure(Data(d.utf8)), .malformed, name)
         }
-        // 20 digits is a line, and a number past Int
+        // maxLengthLineBytes digits is a line, and a number past Int
         XCTAssertEqual(failure(Data((String(repeating: "9", count: MailEmlx.maxLengthLineBytes) + "\nabc").utf8)), .tooLarge)
-        // 21 bytes with no newline in them
+        // one byte more with no newline in them
         XCTAssertEqual(failure(Data((String(repeating: "9", count: MailEmlx.maxLengthLineBytes + 1) + "\nabc").utf8)), .malformed)
         // CRLF after the count is read
         XCTAssertNotNil(try? MailEmlx.parse(Data("\(body.count)\r\n".utf8) + body))
+    }
+
+    func testALengthLinePaddedWithBlanksIsRead() throws {
+        // Mail writes the count padded with blanks ("1234      \n"); a real
+        // fully downloaded file was refused as malformed for it
+        let body = crlf(head + "Content-Type: text/plain\n\nPadded body\n")
+        for line in ["\(body.count)          \n", "\(body.count)\t\n", "  \(body.count)  \r\n", "\(body.count) \t \r\n"] {
+            let m = try MailEmlx.parse(Data(line.utf8) + body + Data(Self.plist.utf8))
+            XCTAssertEqual(m.body, "Padded body", line.debugDescription)
+        }
+        // padding does not stretch the line past its bound
+        let long = "\(body.count)" + String(repeating: " ", count: MailEmlx.maxLengthLineBytes) + "\n"
+        XCTAssertEqual(failure(Data(long.utf8) + body), .malformed)
+    }
+
+    // MARK: parts Mail emptied out (.partial.emlx)
+
+    func testAnEmptiedAttachmentIsListedAtItsIndexWithItsSizeFromTheHeader() throws {
+        let m = try parse(mixed(
+            part("Content-Type: text/plain", "The text is here")
+            + part("Content-Type: application/pdf; name=\"big.pdf\"\nContent-Disposition: attachment; filename=\"big.pdf\"\n"
+                   + "Content-Transfer-Encoding: base64\nX-Apple-Content-Length: 4000", "")
+            + part("Content-Type: application/zip; name=\"raw.zip\"\nX-Apple-Content-Length:  1234 ", "")
+            + part("Content-Type: image/png; name=\"kept.png\"\nContent-Transfer-Encoding: base64", "aGVsbG8=")))
+        XCTAssertEqual(m.body, "The text is here")
+        XCTAssertFalse(m.bodyEmptied)
+        XCTAssertEqual(m.attachments, [
+            MailEmlxAttachment(name: "big.pdf", index: 0, size: 3000),
+            MailEmlxAttachment(name: "raw.zip", index: 1, size: 1234),
+            MailEmlxAttachment(name: "kept.png", index: 2, size: 5),
+        ])
+    }
+
+    func testAHostileAppleContentLengthNeitherTrapsNorOverflows() throws {
+        for (value, want) in [("abc", 0), ("-5", 0), ("12x", 0), ("", 0), ("0x10", 0),
+                              (String(repeating: "9", count: 40), 0),
+                              (String(repeating: "9", count: MailEmlx.maxAppleLengthDigits), 749_999_999_999_999_999),
+                              ("1", 0), ("2", 1), ("3", 2), ("4", 3)] {
+            let m = try parse(mixed(
+                part("Content-Type: text/plain", "text")
+                + part("Content-Type: application/pdf; name=\"a.pdf\"\nContent-Transfer-Encoding: base64\n"
+                       + "X-Apple-Content-Length: \(value)", "")))
+            XCTAssertEqual(m.attachments.map(\.size), [want], value)
+            XCTAssertEqual(m.attachments.map(\.index), [0], value)
+        }
+        XCTAssertEqual(MailEmlx.emptiedSize(Int.max, cte: "base64"), Int.max / 4 * 3 + Int.max % 4 * 3 / 4)
+        XCTAssertEqual(MailEmlx.emptiedSize(-1, cte: "base64"), 0)
+    }
+
+    func testAnEmptiedTextPartIsSaidAndAFullOneIsNot() throws {
+        // the plain part emptied: the html part's text is not the body Mail shows
+        let plainGone = try parse(mixed(
+            part("Content-Type: text/plain; charset=utf-8\nX-Apple-Content-Length: 120", "")
+            + part("Content-Type: text/html", "<p>html</p>"), type: "alternative"))
+        XCTAssertTrue(plainGone.bodyEmptied)
+        // the html part emptied while plain text is there: the body is whole
+        let htmlGone = try parse(mixed(
+            part("Content-Type: text/plain", "plain text")
+            + part("Content-Type: text/html\nX-Apple-Content-Length: 300", ""), type: "alternative"))
+        XCTAssertFalse(htmlGone.bodyEmptied)
+        XCTAssertEqual(htmlGone.body, "plain text")
+        // html only, emptied
+        let onlyHTML = try parse(head + "Content-Type: text/html\nX-Apple-Content-Length: 300\n\n")
+        XCTAssertTrue(onlyHTML.bodyEmptied)
+        XCTAssertEqual(onlyHTML.body, "")
+        // a header with a body under it is not an emptied part
+        let kept = try parse(head + "Content-Type: text/plain\nX-Apple-Content-Length: 5\n\nhello\n")
+        XCTAssertFalse(kept.bodyEmptied)
+        XCTAssertEqual(kept.body, "hello")
+    }
+
+    // asm-r7d5kp: the one rule for a partial file, beside a full one
+    func testAPartialFileIsServedOnlyWhenItHoldsTheText() throws {
+        let withText = emlx(mixed(
+            part("Content-Type: text/plain", "All the text")
+            + part("Content-Type: application/pdf; name=\"a.pdf\"\nContent-Transfer-Encoding: base64\nX-Apple-Content-Length: 8", "")))
+        let served = try MailEmlxLocate.message(withText, partial: true)
+        XCTAssertEqual(served.body, "All the text")
+        XCTAssertEqual(served.attachments, [MailEmlxAttachment(name: "a.pdf", index: 0, size: 6)])
+
+        let noText = emlx(head + "Content-Type: text/plain\n\n\n")
+        let textGone = emlx(mixed(
+            part("Content-Type: text/plain\nX-Apple-Content-Length: 120", "")
+            + part("Content-Type: text/html", "<p>html</p>"), type: "alternative"))
+        let refused = emlx("not a message", declared: 999)
+        for (name, data) in [("no text", noText), ("text part emptied", textGone), ("refused by the parser", refused)] {
+            XCTAssertThrowsError(try MailEmlxLocate.message(data, partial: true), name) {
+                XCTAssertEqual($0 as? MailEmlxReadError, .partial, name)
+            }
+        }
+        // a full file behaves as before: served whatever its body, the parser's token on a refusal
+        XCTAssertEqual(try MailEmlxLocate.message(noText, partial: false).body, "")
+        XCTAssertThrowsError(try MailEmlxLocate.message(refused, partial: false)) {
+            XCTAssertEqual($0 as? MailEmlxReadError, .truncated)
+        }
     }
 
     func testMessageBytesBoundary() throws {

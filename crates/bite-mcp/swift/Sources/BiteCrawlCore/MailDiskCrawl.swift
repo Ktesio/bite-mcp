@@ -223,9 +223,10 @@ public enum MailDiskCrawl {
         if !MailCrawler.atomicReplace(tmp: tmp, dst: url) { try? FileManager.default.removeItem(at: tmp) }
     }
 
-    /// Bodies read from Mail's files: the `.emlx` found by the locator (a
-    /// partial file is `partial`), parsed, its plain text. Each file read is
-    /// bounded by `MailEmlxLocate.fileDeadlineMs`.
+    /// Bodies read from Mail's files: the `.emlx` found by the locator,
+    /// served by `MailEmlxLocate.message(_:partial:)` (a partial file that
+    /// does not hold the text is `partial`), its plain text. Each file read
+    /// is bounded by `MailEmlxLocate.fileDeadlineMs`.
     public static func fileBodies(source: MailDiskReadSource,
                                   layout: MailEmlxLayout = .standard) -> MailDiskCrawlBody {
         var root: Result<String, MailEmlxReadError>?
@@ -249,9 +250,9 @@ public enum MailDiskCrawl {
             switch fetched {
             case .none: return .failure(.unreadable)
             case .some(.failure(let e)): return .failure(e)
-            case .some(.success(let (data, _))):
-                do { return .success(try MailEmlx.parse(data).body) } catch let e as MailEmlxError {
-                    return .failure(MailEmlxReadError(e))
+            case .some(.success(let (data, _, partial))):
+                do { return .success(try MailEmlxLocate.message(data, partial: partial).body) } catch let e as MailEmlxReadError {
+                    return .failure(e)
                 } catch {
                     return .failure(.malformed)
                 }

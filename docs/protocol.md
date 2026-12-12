@@ -643,8 +643,22 @@ size in bytes, worked out from the encoded part without decoding it),
 small tag stripper), and `body_truncated: true` appears only when the body
 was cut at its limit.
 
+A message Mail has not fully downloaded has a `<n>.partial.emlx` instead
+(asm-r7d5kp). Mail usually keeps the message's text in it and empties out parts it
+has not fetched: the part's headers stay, with `X-Apple-Content-Length` (its
+encoded size), and its body is empty. Such a file is served when it holds
+the message's text: a non-empty body, and no text part that would have been
+the body emptied out (a text/plain part, or a text/html part when no
+text/plain part has text). The reply then adds `partial: true` to `message`;
+the key is absent for a full file. An attachment that was emptied out is
+still listed at its `index`, with a `size` worked out from the header (for
+base64, three bytes for every four counted). A partial file without the
+text is the `partial` fallback. The same rule decides a body in the crawl
+below.
+
 Fallback tokens added by this call, on top of the table above: `partial`
-(only a `.partial.emlx` exists: the body is not fully downloaded), `missing`
+(only a `.partial.emlx` exists and it does not hold the message's text, or
+the parser refuses it), `missing`
 (no file, no such message row, or no mailbox folder), `unreadable` (the file
 was refused or took too long), `malformed` (not an `.emlx`, or a path that
 leaves Mail's folder, a link on the way, a device or a file that changed
@@ -659,7 +673,9 @@ default 5; a bad value is ignored) prints one JSON object and exits 0
 whatever happens: `state`, `count`, `elapsed_ms`, `stopped` and `messages`,
 one entry per newest message with `found`, `kind` (`emlx`, `partial`,
 `missing`), `shape` (the path with each folder reduced to a class such as
-`uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed`), `size` (a class such as `<100KB`) and `reason`. No subject,
+`uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed`), `size` (a class such as `<100KB`) and `reason`
+(null for a file that would be read: a partial file included, since the
+probe reads no bytes to tell whether it holds the text). No subject,
 address, name, id or real path is ever printed.
 
 `bite-crawl --mail-disk-probe --emlx-census [--emlx-count N]` is for when
@@ -680,8 +696,10 @@ dec-8h1r5d): no Apple Event, no running Mail. It stages the same records as
 the Apple Events crawl under the same key `(app, account, id)`, with the
 message's row id as `id` (assumed equal to Mail's scripting id; unverified on a
 real Mac) and the body from the file in `content`, so a word that appears only
-in a body is found by the unified `search`. A message whose file is partial,
-missing or unreadable is staged with its title and participants only and
+in a body is found by the unified `search`. A partial file that holds the
+text gives the body, by the rule of `mail_message_get` above. A message whose
+file is missing or unreadable, or partial without the text, is staged with
+its title and participants only and
 read again at later passes (up to five tries); a changed message whose file
 cannot be read this time is held for the next pass rather than overwrite a
 body already indexed. `junk` is left unset, so a message the Apple Events

@@ -14,7 +14,9 @@
 //  - inside it a store folder (a GUID) holds `Data/<d…>/Messages/<n>.emlx`,
 //    the digit folders being floor(n / 1000) written least significant
 //    digit first, none below 1000 (49371 is `Data/9/4/Messages`);
-//  - a body not fully downloaded is `<n>.partial.emlx`.
+//  - a body not fully downloaded is `<n>.partial.emlx`; it is read like the
+//    full file and served when it holds the message's text
+//    (`MailEmlxLocate.message(_:partial:)`, the one rule for it).
 // Only that path is read, under the mailbox's store folders (GUID names
 // first, so a store is not missed behind thousands of other entries): there
 // is no search, so an attachment or a stale copy is never taken for the
@@ -31,7 +33,9 @@ import SQLite3
 /// and the database reader's (`no_access`, `not_found`, `unknown_schema`,
 /// `open_failed`, `query_error`, `account_names_unavailable`).
 public enum MailEmlxReadError: String, Error, CaseIterable {
-    /// Only a `<n>.partial.emlx` exists: the body is not fully downloaded.
+    /// Only a `<n>.partial.emlx` exists and it does not hold the message's
+    /// text (no body, a text part emptied out, or a file the parser refuses):
+    /// the body is not fully downloaded.
     case partial
     /// No file for the message: no such row, no mailbox for it, no mailbox
     /// folder, or neither file name under it (not downloaded yet).
@@ -112,9 +116,11 @@ public struct MailEmlxLocation: Equatable {
 
 /// One message's file, read, with what the row says of the message.
 public struct MailEmlxFile: Equatable {
-    /// The whole file, for `MailEmlx.parse`.
+    /// The whole file, for `MailEmlxLocate.message(_:partial:)`.
     public let data: Data
     public let via: MailEmlxLocation.Via
+    /// The file is the `.partial.emlx`: served only when it holds the text.
+    public let partial: Bool
     /// The mailbox's name (the last decoded url component).
     public let mailbox: String
     /// The id of the account in the mailbox url (a UUID for an IMAP account);
@@ -465,15 +471,32 @@ public enum MailEmlxLocate {
         return .success(data)
     }
 
-    /// Locate, refuse a partial file, read.
+    /// Locate and read, a partial file as well (`partial` true): whether its
+    /// bytes are served is `message(_:partial:)`'s call.
     static func fetch(rowid: Int64, mailboxURL: String, root: String,
-                      layout: MailEmlxLayout) -> Result<(Data, MailEmlxLocation.Via), MailEmlxReadError> {
+                      layout: MailEmlxLayout) -> Result<(data: Data, via: MailEmlxLocation.Via, partial: Bool), MailEmlxReadError> {
         switch locate(rowid: rowid, mailboxURL: mailboxURL, root: root, layout: layout) {
         case .failure(let error): return .failure(error)
         case .success(let found):
-            guard found.kind == .emlx else { return .failure(.partial) }
-            return read(found, root: root).map { ($0, found.via) }
+            return read(found, root: root).map { ($0, found.via, found.kind == .partial) }
         }
+    }
+
+    /// The one rule for what a read file serves (asm-r7d5kp), used by
+    /// `mail.disk_message_get` and the disk crawl's bodies alike: a full
+    /// `.emlx` is its parse (a refusal is the parser's token); a
+    /// `.partial.emlx` is served only when it holds the message's text, a
+    /// non-empty body with no text part that would have been the body
+    /// emptied out (`MailEmlxMessage.bodyEmptied`), and is `partial`
+    /// otherwise, a file the parser refuses included. Emptied attachments do
+    /// not stop it: they are listed with a size from their header.
+    public static func message(_ data: Data, partial: Bool) throws -> MailEmlxMessage {
+        let parsed: MailEmlxMessage
+        do { parsed = try MailEmlx.parse(data) } catch let e as MailEmlxError {
+            throw partial ? MailEmlxReadError.partial : MailEmlxReadError(e)
+        }
+        if partial, parsed.body.isEmpty || parsed.bodyEmptied { throw MailEmlxReadError.partial }
+        return parsed
     }
 
     // ── what the probe may say of a path ──
@@ -540,8 +563,10 @@ public struct MailEmlxProbeEntry: Equatable {
     public let via: String?
     /// The size class, nil when none was found.
     public let size: String?
-    /// Why it would fall back: `partial`, `too_large`, or the failure token
-    /// when none was found; nil for a file the reader would read.
+    /// Why it would fall back: `too_large`, or the failure token when none
+    /// was found; nil for a file the reader would read. A partial file is
+    /// nil too (`kind` says `partial`): it is served when it holds the text,
+    /// and the probe never reads a file's bytes to know.
     public let reason: String?
 }
 
@@ -629,8 +654,10 @@ extension MailDiskReader {
     }
 
     /// The `.emlx` bytes of the message with this row id, with the row's
-    /// mailbox name, read and flagged marks and date received. Throws
-    /// `MailEmlxReadError`: `partial`, `missing`, `unreadable`, `malformed`,
+    /// mailbox name, read and flagged marks and date received. A
+    /// `.partial.emlx` is returned with `partial` true, for
+    /// `MailEmlxLocate.message(_:partial:)` to serve or refuse. Throws
+    /// `MailEmlxReadError`: `missing`, `unreadable`, `malformed`,
     /// `too_large`, or the reader's own token. Read-only; no Apple Event.
     public func emlx(rowid: Int64, layout: MailEmlxLayout = .standard) throws -> MailEmlxFile {
         let rows: [EmlxRow]
@@ -651,9 +678,9 @@ extension MailDiskReader {
         switch fetched {
         case .none: throw MailEmlxReadError.unreadable
         case .some(.failure(let error)): throw error
-        case .some(.success(let (data, via))):
+        case .some(.success(let (data, via, partial))):
             source.stats?.noteFileRead()
-            return MailEmlxFile(data: data, via: via, mailbox: Self.split(url: url)?.name ?? "",
+            return MailEmlxFile(data: data, via: via, partial: partial, mailbox: Self.split(url: url)?.name ?? "",
                                 accountID: Self.split(url: url)?.account ?? "",
                                 read: row.read, flagged: row.flagged, dateReceived: row.dateReceived)
         }
@@ -702,8 +729,9 @@ extension MailDiskReader {
                     return MailEmlxProbeEntry(found: false, kind: "missing", shape: nil, via: nil, size: nil,
                                               reason: error.token)
                 case .success(let found):
-                    let reason: String? = found.kind == .partial ? MailEmlxReadError.partial.token
-                        : found.size > Int64(MailEmlxLocate.maxFileBytes) ? MailEmlxReadError.tooLarge.token : nil
+                    // a partial file may be served (the probe reads no bytes to tell)
+                    let reason: String? = found.size > Int64(MailEmlxLocate.maxFileBytes)
+                        ? MailEmlxReadError.tooLarge.token : nil
                     return MailEmlxProbeEntry(found: true, kind: found.kind.rawValue,
                                               shape: MailEmlxLocate.shape(found.relative, names: layout.fileNames(row.fileNumber)),
                                               via: found.via.rawValue, size: MailEmlxLocate.sizeClass(found.size),

@@ -39,8 +39,11 @@ it can ship.
 - `mail_message_get` now reads the message from its own file on disk when it
   can: the headers, the plain-text body and the attachment names, with a
   `size` on each, in the shape it always had plus `source: "disk"`. It needs
-  no running Mail. A partial or missing file (a message not downloaded yet),
-  an unreadable or malformed one, a message that is not in Mail's database,
+  no running Mail. A partly downloaded file (`.partial.emlx`, which Mail
+  writes for most new messages) is read when it holds the message's text,
+  and the reply then says `partial: true`; an attachment Mail has not
+  fetched is still listed, with its size. A partial file without the text, a
+  missing one (a message not downloaded yet), an unreadable or malformed one, a message that is not in Mail's database,
   or a `mailbox` or `account` that does not match the message falls back to
   Apple Events with `disk_fallback` naming the reason (`partial`, `missing`,
   `unreadable`, `malformed`, `too_large`, `truncated`, `unsupported`, or

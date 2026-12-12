@@ -3,12 +3,20 @@
 // no Mail and no Apple Events, and no failure carries a path, a name or an
 // address.
 //
-// Format: a first line with the decimal byte count N of the message, a
-// newline, exactly N bytes of RFC 822 message, then an Apple XML property
-// list (flags and so on) that this parser never reads; its absence is
-// tolerated. A `.partial.emlx` file is the caller's concern, but a message
-// whose MIME structure is cut short (a multipart with no closing delimiter,
-// or N larger than the file) is refused as `truncated`.
+// Format: a first line with the decimal byte count N of the message (Mail
+// pads it with blanks: "1234      \n"), a newline, exactly N bytes of RFC 822
+// message, then an Apple XML property list (flags and so on) that this parser
+// never reads; its absence is tolerated. A message whose MIME structure is cut
+// short (a multipart with no closing delimiter, or N larger than the file) is
+// refused as `truncated`.
+//
+// A `.partial.emlx` (a message Mail has not fully downloaded) has the same
+// format, with some parts emptied out: the part's headers stay, one of them
+// `X-Apple-Content-Length: <encoded bytes>`, and its body is empty. The parser
+// reads such a file like any other and says what was emptied
+// (`bodyEmptied`); whether it is served is decided in one place,
+// `MailEmlxLocate.message(_:partial:)`. An emptied attachment is still listed,
+// at its index, with a size worked out from that header.
 //
 // What it returns follows the Apple Events path of `mail_message_get`:
 // `subject`, `from` ("Name <address>" or the bare address), `to` (addresses
@@ -25,7 +33,8 @@
 //    filename or Content-Type `name`, a Content-Disposition of `attachment`,
 //    any type other than text/plain and text/html (inline images with a
 //    Content-ID included) and message/rfc822 (listed, never entered). `index`
-//    counts them from 0 in message order; `size` is the decoded size in bytes.
+//    counts them from 0 in message order; `size` is the decoded size in bytes
+//    (for a part Mail emptied out, worked out from X-Apple-Content-Length).
 //    A part without any name is called after its message subject for
 //    message/rfc822 (`<subject>.eml`) and "attachment" otherwise.
 //  - `dateReceived`: the date after the last `;` of the topmost Received
@@ -53,7 +62,8 @@ public struct MailEmlxAttachment: Equatable {
     public let name: String
     /// 0-based, in message order (the Apple Events path's `index`).
     public let index: Int
-    /// Decoded size in bytes.
+    /// Decoded size in bytes; for a part Mail emptied out (a `.partial.emlx`),
+    /// worked out from its `X-Apple-Content-Length` (`MailEmlx.emptiedSize`).
     public let size: Int
 }
 
@@ -70,14 +80,22 @@ public struct MailEmlxMessage: Equatable {
     /// The body was cut at `MailEmlx.maxBodyChars` or its decode bound.
     public let bodyTruncated: Bool
     public let attachments: [MailEmlxAttachment]
+    /// A text part that would have been the body is emptied out (an empty
+    /// part carrying `X-Apple-Content-Length`, as a `.partial.emlx` holds
+    /// one whose text is not downloaded): a text/plain part, or a text/html
+    /// part when no text/plain part has text.
+    public let bodyEmptied: Bool
 }
 
 public enum MailEmlx {
     /// Largest message N may declare: 64 MiB (a message with a 25-50 MB
     /// attachment in base64 fits; anything larger goes to Apple Events).
     public static let maxMessageBytes = 64 * 1024 * 1024
-    /// The length line: up to this many bytes before its newline.
-    public static let maxLengthLineBytes = 20
+    /// The length line: up to this many bytes before its newline (Mail pads
+    /// the count with blanks).
+    public static let maxLengthLineBytes = 64
+    /// Digits of an `X-Apple-Content-Length` value read; a longer one is ignored.
+    public static let maxAppleLengthDigits = 18
     /// One header section (a message's or a part's), line breaks included.
     public static let maxHeaderBytes = 256 * 1024
     /// Physical lines in one header section (folded lines count).
@@ -113,6 +131,10 @@ public enum MailEmlx {
         guard let lf = head.firstIndex(of: 0x0A) else { throw MailEmlxError.malformed }
         var digits = head[0..<lf]
         if digits.last == 0x0D { digits = digits.dropLast() }
+        // Mail writes the count padded with blanks ("1234      \n")
+        let blank: (UInt8) -> Bool = { $0 == 0x20 || $0 == 0x09 }
+        while let b = digits.last, blank(b) { digits = digits.dropLast() }
+        while let b = digits.first, blank(b) { digits = digits.dropFirst() }
         guard !digits.isEmpty, digits.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { throw MailEmlxError.malformed }
         guard let n = Int(String(decoding: digits, as: UTF8.self)) else { throw MailEmlxError.tooLarge }
         guard n <= maxMessageBytes else { throw MailEmlxError.tooLarge }
@@ -262,6 +284,37 @@ public enum MailEmlx {
             }
         }
         return (out, false)
+    }
+
+    /// Only line breaks and blanks in `r`: a part Mail emptied out.
+    static func isBlank(_ buf: [UInt8], _ r: Range<Int>) -> Bool {
+        var i = r.lowerBound
+        while i < r.upperBound {
+            let b = buf[i]
+            if b != 0x20, b != 0x09, b != 0x0D, b != 0x0A { return false }
+            i += 1
+        }
+        return true
+    }
+
+    /// A part's `X-Apple-Content-Length` (Mail's count of the encoded bytes of
+    /// a part it emptied out): 1 to `maxAppleLengthDigits` ASCII digits with
+    /// blanks around them, else nil, so a hostile value cannot trap or overflow.
+    static func appleContentLength(_ raw: String?) -> Int? {
+        guard let raw else { return nil }
+        let v = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        guard !v.isEmpty, v.utf8.count <= maxAppleLengthDigits,
+              v.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+        return Int(v)
+    }
+
+    /// The decoded size of an emptied part from its encoded byte count `n`:
+    /// three bytes for four for base64 (line breaks Mail counted are counted
+    /// as data, so it can be a little high), `n` otherwise. Never overflows
+    /// for `n` up to `maxAppleLengthDigits` digits.
+    static func emptiedSize(_ n: Int, cte: String) -> Int {
+        guard n > 0 else { return 0 }
+        return cte == "base64" ? n / 4 * 3 + n % 4 * 3 / 4 : n
     }
 
     /// The decoded size of a base64 body, without decoding it.
@@ -783,6 +836,9 @@ public enum MailEmlx {
         var truncated = false
         var attachments: [MailEmlxAttachment] = []
         var top = Headers()
+        /// A text/plain or text/html body part Mail emptied out.
+        var emptiedPlain = false
+        var emptiedHTML = false
 
         init(buf: [UInt8]) { self.buf = buf }
 
@@ -821,7 +877,13 @@ public enum MailEmlx {
             let isBody = type == "text" && (subtype == "plain" || subtype == "html")
                 && filename == nil && disp.main != "attachment"
 
+            // emptied out by Mail (a .partial.emlx): no body, the encoded length in a header
+            let appleLength = MailEmlx.appleContentLength(h.raw("x-apple-content-length"))
+            let emptied = h.raw("x-apple-content-length") != nil && MailEmlx.isBlank(buf, body)
             if isBody {
+                if emptied {
+                    if subtype == "html" { emptiedHTML = true } else { emptiedPlain = true }
+                }
                 try addText(body, cte: cte, charset: ctParams["charset"], html: subtype == "html")
                 return
             }
@@ -832,8 +894,10 @@ public enum MailEmlx {
                     name = s + ".eml"
                 } else if ct.main == "message/rfc822" { name = "message.eml" } else { name = "attachment" }
             }
+            let size = emptied ? appleLength.map { MailEmlx.emptiedSize($0, cte: cte) } ?? 0
+                : decodedSize(body, cte: cte)
             attachments.append(MailEmlxAttachment(name: MailEmlx.displayName(name),
-                                                  index: attachments.count, size: decodedSize(body, cte: cte)))
+                                                  index: attachments.count, size: size))
         }
 
         /// Counted from the encoded bytes; nothing is decoded or buffered, so a
@@ -936,10 +1000,12 @@ public enum MailEmlx {
                 text = String(text.prefix(MailEmlx.maxBodyChars))
                 cut = true
             }
+            // the html part would have been the body only with no plain text
+            let emptied = emptiedPlain || (plainText.isEmpty && emptiedHTML)
             return MailEmlxMessage(subject: top.text("subject") ?? "", from: from, to: recipients,
                                    date: top.raw("date").flatMap { MailEmlx.parseDate($0) },
                                    dateReceived: received, body: text, bodyTruncated: cut,
-                                   attachments: attachments)
+                                   attachments: attachments, bodyEmptied: emptied)
         }
     }
 }
