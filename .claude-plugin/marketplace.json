@@ -12,7 +12,7 @@
     {
       "name": "bite",
       "source": "./plugin",
-      "description": "Native Apple apps for agents: 38 MCP tools over Calendar, Reminders, Mail, Notes, Contacts and Messages. Rust control plane + native Swift EventKit/ScriptingBridge helper. Requires `bite` on PATH (cargo install bite-mcp).",
+      "description": "Native Apple apps for agents: 46 MCP tools over Calendar, Reminders, Mail, Notes, Contacts and Messages. Rust control plane + native Swift EventKit/ScriptingBridge helper. Requires `bite` on PATH (cargo install bite-mcp).",
       "version": "0.1.0",
       "author": {
         "name": "imagdy"
