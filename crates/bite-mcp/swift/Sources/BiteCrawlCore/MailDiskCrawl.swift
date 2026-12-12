@@ -392,7 +392,7 @@ public enum MailDiskCrawl {
                 var entry = current
                 let content: String?
                 let identity = MailEmlxIdentity(rowid: row.rowid, remoteID: row.remoteID, dateSent: row.dateSec,
-                                                sender: full.address, messageID: full.messageID)
+                                                sender: full.address, messageID: full.messageID, subject: full.title)
                 switch readBody(row.rowid, identity, box.url) {
                 case .success(let text): content = text
                 case .failure:

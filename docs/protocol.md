@@ -640,10 +640,12 @@ prove it is the row's message (asm-w472g6): when Mail's database holds the
 message's stored Message-ID (`message_global_data.message_id_header`, joined
 on `messages.global_message_id`; optional, looked for at run time, never a
 required column) and the file has a `Message-ID` too, the two decide
-(compared without angle brackets or surrounding blanks, case-insensitively);
-otherwise the file's `Date` must be within one second of `date_sent` and its
-`From` address must be the sender's address (case-insensitively), all of
-them present. Among files that match, a full `.emlx` is preferred to a
+(the id inside `<...>`, case-insensitively); a Message-ID is written by the
+sender, so such a file is still refused when its `Date` and `From` address
+both contradict the row. Without a Message-ID on a side, the file's `Date`
+must be within one second of `date_sent`, its `From` address must be the
+sender's and its `Subject` the row's (all case-insensitively, blanks
+collapsed), all of them present. Among files that match, a full `.emlx` is preferred to a
 partial one; copies in two store folders that both match are the same
 message. No file that matches is `missing`; when a candidate could not be
 checked (refused, a link, too large, a header the parser refuses) and none
@@ -674,9 +676,10 @@ marks which attachments were emptied out. A full file's
 is the `partial` fallback. The same rule decides a body in the crawl below.
 
 Fallback tokens added by this call, on top of the table above: `partial`
-(only a `.partial.emlx` exists and it does not hold the message's text, or
-the parser refuses it), `missing`
-(no file, no such message row, or no mailbox folder), `unreadable` (the file
+(the message's partial file does not hold its text, or the parser refuses a
+partial file and no other file is the message's), `missing`
+(no file, none shown to be the message's, no such message row, or no mailbox
+folder), `unreadable` (the file
 was refused or took too long), `malformed` (not an `.emlx`, or a path that
 leaves Mail's folder, a link on the way, a device or a file that changed
 while read), `too_large` (over a named limit: message, headers, parts or

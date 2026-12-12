@@ -13,6 +13,8 @@ final class MailEmlxLocateTests: XCTestCase {
     private static let rowid: Int64 = 49371
     private static let subject = "Fixture subject zebra"
     private static let address = "fixture.person@example.com"
+    /// The subject the database gives row 49371.
+    private static let rowSubject = "Quarterly Report"
 
     override func setUpWithError() throws {
         home = FileManager.default.temporaryDirectory
@@ -57,7 +59,8 @@ final class MailEmlxLocateTests: XCTestCase {
     /// stores for 49371, so it proves to be that row's message. `messageID`
     /// "" leaves the header out; `date` adds a Date header.
     private static func emlxBytes(messageID: String? = nil, from: String = "Fixture Person <\(address)>",
-                                  date: String? = nil, body: String = "hello body") -> Data {
+                                  date: String? = nil, body: String = "hello body",
+                                  subject: String = subject) -> Data {
         let id = messageID ?? MailDiskFixture.messageID(rowid)
         let message = (id.isEmpty ? "" : "Message-ID: \(id)\r\n") + (date.map { "Date: \($0)\r\n" } ?? "")
             + "Subject: \(subject)\r\nFrom: \(from)\r\nTo: x@example.com\r\n"
@@ -463,6 +466,26 @@ final class MailEmlxLocateTests: XCTestCase {
         XCTAssertEqual(MailEmlxLocate.fileNumbers(rowid: 0, remoteID: 0), [])
     }
 
+    // a Message-ID is the sender's to write: copied onto another message it
+    // is refused when the date and the sender both say otherwise
+    func testACopiedMessageIdWithAnotherDateAndSenderIsRefused() {
+        let t: Int64 = 1_700_000_000
+        let row = MailEmlxIdentity(rowid: 1, remoteID: 0, dateSent: t, sender: "alice@example.com", messageID: "<id@host>")
+        let later = Date(timeIntervalSince1970: TimeInterval(t + 60))
+        XCTAssertFalse(row.matches(.init(messageID: "<id@host>", date: later, fromAddress: "mallory@example.com")))
+        XCTAssertTrue(row.matches(.init(messageID: "<id@host>", date: later, fromAddress: "alice@example.com")))
+        // a comment after the id is not part of it
+        XCTAssertTrue(row.matches(.init(messageID: "<id@host> (added by mx)", date: nil, fromAddress: nil)))
+    }
+
+    // the zone written with a colon, or with GMT before it, still dates a message
+    func testAZoneWrittenWithAColonOrGMTIsRead() {
+        for zone in ["+01:00", "GMT+0100", "UTC+01:00", "+0100"] {
+            XCTAssertEqual(MailEmlx.parseDate("Tue, 1 Oct 2024 10:00:00 \(zone)")?.timeIntervalSince1970,
+                           1_727_773_200, zone)
+        }
+    }
+
     func testAMessageIsMatchedByItsMessageIdElseByDateAndSender() {
         let t: Int64 = 1_700_000_000
         let at = Date(timeIntervalSince1970: TimeInterval(t))
@@ -535,7 +558,11 @@ final class MailEmlxLocateTests: XCTestCase {
         try put(uidDir, "1446.emlx", Self.emlxBytes(messageID: "", from: "bob@example.com", date: Self.sentHeader()))
         XCTAssertEqual(failure(Self.rowid), .missing)
         // the same date (within a second) and sender is the message
-        try put(uidDir, "1446.emlx", Self.emlxBytes(messageID: "", from: "A <ALICE@example.com>", date: Self.sentHeader(shift: 1)))
+        // the same date and sender with another subject is another message
+        try put(uidDir, "1446.emlx", Self.emlxBytes(messageID: "", from: "alice@example.com", date: Self.sentHeader()))
+        XCTAssertEqual(failure(Self.rowid), .missing)
+        try put(uidDir, "1446.emlx", Self.emlxBytes(messageID: "", from: "A <ALICE@example.com>", date: Self.sentHeader(shift: 1),
+                                                    subject: Self.rowSubject))
         XCTAssertEqual(try body(), "hello body")
     }
 
@@ -568,7 +595,8 @@ final class MailEmlxLocateTests: XCTestCase {
         edit("DROP TABLE message_global_data")
         // the file's Message-ID has nothing to be compared with
         try put(computedDir, "\(Self.rowid).emlx", Self.emlxBytes(messageID: "<whatever@bite.test>",
-                                                                  from: "alice@example.com", date: Self.sentHeader()))
+                                                                  from: "alice@example.com", date: Self.sentHeader(),
+                                                                  subject: Self.rowSubject))
         XCTAssertEqual(try body(), "hello body")
         // the crawl's bodies read it the same way
         let bodies = MailDiskCrawl.fileBodies(source: MailDiskReadSource(home: home.path, mailRunning: { false }))
@@ -576,18 +604,19 @@ final class MailEmlxLocateTests: XCTestCase {
             bodies(Self.rowid, row, "imap://\(Self.uuidA)/INBOX")
         }
         let row = MailEmlxIdentity(rowid: Self.rowid, remoteID: 0, dateSent: MailDiskFixture.t0 + 900,
-                                   sender: "alice@example.com", messageID: nil)
+                                   sender: "alice@example.com", messageID: nil, subject: Self.rowSubject)
         XCTAssertEqual(try crawl(row).get(), "hello body")
         let elsewhere = MailEmlxIdentity(rowid: Self.rowid, remoteID: 0, dateSent: MailDiskFixture.t0 + 900,
-                                         sender: "bob@example.com", messageID: nil)
+                                         sender: "bob@example.com", messageID: nil, subject: Self.rowSubject)
         XCTAssertEqual(crawl(elsewhere).failureToken, "missing")
         try put(computedDir, "\(Self.rowid).emlx", Self.emlxBytes(from: "alice@example.com", date: Self.sentHeader(shift: -3)))
         XCTAssertEqual(failure(Self.rowid), .missing)
     }
 
     func testNoSenderOrDateAndNoMessageIdMatchIsMissing() throws {
-        try put(computedDir, "\(Self.rowid).emlx", Self.emlxBytes(messageID: "", from: "alice@example.com", date: Self.sentHeader()))
-        // the file has no Message-ID, so date and sender decide: here they match
+        try put(computedDir, "\(Self.rowid).emlx", Self.emlxBytes(messageID: "", from: "alice@example.com", date: Self.sentHeader(),
+                                                                  subject: Self.rowSubject))
+        // the file has no Message-ID, so date, sender and subject decide: here they match
         XCTAssertEqual(try body(), "hello body")
         edit("UPDATE messages SET sender = NULL WHERE ROWID = \(Self.rowid)")
         XCTAssertEqual(failure(Self.rowid), .missing)

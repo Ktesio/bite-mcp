@@ -15,11 +15,10 @@ it can ship.
 
 - Disk reads find a message's file under both numbers Mail names files
   with, the IMAP uid (`remote_id`) and the row id, and use a file only when
-  its own headers prove it is that message: its Message-ID equals the one
-  Mail's database stores, or, where either has none, its date is within a
-  second of the message's and its sender is the same address. Any other file
-  is never served (the read falls back to Apple Events with `missing`), so a
-  message is never shown or indexed with another message's text.
+  its own headers show it is that message: the same Message-ID as Mail's
+  database stores, or, where either has none, the same date (within a
+  second), sender and subject. Otherwise `mail get` falls back to Apple
+  Events, and the indexer leaves the body out and tries again later.
   `bite-crawl --mail-disk-probe --emlx-census` prints the shape of Mail's
   folders, with every name replaced by its class, for when files are not
   found (#132).

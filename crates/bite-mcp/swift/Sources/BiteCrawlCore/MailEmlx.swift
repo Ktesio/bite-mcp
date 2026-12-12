@@ -94,6 +94,8 @@ public struct MailEmlxHeaderIdentity: Equatable {
     public let messageID: String?
     public let date: Date?
     public let fromAddress: String?
+    /// The decoded `Subject`; nil when the header is absent.
+    public var subject: String? = nil
 }
 
 public enum MailEmlx {
@@ -150,7 +152,11 @@ public enum MailEmlx {
         let (top, _) = try parseHeaders(buf, 0..<buf.count)
         return MailEmlxHeaderIdentity(messageID: top.raw("message-id"),
                                       date: top.raw("date").flatMap { parseDate($0) },
-                                      fromAddress: top.raw("from").flatMap { parseAddresses($0).first?.address })
+                                      // an unquoted comma in a name splits it: take the first with an "@"
+                                      fromAddress: top.raw("from").flatMap { raw in
+                                          parseAddresses(raw).first(where: { $0.address.contains("@") })?.address
+                                      },
+                                      subject: top.text("subject"))
     }
 
     // MARK: the length line
@@ -645,7 +651,12 @@ public enum MailEmlx {
         guard year >= 1970, year < 10_000 else { return nil }
         var offset = 0
         if t.count > 4 {
-            let z = t[4]
+            var z = t[4]
+            let zone = z.lowercased()
+            if zone.hasPrefix("gmt+") || zone.hasPrefix("gmt-") || zone.hasPrefix("utc+") || zone.hasPrefix("utc-") {
+                z = String(z.dropFirst(3))
+            }
+            if z.first == "+" || z.first == "-" { z = z.replacingOccurrences(of: ":", with: "") }
             if let sign = z.first, sign == "+" || sign == "-" {
                 guard z.count == 5, let v = Int(z.dropFirst()), v % 100 < 60 else { return nil }
                 offset = (sign == "-" ? -1 : 1) * ((v / 100) * 3600 + (v % 100) * 60)

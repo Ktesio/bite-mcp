@@ -6,10 +6,10 @@
 // each number. The bytes go to `MailEmlx.parse`; nothing here builds a reply.
 //
 // Mail names a message's file sometimes by `messages.remote_id` (the IMAP
-// uid) and sometimes by its row id, both within one mailbox (measured on a
-// macOS 27 Mac; this replaces dec-vhd3hr's remote_id-only rule). So both are
-// candidates (`fileNumbers`), and a file found under either name is another
-// message's as often as not: it is served only when its own headers prove
+// uid) and sometimes by its row id, both within one mailbox (seen on a
+// macOS 27 Mac). So both are candidates (`fileNumbers`), and a file found
+// under either name may be another message's: it is served only when its
+// own headers prove
 // it is the row's message (`MailEmlxIdentity.matches`, asm-w472g6), checked
 // in `fetch`, the one place `mail.disk_message_get` and the disk crawl's
 // bodies both go through. The layout lives in one injectable value,
@@ -24,7 +24,7 @@
 //    (`MailEmlxLocate.message(_:partial:)`, the one rule for it).
 // Only those paths are read, under the mailbox's store folders (GUID names
 // first, so a store is not missed behind thousands of other entries): there
-// is no search (dec-znfqap), so an attachment is never taken for the
+// is no search, so an attachment is never taken for the
 // message's file, and a copy in another store folder is served only when it
 // too proves to be the message. The probe option (`bite-crawl
 // --mail-disk-probe --emlx`) reports whether a candidate exists, by shape,
@@ -40,9 +40,9 @@ import SQLite3
 /// and the database reader's (`no_access`, `not_found`, `unknown_schema`,
 /// `open_failed`, `query_error`, `account_names_unavailable`).
 public enum MailEmlxReadError: String, Error, CaseIterable {
-    /// Only a `<n>.partial.emlx` exists and it does not hold the message's
-    /// text (no body, a text part emptied out, or a file the parser refuses):
-    /// the body is not fully downloaded.
+    /// The message's `<n>.partial.emlx` does not hold its text (no body, a
+    /// text part emptied out), or the parser refuses a partial file and no
+    /// other file is the message's: the body is not fully downloaded.
     case partial
     /// No file for the message: no such row, no mailbox for it, no mailbox
     /// folder, no candidate file under it (not downloaded yet), or none
@@ -148,13 +148,17 @@ public struct MailEmlxIdentity: Equatable {
     /// The stored Message-ID header (`message_global_data.message_id_header`
     /// joined on `messages.global_message_id`); nil when the database has none.
     public let messageID: String?
+    /// The subject, prefix and all ("Re: Invoice"); "" when the row has none.
+    public let subject: String
 
-    public init(rowid: Int64, remoteID: Int64, dateSent: Int64?, sender: String?, messageID: String?) {
+    public init(rowid: Int64, remoteID: Int64, dateSent: Int64?, sender: String?, messageID: String?,
+                subject: String = "") {
         self.rowid = rowid
         self.remoteID = remoteID
         self.dateSent = dateSent.flatMap { $0 > 0 ? $0 : nil }
         self.sender = sender
         self.messageID = messageID
+        self.subject = subject
     }
 
     /// The numbers the file may be named by: remote_id (when > 0), then the
@@ -164,12 +168,13 @@ public struct MailEmlxIdentity: Equatable {
     /// The most a file's Date may differ from `date_sent`, in seconds.
     public static let dateToleranceSec: Double = 1
 
-    /// A Message-ID without its angle brackets and surrounding blanks,
-    /// lowercased; nil when nothing is left.
+    /// The id inside the first `<...>` (a header may add a comment after
+    /// it), else the whole value, lowercased; nil when nothing is left.
     static func normalized(messageID raw: String?) -> String? {
         guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
-        if s.hasPrefix("<") { s.removeFirst() }
-        if s.hasSuffix(">") { s.removeLast() }
+        if let open = s.firstIndex(of: "<"), let close = s[open...].firstIndex(of: ">") {
+            s = String(s[s.index(after: open)..<close])
+        }
         s = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return s.isEmpty ? nil : s
     }
@@ -179,20 +184,34 @@ public struct MailEmlxIdentity: Equatable {
         return s
     }
 
-    /// The file is this row's message: when the stored and the file's
-    /// Message-ID are both non-empty they decide (brackets and blanks
-    /// aside, case-insensitively); otherwise its Date is within
-    /// `dateToleranceSec` of `date_sent` and its From address is the
-    /// sender's (case-insensitively), all four present.
+    /// Runs of blanks as one space, lowercased, at most as long as the
+    /// database side is read.
+    static func normalized(subject raw: String?) -> String {
+        let words = String((raw ?? "").prefix(MailDiskReader.maxText)).split(whereSeparator: { $0.isWhitespace })
+        return words.joined(separator: " ").lowercased()
+    }
+
+    /// The file is this row's message. When the stored and the file's
+    /// Message-ID are both non-empty they must be equal; a Message-ID is
+    /// written by the sender, though, so a file whose date and From address
+    /// both contradict the row is refused all the same. Without a
+    /// Message-ID on one side, the date (within `dateToleranceSec` of
+    /// `date_sent`), the From address and the subject must all agree.
     public func matches(_ file: MailEmlxHeaderIdentity) -> Bool {
-        if let stored = Self.normalized(messageID: messageID), let own = Self.normalized(messageID: file.messageID) {
-            return stored == own
+        // nil when either side does not say
+        var sameDate: Bool?
+        if let sent = dateSent, let date = file.date {
+            sameDate = abs(date.timeIntervalSince1970 - Double(sent)) <= Self.dateToleranceSec
         }
-        guard let sent = dateSent, let date = file.date,
-              abs(date.timeIntervalSince1970 - Double(sent)) <= Self.dateToleranceSec,
-              let want = Self.normalized(address: sender), let have = Self.normalized(address: file.fromAddress)
-        else { return false }
-        return want == have
+        var sameSender: Bool?
+        if let want = Self.normalized(address: sender), let have = Self.normalized(address: file.fromAddress) {
+            sameSender = want == have
+        }
+        if let stored = Self.normalized(messageID: messageID), let own = Self.normalized(messageID: file.messageID) {
+            return stored == own && !(sameDate == false && sameSender == false)
+        }
+        return sameDate == true && sameSender == true
+            && Self.normalized(subject: subject) == Self.normalized(subject: file.subject)
     }
 }
 
@@ -484,10 +503,10 @@ public enum MailEmlxLocate {
                     case .success(let found): fulls.append(found)
                     case .failure(let error): refuse(error)
                     }
-                    continue
-                case .refusedAs(let error): refuse(error); continue
+                case .refusedAs(let error): refuse(error)
                 case .absent: break
                 }
+                // beside a full file too: that one may be another message's
                 switch entry(dir, names.partial) {
                 case .regular(let info):
                     switch location(dir, rel, names.partial, info, kind: .partial, via: .computed, number: number, root: root) {
@@ -755,9 +774,11 @@ extension MailDiskReader {
     /// The row's select: its mailbox url, marks, dates, uid and sender
     /// address, and with `storedID` the stored Message-ID (column 8).
     static func emlxSelect(storedID: Bool) -> String {
-        "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received, m.remote_id, m.date_sent, a.address"
+        "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received, m.remote_id, m.date_sent, a.address, "
+            + MailDiskReader.subjectExpr
             + (storedID ? ", g.message_id_header " : " ")
             + "FROM messages m LEFT JOIN mailboxes b ON b.ROWID = m.mailbox LEFT JOIN addresses a ON a.ROWID = m.sender "
+            + "LEFT JOIN subjects s ON s.ROWID = m.subject "
             + (storedID ? "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id " : "")
     }
 
@@ -787,7 +808,8 @@ extension MailDiskReader {
             let rowid = sqlite3_column_int64(stmt, 0)
             let identity = MailEmlxIdentity(rowid: rowid, remoteID: sqlite3_column_int64(stmt, 5),
                                             dateSent: sqlite3_column_int64(stmt, 6), sender: Self.columnText(stmt, 7),
-                                            messageID: storedID ? Self.columnText(stmt, 8) : nil)
+                                            messageID: storedID ? Self.columnText(stmt, 9) : nil,
+                                            subject: Self.columnText(stmt, 8) ?? "")
             out.append(EmlxRow(rowid: rowid, identity: identity, url: url,
                                read: sqlite3_column_int64(stmt, 2) != 0, flagged: sqlite3_column_int64(stmt, 3) != 0,
                                dateReceived: received > 0 ? Date(timeIntervalSince1970: TimeInterval(received)) : nil))
