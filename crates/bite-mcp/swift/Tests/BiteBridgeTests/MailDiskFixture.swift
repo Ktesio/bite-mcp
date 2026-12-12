@@ -108,6 +108,55 @@ enum MailDiskFixture {
         return url
     }
 
+    /// An empty database of the real layout (no rows), for fixtures that
+    /// fill their own.
+    @discardableResult
+    static func makeSchema(_ home: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: Self.dataDir(home), withIntermediateDirectories: true)
+        let url = Self.dbURL(home)
+        let db = openRW(url)
+        defer { sqlite3_close_v2(db) }
+        Self.exec(db, "PRAGMA journal_mode=DELETE")
+        Self.exec(db, Self.schema)
+        return url
+    }
+
+    // ── .emlx files, in the layout `MailEmlxLocate` computes ──
+
+    static let store = "C0FFEE00-1111-4222-8333-444455556666"
+
+    static func vFolder(_ home: URL) -> URL {
+        home.appendingPathComponent("Library/Mail/V10", isDirectory: true)
+    }
+
+    /// `<V10>/<account>/<a>.mbox/…/<store>/Data/<digits>/Messages` for a mailbox url.
+    static func messagesFolder(_ home: URL, mailboxURL: String, rowid: Int64) throws -> URL {
+        var dir = vFolder(home)
+        for name in try MailEmlxLocate.mailboxFolders(url: mailboxURL) + [store, "Data"]
+            + MailEmlxLocate.digitFolders(rowid: rowid) + ["Messages"] {
+            dir.appendPathComponent(name, isDirectory: true)
+        }
+        return dir
+    }
+
+    static func emlxBytes(subject: String, from: String, body: String) -> Data {
+        let message = "Subject: \(subject)\r\nFrom: \(from)\r\nTo: x@example.com\r\n"
+            + "Content-Type: text/plain; charset=utf-8\r\n\r\n\(body)\r\n"
+        let plist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n"
+        return Data("\(message.utf8.count)\n\(message)\(plist)".utf8)
+    }
+
+    /// Writes `<rowid>.emlx` (or `<rowid>.partial.emlx`) for the message.
+    @discardableResult
+    static func putEmlx(_ home: URL, mailboxURL: String, rowid: Int64, body: String, subject: String = "s",
+                        from: String = "a@example.com", partial: Bool = false) throws -> URL {
+        let dir = try messagesFolder(home, mailboxURL: mailboxURL, rowid: rowid)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(partial ? "\(rowid).partial.emlx" : "\(rowid).emlx")
+        try emlxBytes(subject: subject, from: from, body: body).write(to: url)
+        return url
+    }
+
     @discardableResult
     static func makeAccounts(_ home: URL, rows: [(String, String, String)]? = nil, table: String = "ZACCOUNT") throws -> URL {
         let url = Self.accountsURL(home)

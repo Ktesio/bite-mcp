@@ -1,0 +1,10 @@
++++
+id = "dec-2rab1k"
+kind = "decision"
+title = "Disk pass review fixes: --full keeps the snapshot, mass removals accepted after 3 stops, snapshot write falls back"
+created = "2026-12-12"
+links = ["implements:int-20h904"]
+paths = ["crates/bite-mcp/swift/Sources/BiteCrawlCore/MailDiskCrawl.swift", "crates/bite-mcp/swift/Sources/BiteCrawlCore/MailCrawler.swift", "docs/protocol.md"]
++++
+
+Follow-up to dec-nnrtcj and dec-xbmyqn after review of tsk-atsxt9. (1) `--full` with a usable `mail_completed_at` keeps the snapshot and asks `MailDiskCrawl.run(restageAll: true, acceptRemovals: true)`: every live row is staged once (needs() reports every known row changed) while removals are still found against the old snapshot; a `--full` that is cancelled or fails leaves the snapshot as it was. Only no usable `mail_completed_at` (first crawl, wipe, rebuild, future stamp) deletes the snapshot, and its sidecar count with it. The worker hands the disk runner a `MailCrawler.MailDiskPassRequest {snapshot, restageAll, acceptRemovals}`. (2) `<data dir>/mail-disk-suspicious` (beside the snapshot; 1-3 ASCII digits, 0600, replaced atomically, capped at 999; missing or anything else = 0) counts passes in a row that stopped as `suspicious_removal`; while it is below `MailDiskCrawl.suspiciousAcceptAfter` (3) the pass stops, bumps it and the worker falls back to Apple Events; at 3 the next pass stages the removals and rewrites the snapshot (`removalsAccepted` in the result, `removals_accepted` in the log line); `acceptRemovals` (`--full`) accepts at once. Only a pass that writes its snapshot resets it (deletes the sidecar): a pass stopped for another reason before the removal check says nothing about removals, so it neither bumps nor resets. (3) A snapshot that cannot be written after every batch was staged is the new stop `snapshot_write_failed`, which falls back to Apple Events for the pass (`mail_source_reason: snapshot_write_failed`); a batch that cannot be written stays `write_failed` and ends the crawl `failed`.

@@ -2665,3 +2665,190 @@ fn index_status_shows_what_the_indexers_worker_saw_of_mails_database() {
         assert!(!status.to_string().contains(other), "{other}: {status}");
     }
 }
+
+// ── Mail read from disk (int-20h904) ──
+
+impl Home {
+    /// Move the last pass back `ago`: its last word, its Mail watermark and
+    /// the daemon's crawl start, so the next tick's gates let the next pass
+    /// go as a delta would after `ago`.
+    fn age_last_pass(&self, ago: Duration) {
+        let then = now_ms() - ago.as_millis() as u64;
+        let mut state = self.crawl_state().expect("the crawl state");
+        state["updated_at"] = json!(rfc3339(then));
+        state["mail_completed_at"] = json!(then);
+        self.seed_state(&state);
+        self.age_heartbeat(ago);
+    }
+
+    /// One tick that must start a crawl, and the crawl it started finished
+    /// (its own `done`, not the one before it).
+    fn tick_pass(&self, behaviour: &str, what: &str) -> Value {
+        let before = self.crawl_state().map(|state| state["job_id"].clone());
+        let beat = tick(self, behaviour, what);
+        assert_eq!(beat["action"], "spawned", "{what}: {beat}");
+        self.wait_for("the pass to finish", 30, |_| {
+            self.crawl_state().is_some_and(|state| {
+                state["state"] == "done" && Some(&state["job_id"]) != before.as_ref()
+            })
+        });
+        beat
+    }
+}
+
+/// What the ingests of one tick report under `key`, the spawn's own and
+/// the tick's together (which one ingests depends on timing).
+fn ingested(beat: &Value, key: &str) -> u64 {
+    ["ingested_at_start", "ingest"]
+        .iter()
+        .map(|at| beat["detail"][at][key].as_u64().unwrap_or(0))
+        .sum()
+}
+
+/// int-20h904#ac2: after one tick of a disk pass, the unified search
+/// (`bite search`, the `search` tool's path, unscoped) finds a message by a
+/// word that appears only in its body, and another by a word only in its
+/// title.
+#[test]
+fn mail_disk_pass_bodies_are_found_by_the_unified_search() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    let beat = home.tick_pass("disk-done", "the disk pass");
+    assert_eq!(ingested(&beat, "rows"), 3, "{beat}");
+    let body_only = home.search("zephyrquill", None);
+    assert_eq!(
+        hit_ids(&body_only),
+        [("mail".to_string(), "101".to_string())],
+        "found by its body: {body_only}"
+    );
+    assert_eq!(body_only["hits"][0]["title"], "Disk mail one");
+    let title_only = home.search("larkspur", None);
+    assert_eq!(
+        hit_ids(&title_only),
+        [("mail".to_string(), "102".to_string())],
+        "found by its title: {title_only}"
+    );
+}
+
+/// int-20h904#ac3: a fresh home whose first pass reads Mail from disk is
+/// complete after that ONE tick: `coverage.mail.source` is `disk`, Mail is
+/// synced with no backfill window, `coverage.complete` is true, and no
+/// backfill key is in the crawl state (the worker wrote none, and nothing
+/// on the Rust side added one). The 50,000-message count is the Swift
+/// fixture's; here the shape.
+#[test]
+fn mail_disk_pass_completes_coverage_in_one_tick_of_a_fresh_home() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    assert!(home.crawl_state().is_none(), "a fresh home");
+    home.tick_pass("disk-done", "the first tick");
+    assert_eq!(home.calls(), 1, "one pass");
+    let state = home.crawl_state().expect("the crawl state");
+    let keys: Vec<&String> = state.as_object().expect("an object").keys().collect();
+    assert!(
+        keys.iter().all(|key| !key.starts_with("backfill_")),
+        "no backfill key: {state}"
+    );
+    assert_eq!(state["mail_source"], "disk", "{state}");
+
+    let status = home.status();
+    let mail = &status["coverage"]["mail"];
+    assert_eq!(mail["source"], "disk", "{status}");
+    assert!(mail["source_reason"].is_null(), "{status}");
+    assert_eq!(mail["synced"], true, "{status}");
+    assert!(mail["reason"].is_null(), "{status}");
+    assert_eq!(mail["backfill_complete"], true, "{status}");
+    assert!(mail["backfill_edge_ms"].is_null(), "{status}");
+    assert_eq!(mail["rows"], 3, "{status}");
+    assert_eq!(status["coverage"]["complete"], true, "{status}");
+    assert_eq!(status["pending_batches"], 0, "{status}");
+    // `crawl` and `last_crawl` say nothing new of the source
+    assert!(
+        status["last_crawl"].get("mail_source").is_none(),
+        "{status}"
+    );
+    assert!(status["indexer"].get("mail_source").is_none(), "{status}");
+}
+
+/// int-20h904#ac4: a message deleted or moved away in Mail between passes
+/// leaves the index at the next pass: tick 1 stages three messages, tick 2
+/// stages the removal of one, and the total, the count and the search all
+/// drop it, while the other two stay.
+#[test]
+fn mail_disk_removal_drops_the_message_at_the_next_pass() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    home.tick_pass("disk-done", "tick 1");
+    let status = home.status();
+    assert_eq!(status["total"], 3, "{status}");
+    assert_eq!(hit_ids(&home.search("larkspur", None)).len(), 1);
+
+    home.age_last_pass(Duration::from_secs(20 * 60));
+    let beat = home.tick_pass("disk-removal", "tick 2");
+    assert_eq!(ingested(&beat, "removed"), 1, "one row went: {beat}");
+    assert_eq!(ingested(&beat, "rows"), 0, "nothing was written: {beat}");
+    let status = home.status();
+    assert_eq!(status["total"], 2, "the total drops it: {status}");
+    assert_eq!(per_app_rows(&status, "mail"), 2, "{status}");
+    assert_eq!(status["coverage"]["mail"]["rows"], 2, "{status}");
+    assert_eq!(status["pending_batches"], 0, "{status}");
+    assert!(
+        hit_ids(&home.search("larkspur", None)).is_empty(),
+        "the search drops it"
+    );
+    assert_eq!(
+        hit_ids(&home.search("zephyrquill", None)),
+        [("mail".to_string(), "101".to_string())],
+        "the others stay"
+    );
+}
+
+/// int-20h904#ac5: when the disk path stops being ready the next pass runs
+/// over Apple Events and the status says so (`coverage.mail.source`
+/// `apple_events`, with the reason's token, and `mail_disk`); when it is
+/// ready again the disk pass resumes, with no rebuild: the rows stay, and
+/// the resumed pass's removal lands.
+#[test]
+fn mail_disk_fallback_to_apple_events_is_shown_and_the_disk_pass_resumes() {
+    let home = Home::new();
+    let _strays = Strays(home.data());
+    std::fs::write(home.data().join("fake-mail-disk"), "ready").expect("the probe's state");
+    home.tick_pass("disk-done", "the disk pass");
+    let status = home.status();
+    assert_eq!(status["coverage"]["mail"]["source"], "disk", "{status}");
+    assert_eq!(status["mail_disk"], "ready", "{status}");
+
+    // Access removed: the next pass falls back.
+    std::fs::write(home.data().join("fake-mail-disk"), "no_access").expect("the probe's state");
+    home.age_last_pass(Duration::from_secs(20 * 60));
+    home.tick_pass("fallback:no_access", "the fallback pass");
+    let status = home.status();
+    let mail = &status["coverage"]["mail"];
+    assert_eq!(mail["source"], "apple_events", "{status}");
+    assert_eq!(mail["source_reason"], "no_access", "{status}");
+    assert_eq!(
+        mail["synced"], true,
+        "a fallback pass still syncs Mail: {status}"
+    );
+    assert_eq!(status["mail_disk"], "no_access", "{status}");
+    assert_eq!(
+        status["total"], 6,
+        "the fallback's rows beside the disk's: {status}"
+    );
+
+    // Ready again: the disk pass resumes from its snapshot, no rebuild.
+    std::fs::write(home.data().join("fake-mail-disk"), "ready").expect("the probe's state");
+    home.age_last_pass(Duration::from_secs(20 * 60));
+    home.tick_pass("disk-removal", "the resumed disk pass");
+    let status = home.status();
+    let mail = &status["coverage"]["mail"];
+    assert_eq!(mail["source"], "disk", "{status}");
+    assert!(
+        mail["source_reason"].is_null(),
+        "a disk pass names no reason: {status}"
+    );
+    assert_eq!(status["mail_disk"], "ready", "{status}");
+    assert_eq!(status["total"], 5, "the resumed pass removed 102: {status}");
+    assert!(status.get("rebuilt").is_none(), "no rebuild: {status}");
+    assert_eq!(home.calls(), 3, "three passes, one per tick");
+}

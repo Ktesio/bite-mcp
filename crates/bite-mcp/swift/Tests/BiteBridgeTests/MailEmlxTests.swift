@@ -550,22 +550,28 @@ final class MailEmlxTests: XCTestCase {
         return Date().timeIntervalSince(t)
     }
 
+    /// A linear parse of these inputs takes well under a second; a quadratic one
+    /// (a 250,000-byte value trimmed one byte at a time) takes tens of seconds.
+    /// The bound is wide so a loaded CI machine running the whole suite in
+    /// parallel does not fail it (it did, at 2 s), yet a quadratic parse still does.
+    private let hostileBudgetSeconds: Double = 10
+
     func testHostileShapesStayLinear() throws {
         // int-p4r0ks#ac3: each of these was quadratic or could be; each must finish well inside a generous bound
         let spaces = Data(("X: " + String(repeating: " ", count: 250_000) + "\nSubject: ok\n\nb\n").utf8)
-        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(spaces)) }, 2)
+        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(spaces)) }, hostileBudgetSeconds)
         let quotes = Data(("To: " + String(repeating: "\"a\\\" <", count: 30_000) + "\nFrom: " + String(repeating: "(\"", count: 100_000)
                            + "\nSubject: " + String(repeating: "=?", count: 100_000) + "\nContent-Type: text/plain; x=" + String(repeating: "\"'", count: 20_000)
                            + "\n\nb\n").utf8)
-        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(quotes)) }, 2)
+        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(quotes)) }, hostileBudgetSeconds)
         let script = Data(("Content-Type: text/html\n\n<script>" + String(repeating: "<", count: 3_000_000)).utf8)
-        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(script)) }, 2)
+        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(script)) }, hostileBudgetSeconds)
         let lt = Data(("Content-Type: text/html\n\n" + String(repeating: "<a ", count: 1_000_000)).utf8)
-        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(lt)) }, 2)
+        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(lt)) }, hostileBudgetSeconds)
         let quoteTags = Data(("Content-Type: text/html\n\n" + String(repeating: "<a b=\"", count: 500_000)).utf8)
-        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(quoteTags)) }, 2)
+        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(quoteTags)) }, hostileBudgetSeconds)
         let comments = Data(("Content-Type: text/html\n\n" + String(repeating: "<!--", count: 800_000)).utf8)
-        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(comments)) }, 2)
+        XCTAssertLessThan(elapsed { _ = try? MailEmlx.parse(emlx(comments)) }, hostileBudgetSeconds)
         // the blanks are trimmed, not lost
         XCTAssertEqual(try MailEmlx.parse(emlx(spaces)).subject, "ok")
     }

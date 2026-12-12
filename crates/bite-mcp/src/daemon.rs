@@ -3461,6 +3461,37 @@ mod tests {
         assert_eq!(number("maxGaps"), MAX_BACKFILL_GAPS as u64, "maxGaps");
     }
 
+    /// int-20h904#ac3: a finished disk pass (dec-nnrtcj) writes `done`, its
+    /// watermark, `mail_source: disk` and no backfill key: the backfill reads
+    /// complete, so the next pass waits for the watermark like any complete
+    /// one. A disk pass the row budget cut short restarts the cursor at its
+    /// stamp (`backfill_complete: false`) and reads pending. `mail_source`
+    /// changes neither.
+    #[test]
+    fn a_disk_pass_with_no_backfill_keys_reads_complete_and_a_budget_cut_one_pending() {
+        let at = 1_765_000_000_000u64;
+        let disk = json!({ "state": "done", "mail_completed_at": at, "mail_source": "disk" });
+        let seen = seen_from_state(Some(&disk));
+        assert!(seen.terminal);
+        assert_eq!(seen.last_completed_ms, Some(at));
+        assert!(!backfill_pending(&seen), "complete with no key");
+        let mut cut = disk.clone();
+        cut["backfill_edge_ms"] = json!(at);
+        cut["backfill_complete"] = json!(false);
+        assert!(
+            backfill_pending(&seen_from_state(Some(&cut))),
+            "the row budget"
+        );
+        for source in [json!("apple_events"), json!(null), json!("other")] {
+            let mut state = disk.clone();
+            state["mail_source"] = source.clone();
+            assert!(
+                !backfill_pending(&seen_from_state(Some(&state))),
+                "{source}"
+            );
+        }
+    }
+
     /// int-qb8863#ac2: the backfill's gaps and the retry cap's count are
     /// read the way the worker writes them (dec-aqxk9y): an absent key is no
     /// gap and no count, only well-formed spans count, at most 40 of them,

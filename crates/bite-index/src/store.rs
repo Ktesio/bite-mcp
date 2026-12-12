@@ -680,6 +680,41 @@ impl EntityIndex {
         Ok(())
     }
 
+    /// Delete the rows with these `(app, account, id)` keys, the account
+    /// already normalized (a missing one is `""`, as the write stores it).
+    /// A key with no row is nothing to do. Returns how many rows went.
+    /// Deletion vectors mask the rows in every read path at once, the
+    /// full-text search included; the bytes go at the next compaction.
+    pub fn remove_keys(&self, keys: &[(String, String, String)]) -> Result<usize, IndexError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        self.rt.block_on(async {
+            let table = self.table().await?;
+            let mut removed: usize = 0;
+            // Bounded predicates: one OR'd clause per key, REMOVE_CHUNK keys
+            // at a time. Each delete is its own Lance transaction, so a
+            // large mass removal wants few, big ones (plain ORs of equalities).
+            const REMOVE_CHUNK: usize = 2048;
+            for chunk in keys.chunks(REMOVE_CHUNK) {
+                let filter = chunk
+                    .iter()
+                    .map(|(app, account, id)| {
+                        format!(
+                            "(app = {} AND account = {} AND id = {})",
+                            sql_str(app),
+                            sql_str(account),
+                            sql_str(id)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                removed += table.delete(filter.as_str()).await?.num_deleted_rows as usize;
+            }
+            Ok(removed)
+        })
+    }
+
     /// Remove rows matching a SQL filter (used for cache invalidation).
     pub fn delete_where(&self, filter: &str) -> Result<(), IndexError> {
         self.rt.block_on(async {
@@ -1203,25 +1238,52 @@ pub struct BadLine {
 #[derive(Debug, Default)]
 pub struct ParsedBatch {
     pub records: Vec<Record>,
+    /// Beside `records`, one entry each: whether that line is a removal
+    /// (`"removed": true`, dec-0zw4ws), whose record carries only the key
+    /// (`app`, `account`, `id`) and deletes that row instead of writing it.
+    pub removed: Vec<bool>,
     pub bad_lines: Vec<BadLine>,
+}
+
+/// Whether one line is a removal record (dec-0zw4ws): `Some(true)` for
+/// `"removed": true`, `Some(false)` for no `removed` key or `false`, and
+/// `None` when the key holds anything but a boolean (null included), which
+/// makes the line malformed. Only a line that names the key at all pays the
+/// second parse, and removal lines are a key and a flag.
+fn removal_flag(line: &str) -> Option<bool> {
+    if !line.contains("\"removed\"") {
+        return Some(false);
+    }
+    let map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line).ok()?;
+    match map.get("removed") {
+        None => Some(false),
+        Some(serde_json::Value::Bool(flag)) => Some(*flag),
+        Some(_) => None,
+    }
 }
 
 /// Parse each non-empty line of a JSONL batch file's text as one `Record`.
 /// Both passes of `ingest_staged` read a batch through here, so they always
-/// agree on which lines are records and on what a malformed line is.
+/// agree on which lines are records, which are removals and on what a
+/// malformed line is.
 ///
 /// A line that fails to parse is reported in `bad_lines` rather than failing
 /// the whole batch: one malformed record must not cost the index every other
-/// record of the batch it rides in.
+/// record of the batch it rides in. A removal must parse as a record too
+/// (`app` and `id` strings), and a `removed` that is not a boolean is
+/// malformed.
 pub fn parse_jsonl_text(text: &str) -> ParsedBatch {
     let mut out = ParsedBatch::default();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Record>(line) {
-            Ok(record) => out.records.push(record),
-            Err(_) => out.bad_lines.push(BadLine { line: i + 1 }),
+        match (serde_json::from_str::<Record>(line), removal_flag(line)) {
+            (Ok(record), Some(removed)) => {
+                out.records.push(record);
+                out.removed.push(removed);
+            }
+            _ => out.bad_lines.push(BadLine { line: i + 1 }),
         }
     }
     out

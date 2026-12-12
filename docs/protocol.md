@@ -657,6 +657,66 @@ one entry per newest message with `found`, `kind` (`emlx`, `partial`,
 `search`), `size` (a class such as `<100KB`) and `reason`. No subject,
 address, name, id or real path is ever printed.
 
+### The Mail pass read from disk
+
+When the worker's probe at the start of a Mail pass says `ready` (and the
+accounts' names can be read), the Mail pass reads Mail's database and the
+messages' `.emlx` files instead of asking Mail (dec-wchc5x, dec-nnrtcj,
+dec-8h1r5d): no Apple Event, no running Mail. It stages the same records as
+the Apple Events crawl under the same key `(app, account, id)`, with the
+message's row id as `id` (assumed equal to Mail's scripting id; unverified on a
+real Mac) and the body from the file in `content`, so a word that appears only
+in a body is found by the unified `search`. A message whose file is partial,
+missing or unreadable is staged with its title and participants only and
+read again at later passes (up to five tries); a changed message whose file
+cannot be read this time is held for the next pass rather than overwrite a
+body already indexed. `junk` is left unset, so a message the Apple Events
+crawl had marked junk loses that mark.
+
+A pass keeps `mail-disk-snapshot.bin` in the data dir (versioned, checksummed,
+0600): the id, mailbox, flags and body state of every live message in the
+365-day horizon, plus the highest row id seen. Each pass reads the new rows in
+full, sweeps the live rows against the snapshot, re-stages the ones whose
+mailbox, read or flagged state changed, and stages a removal record for each
+message that left Mail. A missing or corrupt snapshot starts over: everything
+live is staged once and nothing is removed. The pass counts rows, never time
+(`pageRows` 1,000, a row budget of 250,000 full reads per pass: a pass cut
+short by it writes `backfill_edge_ms` at its stamp and `backfill_complete:
+false`, which reads as `backfill_pending`).
+
+A removal is a staged line `{"app":"mail","account":<name>,"id":<row id>,
+"removed":true}`, written in batches of its own after the record batches. The
+index deletes the row once the call's upserts are written; keep-last by
+(job time, sequence) decides a removal against a re-add of the same key, a
+purge scope never blocks a removal, a key with no row is nothing to do, and
+a `removed` that is not a boolean or a line with no `id` is skipped as
+malformed. Search, count and total drop the row at once and the heartbeat's
+`detail.ingest` counts `removed` when it is above 0.
+
+Guards: a pass that would remove more than half of a snapshot of 100 or more
+rows (or all of it) stops as `suspicious_removal` and changes nothing; the
+pass falls back to Apple Events, and the fourth consecutive stop accepts the
+removals (an explicit `--full` accepts at once). A snapshot that cannot be
+written stops as `snapshot_write_failed` and falls back too; a failed batch
+write ends `failed`.
+
+Crawl-state keys: a disk pass that finished writes `state: done`,
+`mail_completed_at` (the pass start) and `mail_source: "disk"`, and none of
+`backfill_edge_ms`, `backfill_complete`, `backfill_skip_count`,
+`backfill_skip_edge_ms` and `backfill_gaps`, so the index is complete after one
+pass. Every Apple Events pass writes `mail_source: "apple_events"` and
+`mail_source_reason` (a token: `no_access`, `not_found`, `unknown_schema`,
+`open_failed`, `account_names_unavailable`, `suspicious_removal`,
+`query_error`, `too_many_rows`, `snapshot_write_failed`, or the probe's own
+state). Bulk jobs and `--mailbox` crawls copy both untouched and never take
+the disk path. An Apple Events pass after a finished disk pass walks only the
+delta (the disk pass covered the horizon); when the disk is ready again the
+disk pass resumes from its snapshot with no rebuild. `--full` keeps the
+snapshot to find removals and re-stages every live row; a rebuild or first
+crawl (no `mail_completed_at`) deletes it. `coverage.mail.source` and
+`source_reason` carry the two keys (`null` when unknown); a rebuild keeps them,
+since they describe how the last pass read Mail.
+
 ### `index_status` shape
 
 What `bite index status` and the `index_status` tool print: one object,
@@ -708,7 +768,9 @@ skeleton, every conditional key present:
       "horizon_ms": 1702164400000,
       "backfill_edge_ms": 1702164400000,
       "backfill_complete": true,
-      "backfill_gaps": 0
+      "backfill_gaps": 0,
+      "source": "apple_events",
+      "source_reason": "no_access"
     },
     "calendar": { "rows": 812, "synced": true, "reason": null },
     "reminders": { "rows": 37, "synced": false, "reason": "needs_permission" },

@@ -941,9 +941,18 @@ final class MailOSATests: XCTestCase {
                     "start_ms", "updated_ms", "read", "flagged", "junk"] {
             XCTAssertTrue(obj.keys.contains(key), "missing field \(key)")
         }
-        for key in ["end_ms", "completed", "priority", "props"] {
+        for key in ["end_ms", "completed", "priority", "props", "removed"] {
             XCTAssertFalse(obj.keys.contains(key), "nil field \(key) must be omitted")
         }
+    }
+
+    // int-20h904#ac4: a removal record holds the index key and `removed: true`, nothing else.
+    func testRemovalRecordJSONHoldsOnlyTheKeyAndRemoved() throws {
+        let rec = CrawlRecord.removal(app: "mail", account: "Work", id: "42")
+        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rec)) as! [String: Any]
+        XCTAssertEqual(obj.keys.sorted(), ["account", "app", "id", "removed"])
+        XCTAssertEqual(obj["removed"] as? Bool, true)
+        XCTAssertEqual(obj["id"] as? String, "42")
     }
 
     // ── bulk terminal states ──

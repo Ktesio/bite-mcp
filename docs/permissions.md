@@ -216,6 +216,15 @@ opens the Full Disk Access pane when the indexer's view is `no_access`.
 `bite index status` gives a hint for `no_access` and `unknown_schema` only
 when nothing else needs a person.
 
+### The indexer's fast Mail pass
+
+The indexer's own Mail pass reads Mail's database and message files when the
+indexer (`bite`, the login item) has Full Disk Access, which is the same
+grant as for Messages: `bite doctor --fix` opens the pane. With it a fresh
+index fills in seconds, bodies included, with Mail closed. Without it the
+indexer crawls through Apple Events as before and `bite index status` says
+`coverage.mail.source: "apple_events"` with the reason (`no_access`).
+
 ### Which program needs the grant for the tools
 
 `mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` read the
