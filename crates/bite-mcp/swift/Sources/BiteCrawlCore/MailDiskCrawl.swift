@@ -386,7 +386,7 @@ public enum MailDiskCrawl {
                 staged += 1
                 var entry = current
                 let content: String?
-                switch readBody(row.rowid, row.fileNumber, box.url) {
+                switch readBody(row.rowid, MailEmlxLocate.fileNumber(rowid: row.rowid, remoteID: row.remoteID, mailboxURL: box.url), box.url) {
                 case .success(let text): content = text
                 case .failure:
                     content = nil
@@ -469,8 +469,8 @@ public enum MailDiskCrawl {
         let read: Bool
         let flagged: Bool
         let dateSec: Int64
-        /// The number the message's file is named by: remote_id when > 0, else the row id.
-        let fileNumber: Int64
+        /// `messages.remote_id`, 0 when NULL.
+        let remoteID: Int64
     }
 
     struct FullRow {
@@ -594,7 +594,7 @@ public enum MailDiskCrawl {
             out.append(SweepRow(rowid: sqlite3_column_int64(stmt, 0), mailbox: sqlite3_column_int64(stmt, 1),
                                 read: sqlite3_column_int64(stmt, 2) != 0, flagged: sqlite3_column_int64(stmt, 3) != 0,
                                 dateSec: sqlite3_column_int64(stmt, 4),
-                                fileNumber: sqlite3_column_int64(stmt, 5) > 0 ? sqlite3_column_int64(stmt, 5) : sqlite3_column_int64(stmt, 0)))
+                                remoteID: sqlite3_column_int64(stmt, 5)))
         }
         return out
     }

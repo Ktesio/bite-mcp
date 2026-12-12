@@ -1,22 +1,26 @@
 // Finding and reading one message's `.emlx` file under Mail's folder
-// (int-p4r0ks ac2, ac4), from the message's row id: its mailbox url comes from
-// the Envelope Index through `MailDiskReader`'s read-only connection, the
-// folders from the url, the file from the row id. The bytes go to
+// (int-p4r0ks ac2, ac4): the message's row id gives its mailbox url and its
+// file number from the Envelope Index, through `MailDiskReader`'s read-only
+// connection; the folders come from the url and the number. The bytes go to
 // `MailEmlx.parse`; nothing here parses a message or builds a reply.
 //
-// The file layout is public knowledge, unverified on a real Mac
-// (asm-kmhj1p), and lives in one injectable value, `MailEmlxLayout`:
+// The file number is `messages.remote_id` (the IMAP uid) where the row has
+// one, else the row id, which is used only outside IMAP (`fileNumber`,
+// dec-vhd3hr). The layout lives in one injectable value, `MailEmlxLayout`;
+// the folders and the IMAP naming were measured on a real Mac, the naming of
+// other accounts' files was not:
 //  - a mailbox `imap://<ACCOUNT>/<a>/<b>` is the folder `<ACCOUNT>/<a>.mbox/<b>.mbox`
 //    under the resolved `V<n>`, each url component percent-decoded;
-//  - inside it a store folder (a GUID) holds `Data/<d…>/Messages/<ROWID>.emlx`,
-//    the digit folders being floor(ROWID / 1000) written least significant
+//  - inside it a store folder (a GUID) holds `Data/<d…>/Messages/<n>.emlx`,
+//    the digit folders being floor(n / 1000) written least significant
 //    digit first, none below 1000 (49371 is `Data/9/4/Messages`);
-//  - a body not fully downloaded is `<ROWID>.partial.emlx`.
+//  - a body not fully downloaded is `<n>.partial.emlx`.
 // The computed path is tried first, under the mailbox's store folders (GUID
 // names first, so a store is not missed behind thousands of other entries);
 // when it misses, or finds only a partial file, a bounded breadth-first
 // search of the mailbox folder (nested `.mbox` folders left out) looks for
-// either name: a full file anywhere wins over a partial one. The probe option
+// either name in a `Messages` folder, never inside `Attachments` (an
+// attachment may be called anything): a full file anywhere wins over a partial one. The probe option
 // (`bite-crawl --mail-disk-probe --emlx`) reports which one found a file and
 // the path's shape, so the layout can be corrected from what it prints.
 //
@@ -45,7 +49,7 @@ import SQLite3
 /// and the database reader's (`no_access`, `not_found`, `unknown_schema`,
 /// `open_failed`, `query_error`, `account_names_unavailable`).
 public enum MailEmlxReadError: String, Error, CaseIterable {
-    /// Only a `<ROWID>.partial.emlx` exists: the body is not fully downloaded.
+    /// Only a `<n>.partial.emlx` exists: the body is not fully downloaded.
     case partial
     /// No file for the message: no such row, no mailbox for it, no mailbox
     /// folder, or neither file name under it (not downloaded yet).
@@ -198,7 +202,16 @@ public enum MailEmlxLocate {
 
     // ── the layout ──
 
-    /// floor(rowid / 1000) as folders, least significant digit first; none
+    /// The number Mail names a message's file by (dec-vhd3hr): `remoteID`
+    /// when the row has one, else the row id. An IMAP message with no uid has
+    /// no file name of its own (a row id there could be another message's
+    /// uid), so it is 0, which `locate` finds nothing for.
+    static func fileNumber(rowid: Int64, remoteID: Int64, mailboxURL: String?) -> Int64 {
+        if remoteID > 0 { return remoteID }
+        return mailboxURL?.lowercased().hasPrefix("imap:") == true ? 0 : rowid
+    }
+
+    /// floor(file number / 1000) as folders, least significant digit first; none
     /// below 1000.
     public static func digitFolders(rowid: Int64) -> [String] {
         var n = rowid / 1000
@@ -395,6 +408,8 @@ public enum MailEmlxLocate {
             return .failure(refused(errno) ? .unreadable : .missing)
         }
         var partial: MailEmlxLocation?
+        var full: MailEmlxLocation?
+        var holding = 0
         for store in scan.stores {
             let rel = mailbox + [store] + layout.messageFolders(rowid)
             let dir: String
@@ -405,22 +420,30 @@ public enum MailEmlxLocate {
             }
             switch entry(dir, names.full) {
             case .regular(let info):
-                return location(dir, rel, names.full, info, kind: .emlx, via: .computed, root: root)
+                switch location(dir, rel, names.full, info, kind: .emlx, via: .computed, root: root) {
+                case .success(let found): full = found
+                case .failure(let error): return .failure(error)
+                }
+                holding += 1
+                continue
             case .refusedAs(let error): return .failure(error)
             case .absent: break
             }
-            if partial == nil {
-                switch entry(dir, names.partial) {
-                case .regular(let info):
-                    switch location(dir, rel, names.partial, info, kind: .partial, via: .computed, root: root) {
-                    case .success(let found): partial = found
-                    case .failure(let error): return .failure(error)
-                    }
-                case .refusedAs(let error): return .failure(error)
-                case .absent: break
+            switch entry(dir, names.partial) {
+            case .regular(let info):
+                switch location(dir, rel, names.partial, info, kind: .partial, via: .computed, root: root) {
+                case .success(let found): partial = found
+                case .failure(let error): return .failure(error)
                 }
+                holding += 1
+            case .refusedAs(let error): return .failure(error)
+            case .absent: break
             }
         }
+        // a uid is unique per mailbox and UIDVALIDITY only: with the name in
+        // two store folders nothing says which is this message's
+        if holding > 1 { return .failure(.missing) }
+        if let full { return .success(full) }
         // a partial file at the computed path does not end the look: a full
         // one elsewhere wins
         let searched = search(names: names, mboxPath: mboxPath, mailbox: mailbox, root: root, bounds: bounds,
@@ -453,7 +476,8 @@ public enum MailEmlxLocate {
             listed += 1
             for item in entries {
                 if item.kind == .link { refusal = refusal ?? .malformed }
-                if item.name == names.full || item.name == names.partial {
+                // only a `Messages` folder holds message files
+                if rel.last == "Messages", item.name == names.full || item.name == names.partial {
                     let full = item.name == names.full
                     switch entry(dir, item.name) {
                     case .regular(let info):
@@ -468,7 +492,8 @@ public enum MailEmlxLocate {
                     }
                     continue
                 }
-                guard item.kind == .dir, !item.name.hasSuffix(".mbox"), safe(item.name), depth < bounds.maxDepth,
+                guard item.kind == .dir, !item.name.hasSuffix(".mbox"), item.name != "Attachments", safe(item.name),
+                      depth < bounds.maxDepth,
                       queue.count - head + listed < bounds.maxDirs else { continue }
                 queue.append((dir + "/" + item.name, rel + [item.name], depth + 1))
             }
@@ -653,10 +678,7 @@ extension MailDiskReader {
     /// What the row of one message gives the locator and the reply.
     struct EmlxRow {
         let rowid: Int64
-        /// The number Mail names the message's file by: `remote_id` (the IMAP
-        /// uid) when the row has one, else the row id (asm-kmhj1p, measured on a
-        /// real Mac: seven of ten IMAP messages had `<remote_id>.emlx`, none
-        /// had `<ROWID>.emlx`).
+        /// `MailEmlxLocate.fileNumber` of the row (dec-vhd3hr).
         let fileNumber: Int64
         let url: String?
         let read: Bool
@@ -686,8 +708,9 @@ extension MailDiskReader {
                              as: UTF8.self)
             }
             let received = sqlite3_column_int64(stmt, 4)
-            let remote = sqlite3_column_int64(stmt, 5)
-            out.append(EmlxRow(rowid: sqlite3_column_int64(stmt, 0), fileNumber: remote > 0 ? remote : sqlite3_column_int64(stmt, 0), url: url,
+            let rowid = sqlite3_column_int64(stmt, 0)
+            let number = MailEmlxLocate.fileNumber(rowid: rowid, remoteID: sqlite3_column_int64(stmt, 5), mailboxURL: url)
+            out.append(EmlxRow(rowid: rowid, fileNumber: number, url: url,
                                read: sqlite3_column_int64(stmt, 2) != 0, flagged: sqlite3_column_int64(stmt, 3) != 0,
                                dateReceived: received > 0 ? Date(timeIntervalSince1970: TimeInterval(received)) : nil))
         }

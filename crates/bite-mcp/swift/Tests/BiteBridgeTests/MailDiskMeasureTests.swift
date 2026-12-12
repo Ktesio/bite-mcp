@@ -97,8 +97,8 @@ final class MailDiskMeasureTests: XCTestCase {
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
             INSERT INTO addresses (ROWID, address, comment) SELECT i, 'user' || i || '@example.com', 'User ' || i FROM n;
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(messages))
-            INSERT INTO messages (ROWID, subject, sender, date_sent, date_received, mailbox, read, flagged, deleted)
-                SELECT i, i, 1 + (i % 1000), \(base) + i * 60, \(base) + i * 60, 1 + (i % 20),
+            INSERT INTO messages (ROWID, remote_id, subject, sender, date_sent, date_received, mailbox, read, flagged, deleted)
+                SELECT i, i, i, 1 + (i % 1000), \(base) + i * 60, \(base) + i * 60, 1 + (i % 20),
                        CASE WHEN i % 7 = 0 THEN 0 ELSE 1 END, CASE WHEN i % 50 = 0 THEN 1 ELSE 0 END, 0 FROM n;
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(messages))
             INSERT INTO recipients (message, address, type, position) SELECT i, 1 + ((i * 7) % 1000), 0, 0 FROM n;

@@ -8,12 +8,13 @@ import SQLite3
 // the assumed path (asm-kmhj1p): this walks the folders and says what is
 // there. No folder, account, mailbox or file name, no path, no message value
 // is ever printed; every name is replaced by its class, and a number is
-// printed only when it is a count, a size class or a message row id.
+// printed only when it is a count or one of a message's id numbers (ROWID,
+// remote_id, message_id, global_message_id, the range of file numbers).
 
 public struct MailEmlxCensusReport: Equatable {
     public let state: String
     /// One entry per sampled message: how far its mailbox folders resolve and
-    /// the shapes of every file whose name starts with its row id.
+    /// the shapes of every file named by one of its id numbers.
     public let messages: [[String: String]]
     /// shape of a folder -> [folders seen, folders whose files were counted, file class -> files]
     public let shapes: [String: [String: Int]]
@@ -48,6 +49,9 @@ extension MailEmlxLocate {
     /// Folder names that are Mail's own words, never a person's.
     static let publicNames: Set<String> = ["Data", "Messages", "Attachments", "MailData", "Bodies", "Headers", "Metadata"]
 
+    /// Extensions of Mail's own files; any other may be part of a person's name.
+    static let publicExtensions: Set<String> = ["emlx", "emlxpart", "plist", "db", "storedata"]
+
     static func allDigits(_ s: String) -> Bool {
         !s.isEmpty && s.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
     }
@@ -72,7 +76,7 @@ extension MailEmlxLocate {
             let ext = name[name.index(after: dot)...]
             if (1...10).contains(ext.utf8.count), ext.utf8.allSatisfy({
                 ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)
-            }) { return "*." + ext.lowercased() }
+            }), publicExtensions.contains(ext.lowercased()) { return "*." + ext.lowercased() }
         }
         return "name"
     }
@@ -228,7 +232,7 @@ extension MailDiskReader {
         }
         for (i, _) in rows.enumerated() {
             let found = hits[i] ?? []
-            perMessage[i]["files_named_by_row_id"] = String(found.count)
+            perMessage[i]["files_named_by_an_id"] = String(found.count)
             if !found.isEmpty { perMessage[i]["file_shapes"] = found.joined(separator: " | ") }
         }
         return MailEmlxCensusReport(state: MailDiskState.ready.rawValue, messages: perMessage, shapes: shapes,

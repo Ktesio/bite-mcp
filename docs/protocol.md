@@ -631,7 +631,9 @@ The helper finds the message's `.emlx` file (the mailbox's folder under
 `~/Library/Mail/V<n>`, then the `Data` subfolders its file number implies,
 then a bounded search), reads it and parses it. Mail names the file by the
 message's `remote_id` (the IMAP uid) where it has one, and by the row id
-where it has none. The reply is the Apple Events
+where it has none outside IMAP; an IMAP message with no uid, or a uid whose
+file is in two store folders, is `missing`. The search looks only in
+`Messages` folders and never inside `Attachments`. The reply is the Apple Events
 `mail.message_get` shape (`message` with `id`, `mailbox`, `subject`, `from`,
 `date`, `read`, `flagged`, `to`, `content`, `date_received`, `attachments`)
 plus `source: "disk"`; `attachments` entries also carry `size` (the decoded
@@ -664,7 +666,9 @@ address, name, id or real path is ever printed.
 those files are not found: it walks Mail's folders (never into
 `Attachments`, never through a link) and prints one JSON object with the
 folder shapes and file-name classes it saw, counts, and for the newest
-messages their id numbers and where a file named by one of them is. No
+messages their id numbers (row id, `remote_id`, `message_id`,
+`global_message_id`) and where a file named by one of them is. In both
+probes `ROWID.emlx` stands for a file named by a number. No
 folder, account, mailbox or subject name and no path is printed.
 
 ### The Mail pass read from disk

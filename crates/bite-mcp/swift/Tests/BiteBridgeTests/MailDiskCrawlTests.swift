@@ -72,6 +72,19 @@ final class MailDiskCrawlTests: XCTestCase {
     /// database does not name; 4 is deleted and 13 has no date.
     private static let resolvedLive: Set<String> = ["1", "2", "3", "5", "6", "7", "8", "9", "10", "12", "14"]
 
+    // the pass asks for a body by the file number and keys the record by the row id
+    func testABodyIsAskedForByTheUidAndTheRecordKeepsTheRowId() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        edit("UPDATE messages SET remote_id = 4000 + ROWID")
+        var asked: [Int64: Int64] = [:]
+        let collect = Collect()
+        _ = pass(collect.sink, body: { rowid, number, _ in asked[rowid] = number; return .success("body") })
+        XCTAssertEqual(asked[1], 4001)
+        XCTAssertEqual(Set(asked.values), Set(asked.keys.map { 4000 + $0 }))
+        XCTAssertEqual(Set(byID(collect.records).keys), Self.resolvedLive)
+    }
+
     // ── ac1 ──
 
     // int-20h904#ac1: with the probe ready the pass stages the Apple Events crawl's record shape from
