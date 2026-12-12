@@ -692,8 +692,11 @@ impl EntityIndex {
         self.rt.block_on(async {
             let table = self.table().await?;
             let mut removed: usize = 0;
-            // Bounded predicates: one OR'd clause per key, 256 keys at a time.
-            for chunk in keys.chunks(256) {
+            // Bounded predicates: one OR'd clause per key, REMOVE_CHUNK keys
+            // at a time. Each delete is its own Lance transaction, so a
+            // large mass removal wants few, big ones (plain ORs of equalities).
+            const REMOVE_CHUNK: usize = 2048;
+            for chunk in keys.chunks(REMOVE_CHUNK) {
                 let filter = chunk
                     .iter()
                     .map(|(app, account, id)| {

@@ -13,6 +13,20 @@ it can ship.
 
 ### Added
 
+- The indexer reads Mail from Mail's own database and message files when it
+  can: a Mail pass takes seconds, with the bodies in the full-text index, no
+  Apple Event and no running Mail, and a fresh index is complete after one
+  pass with no 365-day backfill. A message that is moved or deleted in Mail
+  is moved or removed in the index at the next pass (new: nothing removed
+  rows before). `coverage.mail` says how Mail was read: `source` is `disk` or
+  `apple_events` (null when unknown) and `source_reason` names why it fell
+  back (no Full Disk Access for the indexer, an unknown layout, account names
+  that cannot be read, a snapshot that cannot be written). When the disk path
+  stops being ready the next pass is the Apple Events crawl as before, and
+  the disk pass resumes by itself when it is ready again. Needs Full Disk
+  Access for `bite` (`bite doctor --fix` opens the pane); without it nothing
+  changes. A disk record leaves a `junk` flag unset, so a message the Apple
+  Events crawl had marked junk loses that mark (#129).
 - `mail_message_get` now reads the message from its own file on disk when it
   can: the headers, the plain-text body and the attachment names, with a
   `size` on each, in the shape it always had plus `source: "disk"`. It needs
