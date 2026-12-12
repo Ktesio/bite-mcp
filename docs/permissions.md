@@ -224,8 +224,11 @@ access to the app that started the server (Claude, a terminal, an editor),
 not to `bite`. So the disk path serves those three tools only when that
 app has Full Disk Access; the indexer's grant (above) is a separate one.
 Without it nothing breaks: the call is answered the way it was before and
-its reply says `disk_fallback: "no_access"`. Sending, replying, moving,
-marking, deleting, message bodies and attachments are never read from disk.
+its reply says `disk_fallback: "no_access"`. `mail_message_get` reads the
+message's own file under the same grant (its headers, plain-text body and
+attachment names and sizes; attachment contents are never read from disk and
+saving one stays on Apple Events). Sending, replying, moving, marking and
+deleting are never done from disk.
 
 `bite doctor --mail-disk` runs the probe with `--schema` and prints its
 report to stdout, so a person whose database has a layout bite does not

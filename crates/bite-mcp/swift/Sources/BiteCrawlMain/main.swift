@@ -19,7 +19,12 @@
 //   --mail-disk-probe [--schema] whether Mail's own database can be read
 //                               here: one JSON object with the state token
 //                               and, with --schema, table names, column
-//                               names and row counts, never a value
+//                               names and row counts, never a value;
+//                               with --emlx [--emlx-count N] (default 5, at
+//                               most 20) instead, for the N newest messages
+//                               whether their .emlx file was found, how, its
+//                               path's shape and size class, never a name,
+//                               id, path or value
 //
 // ALL Mail access happens in THIS process through the OSA transport
 // (NSAppleScript on a serialized executor — raw Apple Event sending returns
@@ -49,6 +54,7 @@ var probeMail = false
 var askRequested = false
 var mailDiskProbe = false
 var mailDiskSchema = false
+var mailDiskEmlx = false
 
 func fatalArg(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("[worker] \(msg)\n".utf8))
@@ -144,13 +150,23 @@ while let arg = it.next() {
     case "--ask": askRequested = true
     case "--mail-disk-probe": mailDiskProbe = true
     case "--schema": mailDiskSchema = true
+    case "--emlx": mailDiskEmlx = true
+    // --emlx-count's value is read by MailEmlxLocate.probeCount below, never
+    // consumed here: a missing or bad value is the default, never an exit 2
     default: break
     }
 }
 if mailDiskProbe {
     // Mail's database on disk (dec-7hgssw): read-only, no Apple Event, no
     // path, account or value in the output; exits 0 whatever the state.
-    print(MailDisk.probe(schema: mailDiskSchema).json())
+    // With --emlx, where the newest messages' files are (int-p4r0ks): the
+    // path's shape only, one JSON object, --schema not printed beside it.
+    if mailDiskEmlx {
+        let count = MailEmlxLocate.probeCount(arguments: Array(CommandLine.arguments.dropFirst()))
+        print(MailDiskReader().emlxProbe(count: count).json())
+    } else {
+        print(MailDisk.probe(schema: mailDiskSchema).json())
+    }
     exit(0)
 }
 if probeMail {

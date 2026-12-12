@@ -615,6 +615,43 @@ message's row id in Mail's database, and a name filter matches the first
 mailbox of that name (the default INBOX is a top-level one). `max_scan` and
 `force_live` do not apply to it.
 
+### `mail_message_get` answered from the message's file
+
+`mail_message_get` asks the helper's internal `mail.disk_message_get` first
+(dec-wchc5x, dec-2ked01, dec-5v7xps), the same way as the three tools above.
+`id` is the message's row id in Mail's database (the `id` a disk search
+returns), a decimal string; any other id, or a `mailbox` or `account` that is
+not the message's own, is a fallback (`unsupported`), never another message.
+The helper finds the message's `.emlx` file (the mailbox's folder under
+`~/Library/Mail/V<n>`, then the `Data` subfolders its row id implies, then a
+bounded search), reads it and parses it. The reply is the Apple Events
+`mail.message_get` shape (`message` with `id`, `mailbox`, `subject`, `from`,
+`date`, `read`, `flagged`, `to`, `content`, `date_received`, `attachments`)
+plus `source: "disk"`; `attachments` entries also carry `size` (bytes,
+counted from the encoded part), `content` is the plain-text body (an HTML-only
+message goes through a small tag stripper), and `body_truncated: true` appears
+only when the body was cut at its limit.
+
+Fallback tokens added by this call, on top of the table above: `partial`
+(only a `.partial.emlx` exists: the body is not fully downloaded), `missing`
+(no file, no such message row, or no mailbox folder), `unreadable` (the file
+was refused or took too long), `malformed` (not an `.emlx`, or a path that
+leaves Mail's folder, a link on the way, a device or a file that changed
+while read), `too_large` (over a named limit: message, headers, parts or
+nesting depth) and `truncated` (the declared length is longer than the file,
+or a MIME part is cut short). The limits are constants in the parser
+(`MailEmlx.max*`) and the locator; an attachment of any size is listed with
+its size and never costs its decoded bytes in memory.
+
+`bite-crawl --mail-disk-probe --emlx [--emlx-count N]` (N from 1 to 20,
+default 5; a bad value is ignored) prints one JSON object and exits 0
+whatever happens: `state`, `count`, `elapsed_ms`, `stopped` and `messages`,
+one entry per newest message with `found`, `kind` (`emlx`, `partial`,
+`missing`), `shape` (the path with each folder reduced to a class such as
+`uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed` or
+`search`), `size` (a class such as `<100KB`) and `reason`. No subject,
+address, name, id or real path is ever printed.
+
 ### `index_status` shape
 
 What `bite index status` and the `index_status` tool print: one object,

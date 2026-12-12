@@ -16,7 +16,7 @@ const TOOLS: [&str; 3] = [
     "mail_mailboxes_list",
     "mail_messages_search",
 ];
-const TOKENS: [&str; 8] = [
+const TOKENS: [&str; 14] = [
     "no_access",
     "not_found",
     "unknown_schema",
@@ -25,6 +25,12 @@ const TOKENS: [&str; 8] = [
     "account_names_unavailable",
     "body_filter",
     "unsupported",
+    "partial",
+    "missing",
+    "unreadable",
+    "malformed",
+    "too_large",
+    "truncated",
 ];
 
 struct Mcp {
@@ -68,6 +74,13 @@ impl Mcp {
 
     /// The whole `tools/call` result.
     fn call(&mut self, tool: &str, args: Value) -> Value {
+        let v = self.response(tool, args);
+        assert!(v.get("error").is_none(), "{tool} was an error: {v}");
+        v["result"].clone()
+    }
+
+    /// The whole JSON-RPC response of a `tools/call`.
+    fn response(&mut self, tool: &str, args: Value) -> Value {
         self.next_id += 1;
         let line = json!({
             "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
@@ -77,9 +90,7 @@ impl Mcp {
         self.stdin.flush().unwrap();
         let mut buf = String::new();
         self.reader.read_line(&mut buf).expect("response line");
-        let v: Value = serde_json::from_str(buf.trim()).expect("json response");
-        assert!(v.get("error").is_none(), "{tool} was an error: {v}");
-        v["result"].clone()
+        serde_json::from_str(buf.trim()).expect("json response")
     }
 
     /// The structured content of a call that must not be an error.
@@ -423,4 +434,106 @@ fn an_index_hit_keeps_its_source_and_gains_the_token() {
     let value = &result["structuredContent"];
     assert_eq!(value["source"], json!("index"), "{value}");
     assert_eq!(value["disk_fallback"], json!("no_access"));
+}
+
+// int-p4r0ks#ac1: this pins the fake helper's two fixtures and the MCP/CLI
+// plumbing (source, disk_fallback, size as the only extra key). It cannot
+// catch drift in MailBridge.swift; the real shape is proved in Swift, in
+// MailDiskRPCTests.testMessageGetHasTheAppleEventsShapePlusSizeAndSource.
+#[test]
+fn the_fake_message_get_fixtures_and_the_plumbing_differ_only_by_source_and_size() {
+    let args = json!({ "id": "1", "mailbox": "INBOX", "force_live": true });
+    let mut disk = Mcp::start(&[("BITE_FAKE_MAIL_DISK", "ready")]);
+    let mut live = Mcp::start(&[("BITE_FAKE_MAIL_DISK", "partial")]);
+    let from_disk = disk.ok("mail_message_get", args.clone());
+    assert_eq!(from_disk["source"], json!("disk"));
+    assert!(from_disk.get("disk_fallback").is_none());
+    let from_live = live.ok("mail_message_get", args);
+    assert_eq!(from_live["disk_fallback"], json!("partial"));
+    assert_eq!(from_live["source"], json!("apple_events"));
+    // the one additive key: an attachment's size
+    assert_eq!(from_disk["message"]["attachments"][0]["size"], json!(1234));
+    let mut disk_message = from_disk;
+    disk_message["message"]["attachments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("size");
+    let live_shape = shape(&without(from_live, &["source", "disk_fallback"]));
+    assert_eq!(
+        shape(&without(disk_message, &["source"])),
+        live_shape,
+        "keys and types differ"
+    );
+}
+
+// int-p4r0ks#ac2
+#[test]
+fn every_fallback_token_leaves_message_get_on_apple_events_through_mcp_and_cli() {
+    let home = tempfile::tempdir().unwrap();
+    for token in TOKENS {
+        let mut mcp = Mcp::start(&[("BITE_FAKE_MAIL_DISK", token)]);
+        let result = mcp.call(
+            "mail_message_get",
+            json!({ "id": "1", "mailbox": "INBOX", "force_live": true }),
+        );
+        assert_eq!(result["isError"], json!(false), "{token}: {result}");
+        let value = &result["structuredContent"];
+        assert_eq!(value["disk_fallback"], json!(token));
+        assert_eq!(value["source"], json!("apple_events"), "{token}");
+        assert_eq!(value["message"]["content"], json!("Hello body"), "{token}");
+
+        let env = [("BITE_FAKE_MAIL_DISK", token)];
+        // the live gate defers while no index exists; the token rides on it
+        let deferred = cli(home.path(), &env, &["mail", "get", "1"]);
+        assert_eq!(deferred["disk_fallback"], json!(token), "{token}");
+        assert_eq!(deferred["deferred"], json!(true), "{token}");
+        assert!(deferred.get("source").is_none(), "{token}");
+    }
+}
+
+// int-p4r0ks#ac2
+#[test]
+fn a_helper_that_does_not_know_message_get_on_disk_is_a_helper_error_fallback() {
+    let mut mcp = Mcp::start(&[]);
+    let result = mcp.call("mail_message_get", json!({ "id": "1", "force_live": true }));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(
+        result["structuredContent"]["disk_fallback"],
+        json!("helper_error")
+    );
+}
+
+// int-p4r0ks#ac1
+#[test]
+fn with_the_disk_ready_no_apple_event_is_sent_for_any_of_the_four_reads() {
+    let (_dir, log) = calls_log();
+    let log_path = log.display().to_string();
+    let env = [
+        ("BITE_FAKE_MAIL_DISK", "ready"),
+        ("BITE_FAKE_FAIL_APPLE_EVENTS", "1"),
+        ("BITE_FAKE_CALLS_LOG", log_path.as_str()),
+    ];
+    let mut mcp = Mcp::start(&env);
+    let result = mcp.call("mail_message_get", json!({ "id": "1" }));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(result["structuredContent"]["source"], json!("disk"));
+    assert!(result["structuredContent"].get("disk_fallback").is_none());
+    drop(mcp);
+
+    let home = tempfile::tempdir().unwrap();
+    let value = cli(home.path(), &env, &["mail", "get", "1"]);
+    assert_eq!(value["source"], json!("disk"), "{value}");
+    assert_eq!(value["message"]["attachments"][0]["size"], json!(1234));
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        ["mail.disk_message_get", "mail.disk_message_get"]
+    );
+    // and the stand-in's Apple Events message_get does fail loudly
+    let mut loud = Mcp::start(&[
+        ("BITE_FAKE_MAIL_DISK", "unsupported"),
+        ("BITE_FAKE_FAIL_APPLE_EVENTS", "1"),
+    ]);
+    let result = loud.response("mail_message_get", json!({ "id": "1", "force_live": true }));
+    assert!(result.to_string().contains("apple_events_used"), "{result}");
 }

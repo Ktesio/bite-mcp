@@ -4,7 +4,7 @@ import BiteCrawlCore
 @testable import bite_helper
 
 /// int-gjwx9v: the helper's `mail.disk_accounts`, `mail.disk_mailboxes` and
-/// `mail.disk_messages_search`, called through the dispatcher the way the
+/// `mail.disk_messages_search`, and int-p4r0ks's `mail.disk_message_get`, called through the dispatcher the way the
 /// control plane calls them, over fixture databases in a temporary HOME.
 final class MailDiskRPCTests: XCTestCase {
     private var home: URL!
@@ -277,7 +277,10 @@ final class MailDiskRPCTests: XCTestCase {
         let end = try XCTUnwrap(bridge.range(of: "enum MailBridge {"))
         let rpc = String(bridge[start.lowerBound..<end.lowerBound])
         let reader = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailDiskRead.swift"), encoding: .utf8)
-        for (name, whole) in [("MailDiskRPC", rpc), ("MailDiskRead", reader)] {
+        let emlx = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailEmlx.swift"), encoding: .utf8)
+        let locate = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailEmlxLocate.swift"), encoding: .utf8)
+        for (name, whole) in [("MailDiskRPC", rpc), ("MailDiskRead", reader), ("MailEmlx", emlx),
+                              ("MailEmlxLocate", locate)] {
             // comments may name what the code must not use
             let text = whole.split(separator: "\n", omittingEmptySubsequences: false)
                 .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
@@ -305,5 +308,173 @@ final class MailDiskRPCTests: XCTestCase {
         XCTAssertEqual((page["messages"] as? [Any])?.count, MailDiskReader.maxLimit)
         XCTAssertEqual(page["truncated"] as? Bool, true)
         XCTAssertNil(page["count"])
+    }
+
+    // ── int-p4r0ks: mail.disk_message_get ──
+
+    private static let store = "C0FFEE00-1111-4222-8333-444455556666"
+
+    /// Where Mail keeps row `rowid` of account A's INBOX (fewer than 1000: no digit folders).
+    private func messageDir(_ box: String = "INBOX.mbox") -> URL {
+        home.appendingPathComponent("Library/Mail/V10/\(MailDiskFixture.uuidA)/\(box)/\(Self.store)/Data/Messages",
+                                    isDirectory: true)
+    }
+
+    private static let message = [
+        "Subject: Quarterly Report", "From: Alice Smith <alice@example.com>", "To: bob@example.com, carol@example.com",
+        "Date: Tue, 14 Nov 2023 22:15:00 +0000", "Received: from mx by me; Tue, 14 Nov 2023 22:15:01 +0000",
+        "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=\"b1\"", "", "--b1",
+        "Content-Type: text/plain; charset=utf-8", "", "Numbers inside.", "--b1",
+        "Content-Type: application/pdf; name=\"q.pdf\"", "Content-Disposition: attachment; filename=\"q.pdf\"",
+        "Content-Transfer-Encoding: base64", "", "aGVsbG8=", "--b1--", "",
+    ].joined(separator: "\r\n")
+
+    private static func emlx(_ message: String = message) -> Data {
+        let plist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n"
+        return Data("\(message.utf8.count)\n\(message)\(plist)".utf8)
+    }
+
+    @discardableResult
+    private func put(_ name: String, _ data: Data = emlx(), box: String = "INBOX.mbox") throws -> URL {
+        let dir = messageDir(box)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    private func get(_ params: [String: Any]) -> [String: Any] { call("mail.disk_message_get", params) }
+
+    // int-p4r0ks#ac1: the real-shape proof. tests/mail_disk_tools.rs only pins the fake
+    // helper's fixtures and the Rust plumbing; drift in MailBridge.swift is caught here.
+    func testMessageGetHasTheAppleEventsShapePlusSizeAndSource() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        try put("1.emlx")
+        let reply = get(["id": "1"])
+        XCTAssertEqual(Set(reply.keys), ["message", "source"])
+        XCTAssertEqual(reply["source"] as? String, "disk")
+        let m = try XCTUnwrap(reply["message"] as? [String: Any])
+        assertShape(m, required: ["id": "String", "mailbox": "String", "subject": "String", "from": "String",
+                                  "date": "String", "read": "Bool", "flagged": "Bool", "content": "String"],
+                    optional: ["to": "[String]", "date_received": "String", "attachments": "[Any]",
+                               "body_truncated": "Bool"])
+        XCTAssertEqual(m["id"] as? String, "1")
+        XCTAssertEqual(m["mailbox"] as? String, "INBOX")
+        XCTAssertEqual(m["subject"] as? String, "Quarterly Report")
+        XCTAssertEqual(m["from"] as? String, "Alice Smith <alice@example.com>")
+        XCTAssertEqual(m["to"] as? [String], ["bob@example.com", "carol@example.com"])
+        XCTAssertEqual(m["content"] as? String, "Numbers inside.")
+        XCTAssertEqual(m["read"] as? Bool, false)
+        XCTAssertEqual(m["date"] as? String, D.format(Date(timeIntervalSince1970: TimeInterval(MailDiskFixture.t0 + 100))))
+        XCTAssertNil(m["body_truncated"], "only added when true")
+        let atts = try XCTUnwrap(m["attachments"] as? [[String: Any]])
+        XCTAssertEqual(atts.count, 1)
+        assertShape(atts[0], required: ["name": "String", "index": "Int", "size": "Int"])
+        XCTAssertEqual(atts[0]["name"] as? String, "q.pdf")
+        XCTAssertEqual(atts[0]["index"] as? Int, 0)
+        XCTAssertEqual(atts[0]["size"] as? Int, 5)
+        // the same file with mailbox and account given and matching
+        let again = get(["id": "1", "mailbox": "inbox", "account": "Work"])
+        XCTAssertEqual(again["source"] as? String, "disk")
+        XCTAssertEqual(appleEventUses, 0)
+    }
+
+    // int-p4r0ks#ac1
+    func testAMessageWithNoRecipientsOrAttachmentsLeavesThoseKeysOut() throws {
+        try MailDiskFixture.makeFixture(home)
+        try put("1.emlx", Self.emlx("Subject: Plain\r\nFrom: a@example.com\r\n\r\nhi\r\n"))
+        let m = try XCTUnwrap(get(["id": "1"])["message"] as? [String: Any])
+        XCTAssertNil(m["to"])
+        XCTAssertNil(m["attachments"])
+        XCTAssertEqual(m["date"] as? String, "", "no Date header: empty, as the key stays present")
+        XCTAssertEqual(m["content"] as? String, "hi")
+    }
+
+    // int-p4r0ks#ac2
+    func testEveryFileFailureIsAFallbackReplyNeverAThrow() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        // not downloaded: no file at all, and a message the database does not have
+        expectFallback("missing", [get(["id": "1"]), get(["id": "987654"])])
+        // partial
+        let partial = try put("1.partial.emlx")
+        expectFallback("partial", [get(["id": "1"])])
+        try FileManager.default.removeItem(at: partial)
+        // unreadable
+        let file = try put("1.emlx")
+        XCTAssertEqual(chmod(file.path, 0), 0)
+        expectFallback("unreadable", [get(["id": "1"])])
+        XCTAssertEqual(chmod(file.path, 0o600), 0)
+        // malformed: a hostile file the parser refuses
+        try Data("not a length line\nSubject: x\n".utf8).write(to: file)
+        expectFallback("malformed", [get(["id": "1"])])
+        // truncated: a declared length past the end
+        try Data("99999\nSubject: x\n\nbody".utf8).write(to: file)
+        expectFallback("truncated", [get(["id": "1"])])
+        // too large: never read
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(MailEmlxLocate.maxFileBytes + 1))
+        try handle.close()
+        expectFallback("too_large", [get(["id": "1"])])
+        XCTAssertEqual(appleEventUses, 0)
+    }
+
+    // int-p4r0ks#ac2
+    func testAnIdThatIsNotARowIdOrAMismatchedMailboxIsUnsupported() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        try put("1.emlx")
+        for id in ["abc", "", "1x", "-1", "+1", " 1", "1.0", "99999999999999999999"] {
+            expectFallback("unsupported", [get(["id": id])])
+        }
+        for bad: [String: Any] in [[:], ["id": 1], ["id": "1", "mailbox": 5], ["id": "1", "account": ["Work"]]] {
+            expectFallback("unsupported", [get(bad)])
+        }
+        // the row is in INBOX of Work: another mailbox or account is never answered with it
+        expectFallback("unsupported", [get(["id": "1", "mailbox": "Archive"]),
+                                       get(["id": "1", "account": "Nowhere"]),
+                                       get(["id": "1", "account": "Personal"]),
+                                       get(["id": "1", "account": "Personal", "mailbox": "INBOX"])])
+        XCTAssertEqual(get(["id": "1", "mailbox": "INBOX", "account": "Work"])["source"] as? String, "disk")
+    }
+
+    // int-p4r0ks#ac2
+    func testNoDatabaseAndNoAccountNamesAreTheReadersTokens() throws {
+        expectFallback("not_found", [get(["id": "1"])])
+        try MailDiskFixture.makeFixture(home)
+        try put("1.emlx")
+        expectFallback("account_names_unavailable", [get(["id": "1", "account": "Work"])])
+        XCTAssertEqual(get(["id": "1"])["source"] as? String, "disk", "no account given: no names needed")
+    }
+
+    // int-p4r0ks#ac1: what the parser lists, in order, for an inline image, a nested
+    // multipart/alternative and a text/plain attachment. `index` is this order; whether it
+    // equals Apple Events' `mailAttachments` order is unverified on a real Mac.
+    func testAttachmentIndexIsTheParsersOrderForInlineNestedAndTextAttachments() throws {
+        try MailDiskFixture.makeFixture(home)
+        let message = [
+            "Subject: Mixed", "From: a@example.com", "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed; boundary=\"m\"", "", "--m",
+            "Content-Type: multipart/related; boundary=\"r\"", "", "--r",
+            "Content-Type: multipart/alternative; boundary=\"a\"", "", "--a",
+            "Content-Type: text/plain; charset=utf-8", "", "plain body", "--a",
+            "Content-Type: text/html; charset=utf-8", "", "<p>html body</p>", "--a--", "--r",
+            "Content-Type: image/png; name=\"logo.png\"", "Content-ID: <logo>",
+            "Content-Disposition: inline; filename=\"logo.png\"", "Content-Transfer-Encoding: base64", "",
+            "aGVsbG8=", "--r--", "--m",
+            "Content-Type: text/plain; name=\"notes.txt\"", "Content-Disposition: attachment; filename=\"notes.txt\"",
+            "", "attached text", "--m",
+            "Content-Type: application/pdf; name=\"q.pdf\"", "Content-Disposition: attachment; filename=\"q.pdf\"",
+            "Content-Transfer-Encoding: base64", "", "aGVsbG8gd29ybGQ=", "--m--", "",
+        ].joined(separator: "\r\n")
+        try put("1.emlx", Self.emlx(message))
+        let m = try XCTUnwrap(get(["id": "1"])["message"] as? [String: Any])
+        XCTAssertEqual(m["content"] as? String, "plain body")
+        let atts = try XCTUnwrap(m["attachments"] as? [[String: Any]])
+        XCTAssertEqual(atts.map { $0["name"] as? String }, ["logo.png", "notes.txt", "q.pdf"])
+        XCTAssertEqual(atts.map { $0["index"] as? Int }, [0, 1, 2])
+        XCTAssertEqual(atts.map { $0["size"] as? Int }, [5, 13, 11])
     }
 }

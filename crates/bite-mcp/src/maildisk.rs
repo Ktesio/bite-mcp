@@ -1,6 +1,6 @@
-//! Mail's metadata reads ask the helper's disk methods first (int-gjwx9v):
-//! `mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` are
-//! answered from Mail's own database when the helper can, and otherwise the
+//! Mail's reads ask the helper's disk methods first (int-gjwx9v, int-p4r0ks):
+//! `mail_accounts`, `mail_mailboxes_list`, `mail_messages_search` and
+//! `mail_message_get` are answered from Mail's own database when the helper can, and otherwise the
 //! call continues on the existing path (index, live gate, Apple Events) with
 //! `disk_fallback` naming why. One module, so the MCP server and the CLI
 //! behave the same.
@@ -27,7 +27,7 @@ pub fn disk_timeout() -> Duration {
 
 /// The reasons the helper's disk methods give for not answering, a closed
 /// set: anything else is not a reason this build knows.
-pub const FALLBACK_TOKENS: [&str; 8] = [
+pub const FALLBACK_TOKENS: [&str; 14] = [
     "no_access",
     "not_found",
     "unknown_schema",
@@ -36,6 +36,13 @@ pub const FALLBACK_TOKENS: [&str; 8] = [
     "account_names_unavailable",
     "body_filter",
     "unsupported",
+    // int-p4r0ks: a message's file (the locator's and the parser's tokens)
+    "partial",
+    "missing",
+    "unreadable",
+    "malformed",
+    "too_large",
+    "truncated",
 ];
 
 /// The token for a bridge error, a timeout or a reply of no known shape.
@@ -56,6 +63,7 @@ pub fn method_for(tool: &str) -> Option<&'static str> {
         "mail_accounts" => Some("mail.disk_accounts"),
         "mail_mailboxes_list" => Some("mail.disk_mailboxes"),
         "mail_messages_search" => Some("mail.disk_messages_search"),
+        "mail_message_get" => Some("mail.disk_message_get"),
         _ => None,
     }
 }
@@ -90,9 +98,9 @@ pub fn classify(reply: Value) -> Outcome {
 }
 
 /// The final reply of a tool that fell back: `disk_fallback` is added to a
-/// JSON object (other values are returned as they are). `mail_accounts` and
-/// `mail_mailboxes_list` answered by Apple Events get `source:
-/// "apple_events"`; a reply with a `source` of its own keeps it, a deferred
+/// JSON object (other values are returned as they are). `mail_accounts`,
+/// `mail_mailboxes_list` and `mail_message_get` answered by Apple Events get
+/// `source: "apple_events"`; a reply with a `source` of its own keeps it, a deferred
 /// reply (nothing answered yet) gets none, and an error (`is_error`) keeps
 /// its payload as it is apart from `disk_fallback`.
 pub fn annotate(tool: &str, mut value: Value, token: &str, is_error: bool) -> Value {
@@ -100,7 +108,10 @@ pub fn annotate(tool: &str, mut value: Value, token: &str, is_error: bool) -> Va
         return value;
     };
     object.insert("disk_fallback".into(), json!(token));
-    let plain_list = matches!(tool, "mail_accounts" | "mail_mailboxes_list");
+    let plain_list = matches!(
+        tool,
+        "mail_accounts" | "mail_mailboxes_list" | "mail_message_get"
+    );
     if plain_list && !is_error && !object.contains_key("source") && !object.contains_key("deferred")
     {
         object.insert("source".into(), json!("apple_events"));
@@ -173,6 +184,79 @@ pub fn ask_handle(
 mod tests {
     use super::*;
 
+    /// Every fallback token the Swift sources can emit: the cases of the
+    /// three error enums (their raw value, else the case name) and the
+    /// literals handed to `fallback(...)` in MailBridge.swift.
+    fn swift_tokens() -> std::collections::BTreeSet<String> {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("swift/Sources");
+        let read = |rel: &str| std::fs::read_to_string(base.join(rel)).expect(rel);
+        let mut out = std::collections::BTreeSet::new();
+        for (file, name) in [
+            ("BiteCrawlCore/MailDiskRead.swift", "MailDiskReadError"),
+            ("BiteCrawlCore/MailEmlx.swift", "MailEmlxError"),
+            ("BiteCrawlCore/MailEmlxLocate.swift", "MailEmlxReadError"),
+        ] {
+            let text = read(file);
+            let head = format!("enum {name}");
+            let start = text
+                .find(&head)
+                .unwrap_or_else(|| panic!("{head} in {file}"));
+            let mut cases = 0;
+            for line in text[start..].lines().skip(1) {
+                if line.starts_with('}') {
+                    break;
+                }
+                let Some(rest) = line.trim().strip_prefix("case ") else {
+                    continue;
+                };
+                let rest = rest.split("//").next().unwrap().trim();
+                let token = match rest.split_once('=') {
+                    Some((_, raw)) => raw.trim().trim_matches('"').to_string(),
+                    None => rest.to_string(),
+                };
+                out.insert(token);
+                cases += 1;
+            }
+            assert!(cases > 0, "no cases found in {name}");
+        }
+        for line in read("BiteHelper/MailBridge.swift").lines() {
+            let line = line.trim();
+            if line.starts_with("//") || line.starts_with("///") {
+                continue;
+            }
+            if line.contains("func fallback(") {
+                continue;
+            }
+            let Some(at) = line.find("fallback(") else {
+                continue;
+            };
+            let code = line[at..].split("//").next().unwrap();
+            let pieces: Vec<&str> = code.split('"').collect();
+            for i in (1..pieces.len()).step_by(2) {
+                // a literal that is a subscript key (`params["body"]`) is no token
+                if !pieces[i - 1].ends_with('[') {
+                    out.insert(pieces[i].to_string());
+                }
+            }
+        }
+        out
+    }
+
+    // int-p4r0ks#ac2: a token added on one side only fails here.
+    #[test]
+    fn the_swift_tokens_and_the_closed_set_are_the_same() {
+        let swift = swift_tokens();
+        let rust: std::collections::BTreeSet<String> =
+            FALLBACK_TOKENS.iter().map(|t| t.to_string()).collect();
+        assert!(!rust.contains(HELPER_ERROR), "helper_error is Rust-only");
+        let unknown_to_rust: Vec<_> = swift.difference(&rust).collect();
+        let unused_by_swift: Vec<_> = rust.difference(&swift).collect();
+        assert!(
+            unknown_to_rust.is_empty() && unused_by_swift.is_empty(),
+            "Swift emits {unknown_to_rust:?} that FALLBACK_TOKENS lacks; FALLBACK_TOKENS has {unused_by_swift:?} no Swift code emits"
+        );
+    }
+
     #[test]
     fn methods_map_one_to_one() {
         assert_eq!(method_for("mail_accounts"), Some("mail.disk_accounts"));
@@ -184,12 +268,16 @@ mod tests {
             method_for("mail_messages_search"),
             Some("mail.disk_messages_search")
         );
-        assert_eq!(method_for("mail_message_get"), None);
+        assert_eq!(
+            method_for("mail_message_get"),
+            Some("mail.disk_message_get")
+        );
         assert_eq!(method_for("mail_send"), None);
         for tool in [
             "mail_accounts",
             "mail_mailboxes_list",
             "mail_messages_search",
+            "mail_message_get",
         ] {
             assert!(bite_core::registry::INTERNAL_METHODS.contains(&method_for(tool).unwrap()));
         }
@@ -248,7 +336,7 @@ mod tests {
             ask("mail_accounts", &json!({}), &failing),
             Some(Outcome::Fallback(HELPER_ERROR.into()))
         );
-        assert_eq!(ask("mail_message_get", &json!({}), &failing), None);
+        assert_eq!(ask("mail_send", &json!({}), &failing), None);
         let echo =
             |method: &str, params: Value| Ok(json!({"source": "disk", "m": method, "p": params}));
         match ask("mail_messages_search", &json!({"limit": 3}), &echo) {
@@ -277,6 +365,9 @@ mod tests {
         assert_eq!(v["source"], "index");
         let v = annotate("mail_accounts", json!({"source": "live"}), "x", false);
         assert_eq!(v["source"], "live");
+        let v = annotate("mail_message_get", json!({"message": {}}), "partial", false);
+        assert_eq!(v["source"], "apple_events");
+        assert_eq!(v["disk_fallback"], "partial");
         // the search never gains a source it had not
         let v = annotate("mail_messages_search", json!({"messages": []}), "x", false);
         assert!(v.get("source").is_none());

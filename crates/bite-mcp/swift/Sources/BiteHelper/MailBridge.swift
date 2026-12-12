@@ -26,8 +26,8 @@ enum MailDiskHook {
     }
 }
 
-/// `mail.disk_accounts`, `mail.disk_mailboxes` and `mail.disk_messages_search`
-/// (int-gjwx9v): the Apple Events handlers' JSON from Mail's own database,
+/// `mail.disk_accounts`, `mail.disk_mailboxes`, `mail.disk_messages_search`
+/// (int-gjwx9v) and `mail.disk_message_get` (int-p4r0ks): the Apple Events handlers' JSON from Mail's own database,
 /// plus `"source": "disk"`; or `{"fallback": "<reason>"}`, an ordinary
 /// answer and never an error, when the disk cannot answer. Nothing here
 /// touches `mailApp()`, ScriptingBridge or an AppleScript, so Mail is never
@@ -102,6 +102,53 @@ enum MailDiskRPC {
             if let count = found.count { out["count"] = count }
             return out
         } catch { return fallback(reason(error)) }
+    }
+}
+
+extension MailDiskRPC {
+    /// The tokens of a failed read of a message's file: the locator's, the
+    /// parser's or the database reader's, never a path.
+    static func messageReason(_ error: Error) -> String {
+        if let e = error as? MailEmlxReadError { return e.token }
+        if let e = error as? MailEmlxError { return e.token }
+        return reason(error)
+    }
+
+    /// `mail.disk_message_get`: the Apple Events `mail.message_get` shape from
+    /// the message's `.emlx` file, plus `size` on each attachment and
+    /// `"source": "disk"`. `id` is the message row id; `mailbox` and
+    /// `account`, when given, must name the row's own, else `unsupported`
+    /// (another mailbox's message is never returned for them).
+    static func messageGet(_ params: [String: Any]) -> [String: Any] {
+        guard let id = params["id"] as? String, !id.isEmpty,
+              id.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let rowid = Int64(id),
+              mistyped(params, strings: ["mailbox", "account"], bools: [], ints: []) == false
+        else { return fallback("unsupported") }
+        let reader = MailDiskHook.reader()
+        do {
+            let file = try reader.emlx(rowid: rowid)
+            if let mailbox = J.optStr(params, "mailbox"),
+               mailbox.caseInsensitiveCompare(file.mailbox) != .orderedSame { return fallback("unsupported") }
+            if let account = J.optStr(params, "account") {
+                guard let name = try reader.accountName(id: file.accountID),
+                      name.caseInsensitiveCompare(account) == .orderedSame else { return fallback("unsupported") }
+            }
+            let parsed = try MailEmlx.parse(file.data)
+            var d: [String: Any] = [
+                "id": id, "mailbox": file.mailbox, "subject": parsed.subject, "from": parsed.from,
+                "date": D.format(parsed.date) ?? "", "read": file.read, "flagged": file.flagged,
+                "content": parsed.body,
+            ]
+            if !parsed.to.isEmpty { d["to"] = parsed.to }
+            if let received = parsed.dateReceived ?? file.dateReceived { d["date_received"] = D.format(received) ?? "" }
+            if parsed.bodyTruncated { d["body_truncated"] = true }
+            if !parsed.attachments.isEmpty {
+                d["attachments"] = parsed.attachments.map {
+                    ["name": $0.name, "index": $0.index, "size": $0.size] as [String: Any]
+                }
+            }
+            return ["message": d, "source": "disk"]
+        } catch { return fallback(messageReason(error)) }
     }
 }
 
@@ -278,6 +325,7 @@ enum MailBridge {
         d.register("mail.disk_accounts") { MailDiskRPC.accounts($0.params) }
         d.register("mail.disk_mailboxes") { MailDiskRPC.mailboxes($0.params) }
         d.register("mail.disk_messages_search") { MailDiskRPC.search($0.params) }
+        d.register("mail.disk_message_get") { MailDiskRPC.messageGet($0.params) }
 
         d.register("mail.accounts") { req in
             try withWatchdog(30) {
