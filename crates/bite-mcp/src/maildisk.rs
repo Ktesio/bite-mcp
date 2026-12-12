@@ -137,10 +137,15 @@ pub fn annotate(tool: &str, mut value: Value, token: &str, is_error: bool) -> Va
     value
 }
 
-/// The message of an error from the existing path after a fallback: it ends
-/// with why the disk was skipped, or the reason would be lost with the reply.
+/// The message of an error from the existing path after a fallback: it says
+/// why the disk was skipped, or the reason would be lost with the reply. A
+/// rendered message keeps its `fix` last and untouched: that text is relayed
+/// to the person as it is.
 pub fn error_message(message: &str, token: &str) -> String {
-    format!("{message}; disk_fallback: {token}")
+    match message.split_once(" — fix: ") {
+        Some((head, fix)) => format!("{head}; disk_fallback: {token} — fix: {fix}"),
+        None => format!("{message}; disk_fallback: {token}"),
+    }
 }
 
 /// Annotate the structured content and the text of an MCP tool result.
@@ -427,6 +432,18 @@ mod tests {
         assert_eq!(
             annotate("mail_accounts", Value::Null, "x", false),
             Value::Null
+        );
+    }
+
+    #[test]
+    fn the_reason_goes_before_the_fix_of_a_rendered_error() {
+        assert_eq!(
+            error_message("Mail did not answer", "partial"),
+            "Mail did not answer; disk_fallback: partial"
+        );
+        assert_eq!(
+            error_message("refused (denied) — fix: allow it", "no_access"),
+            "refused (denied); disk_fallback: no_access — fix: allow it"
         );
     }
 

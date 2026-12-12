@@ -615,7 +615,8 @@ gains `disk_fallback` (the token). Its `source` stays what that path says
 `mail_message_get` answered by Apple Events say `source: "apple_events"`
 (not when deferred or an error). The tokens name no path, account or
 address. When that path ends in an error, the error's code stays and its
-message gains `; disk_fallback: <token>`. The disk reader returns the newest-first page and, unless
+message gains `; disk_fallback: <token>`, before the `fix` where one is
+shown. The disk reader returns the newest-first page and, unless
 `skip_count`, an exact `count`; its `scanned` is the rows returned, `order`
 is `newest_first`, an id is the message's row id in Mail's database, and a
 name filter matches the first mailbox of that name (the default INBOX is a

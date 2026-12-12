@@ -83,8 +83,8 @@ it can ship.
 ### Fixed
 
 - When a disk read of Mail falls back to Apple Events and that then fails,
-  the error message now ends with `; disk_fallback: <token>`, so you can see
-  why the disk was skipped and not only that Mail did not answer.
+  the error now also says `disk_fallback: <token>`, so you can see why the
+  disk was skipped and not only that Mail did not answer.
 - A fresh indexer's first crawl is no longer held back by a failure count an
   older bite left behind: upgrading from 0.3.0 kept `failures: 34` in the
   crawl state, so the new daemon reported `backoff` and would have waited up
