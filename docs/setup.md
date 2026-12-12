@@ -216,6 +216,18 @@ The first real call per app family raises macOS's own prompt once:
   `bite daemon status` names under `program` (the crawl worker runs under
   it) in System Settings > Privacy & Security > Full Disk Access; `bite doctor --fix` opens that pane and
   `bite index status` says `full_disk_access` until it is added.
+- **Fast Mail reads (optional)** — the same **Full Disk Access** grant
+  also lets bite read Mail's own database and message files instead of
+  asking Mail: the indexer's Mail pass takes seconds (bodies included, Mail
+  closed), and `mail_accounts`, `mail_mailboxes_list`, `mail_messages_search`
+  and `mail_message_get` answer in milliseconds. Two programs read Mail's
+  files, so two grants matter: the `bite` that `bite daemon status` names
+  (the indexer), and the agent app that runs `bite mcp` (Claude, a terminal,
+  an editor) for tool calls. Nothing breaks without them: every call falls
+  back to Apple Events and its reply says why (`disk_fallback`), and
+  `bite index status` shows `coverage.mail.source`. `bite doctor` has a
+  `mail disk reads` line (`mail_disk`: `ready`, `no_access`, `not_found` or
+  `unknown_schema`); `BITE_MAIL_DISK=0` turns the disk path off.
 
 Approve the first four from a real terminal when they appear (prompts
 raised from deep inside an agent session can be awkward to attribute —
