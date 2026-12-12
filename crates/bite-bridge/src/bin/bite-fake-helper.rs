@@ -49,6 +49,18 @@
 //!   failures as they were, and exit 0
 //! - `fail`             report `failed` with the failure count raised, stage nothing
 //! - `crash`            exit non-zero after `running`, with no terminal state
+//! - `disk-done`        a finished disk pass (dec-nnrtcj): stage three mail
+//!   records with bodies (ids 101-103, account `main`; `zephyrquill` only in
+//!   101's body, `larkspur` only in 102's title), report `done` with the
+//!   watermark at the pass's start, `mail_source: disk`, no
+//!   `mail_source_reason` and no backfill key, every mirror synced
+//! - `disk-removal`     as `disk-done`, staging only the removal record of
+//!   102 (`{app, account, id, removed: true}`, dec-0zw4ws)
+//! - `fallback:<reason>` as `done`, with `mail_source: apple_events` and
+//!   `mail_source_reason: <reason>`
+//!
+//! Every write also carries `mail_source` and `mail_source_reason` unless
+//! the mode sets them, as a bulk job copies them.
 //!
 //! Every mode's first write also records `mail_disk`, as the worker's probe
 //! at the start of a pass does: the state a file `fake-mail-disk` in the
@@ -529,13 +541,15 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
         })
     }
     /// The keys every write carries from the file unless it moves them.
-    const CARRIED: [&str; 6] = [
+    const CARRIED: [&str; 8] = [
         "mail_completed_at",
         "backfill_edge_ms",
         "backfill_complete",
         "mirrors",
         "mail_disk",
         "mail_disk_at_ms",
+        "mail_source",
+        "mail_source_reason",
     ];
 
     /// The crawl state the file holds, as an object (empty when there is
@@ -741,6 +755,65 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     }
 
     let ms = now_ms();
+    // The disk pass (dec-nnrtcj): `disk-done` stages three messages read
+    // from disk, ROWIDs 101-103, with bodies (101's body holds a word no
+    // title has, `zephyrquill`; 102's title one no body has, `larkspur`);
+    // `disk-removal` stages only the removal of 102 (dec-0zw4ws), as a
+    // pass resumed from its snapshot does after a message left Mail. Both
+    // end `done` as a finished disk pass does: the watermark at the pass's
+    // start, `mail_source: disk`, no reason and no backfill key.
+    if mode == "disk-done" || mode == "disk-removal" {
+        let lines: Vec<Value> = if mode == "disk-done" {
+            [
+                (
+                    "101",
+                    "Disk mail one",
+                    "The zephyrquill sits in this body only.",
+                ),
+                ("102", "Larkspur agenda", "Items for the meeting."),
+                ("103", "Disk mail three", "A third body."),
+            ]
+            .iter()
+            .map(|(id, title, body)| {
+                serde_json::json!({
+                    "app": "mail", "id": id, "account": "main", "container": "INBOX",
+                    "title": title, "content": body, "participants": "a@example.com",
+                    "start_ms": ms as i64, "updated_ms": ms as i64,
+                    "read": false, "flagged": false,
+                })
+            })
+            .collect()
+        } else {
+            vec![
+                serde_json::json!({ "app": "mail", "account": "main", "id": "102", "removed": true }),
+            ]
+        };
+        let batch: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        write_private(
+            &staging.join(format!("fake-{pid}-0.jsonl")),
+            batch.as_bytes(),
+        );
+        write_state(
+            &data,
+            &job,
+            "done",
+            lines.len() as u64,
+            serde_json::json!({
+                "failures": 0,
+                "mail_completed_at": start_ms,
+                "mail_source": "disk",
+                "mail_source_reason": null,
+                "backfill_edge_ms": null,
+                "backfill_complete": null,
+                "mirrors": synced_mirrors(&job, start_ms),
+            }),
+        );
+        exit(0);
+    }
+    // `fallback:<reason>`: the disk could not be used, so the pass ran over
+    // Apple Events (the three records below, the backfill at the horizon)
+    // and says why in `mail_source_reason`.
+    let fallback = mode.strip_prefix("fallback:");
     let mut batch = String::new();
     for i in 1..=3u32 {
         batch.push_str(
@@ -768,18 +841,17 @@ fn fake_crawl(mode: &str, data: PathBuf) -> ! {
     } else {
         (start_ms.saturating_sub(HORIZON_MS), true)
     };
-    write_state(
-        &data,
-        &job,
-        "done",
-        3,
-        serde_json::json!({
-            "failures": 0,
-            "mail_completed_at": start_ms,
-            "backfill_edge_ms": edge_ms,
-            "backfill_complete": complete,
-            "mirrors": synced_mirrors(&job, start_ms),
-        }),
-    );
+    let mut done = serde_json::json!({
+        "failures": 0,
+        "mail_completed_at": start_ms,
+        "backfill_edge_ms": edge_ms,
+        "backfill_complete": complete,
+        "mirrors": synced_mirrors(&job, start_ms),
+    });
+    if let Some(reason) = fallback {
+        done["mail_source"] = Value::from("apple_events");
+        done["mail_source_reason"] = Value::from(reason);
+    }
+    write_state(&data, &job, "done", 3, done);
     exit(0);
 }

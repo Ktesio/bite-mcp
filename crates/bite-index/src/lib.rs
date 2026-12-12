@@ -122,15 +122,27 @@ const FLUSH_ROWS: usize = 512;
 /// of the file's keys is used, so a poison batch can never stand as the
 /// newest occurrence of a key — quarantining it must not take the good row
 /// of an earlier batch along with it.
-fn key_pass(file: &Path) -> Result<(Vec<DedupKey>, Vec<usize>), store::IndexError> {
+fn key_pass(file: &Path) -> Result<KeyPass, store::IndexError> {
     let parsed = store::parse_jsonl(file)?;
-    let lines = parsed.bad_lines.iter().map(|bad| bad.line).collect();
+    let bad_lines = parsed.bad_lines.iter().map(|bad| bad.line).collect();
     let keys = parsed
         .records
         .into_iter()
         .map(|r| (r.app, r.account.unwrap_or_default(), r.id))
         .collect();
-    Ok((keys, lines))
+    Ok(KeyPass {
+        keys,
+        removed: parsed.removed,
+        bad_lines,
+    })
+}
+
+/// What the key pass keeps of one staged file: each record's key, beside it
+/// whether that line is a removal, and the malformed line numbers.
+struct KeyPass {
+    keys: Vec<DedupKey>,
+    removed: Vec<bool>,
+    bad_lines: Vec<usize>,
 }
 
 /// One stderr note per partially malformed batch: the file and the line
@@ -231,11 +243,20 @@ fn quarantine_batch(file: &Path, quarantine: &Path) -> bool {
 /// purge-scope and quarantine outcomes are exactly those of the former
 /// parse-everything-then-write shape — which held every parsed record of
 /// the whole crawl in memory before the first write.
+///
+/// A line with `"removed": true` (dec-0zw4ws) is a removal: it takes part
+/// in the keep-last like any record, and when it is the surviving
+/// occurrence of its key the row with that `(app, account, id)` is deleted
+/// after this call's upserts are written (the sixth number: rows that
+/// went). So a later re-add of the key wins over a removal and a later
+/// removal wins over an upsert. A removal deletes inside a purge scope too,
+/// and a re-add a purge scope drops leaves an earlier removal of its key in
+/// force. Any app's removal is honoured: the key is the same for all.
 pub fn ingest_staged(
     index: &EntityIndex,
     staging: &Path,
     purge_scopes: &[PurgeScope],
-) -> Result<(usize, usize, usize, usize, usize), store::IndexError> {
+) -> Result<(usize, usize, usize, usize, usize, usize), store::IndexError> {
     let mut files: Vec<_> = std::fs::read_dir(staging)
         .map(|it| {
             it.filter_map(|e| e.ok())
@@ -252,13 +273,20 @@ pub fn ingest_staged(
     let quarantine = staging.join("quarantine");
     let mut readable: Vec<std::path::PathBuf> = Vec::new();
     let mut all_keys: Vec<DedupKey> = Vec::new();
+    // Keys with a removal anywhere in this call: a removal superseded by a
+    // re-add that a purge scope then drops still holds (see below).
+    let mut removed_keys: std::collections::HashSet<DedupKey> = std::collections::HashSet::new();
     let mut quarantined = 0usize;
     let mut skipped_malformed = 0usize;
     // a single poison batch must not wedge the whole pipeline forever:
     // quarantine unreadable files and keep ingesting the rest
     for file in files {
         match key_pass(&file) {
-            Ok((keys, bad_lines)) => {
+            Ok(KeyPass {
+                keys,
+                removed,
+                bad_lines,
+            }) => {
                 if keys.is_empty() && !bad_lines.is_empty() {
                     // nothing in this batch is ingestable: keep the file
                     // for inspection, exactly like an unreadable one
@@ -275,6 +303,12 @@ pub fn ingest_staged(
                     skipped_malformed += bad_lines.len();
                     note_malformed(&file, &bad_lines);
                 }
+                removed_keys.extend(
+                    keys.iter()
+                        .zip(&removed)
+                        .filter(|(_, removed)| **removed)
+                        .map(|(key, _)| key.clone()),
+                );
                 all_keys.extend(keys);
                 readable.push(file);
             }
@@ -304,10 +338,14 @@ pub fn ingest_staged(
     let mut skipped_purged = 0usize;
     let mut rows = 0usize;
     let mut buffered: Vec<Record> = Vec::with_capacity(FLUSH_ROWS);
+    // The keys whose surviving occurrence is a removal (dec-0zw4ws), held
+    // (keys only) until every upsert of this call is written.
+    let mut removals: Vec<DedupKey> = Vec::new();
     // running occurrence position — the same numbering the key pass saw
     let mut pos = 0usize;
     for file in &readable {
-        for mut r in store::parse_jsonl(file)?.records {
+        let parsed = store::parse_jsonl(file)?;
+        for (mut r, removed) in parsed.records.into_iter().zip(parsed.removed) {
             // Only the surviving occurrence of a key is written. The account
             // is normalized before the merge: Mail message ids are
             // ACCOUNT-scoped integers, and NULL values in a merge-insert
@@ -317,11 +355,21 @@ pub fn ingest_staged(
                 if r.account.is_none() {
                     r.account = Some(String::new());
                 }
-                if purge_scopes
+                if removed {
+                    // A removal deletes whatever the scope: it cannot bring
+                    // a purged row back.
+                    removals.push((r.app, r.account.unwrap_or_default(), r.id));
+                } else if purge_scopes
                     .iter()
                     .any(|s| s.matches(&r.app, r.container.as_deref()))
                 {
                     skipped_purged += 1;
+                    // The re-add is not written, so an earlier removal of
+                    // the same key in this call still stands.
+                    let key = (r.app, r.account.unwrap_or_default(), r.id);
+                    if removed_keys.contains(&key) {
+                        removals.push(key);
+                    }
                 } else {
                     buffered.push(r);
                 }
@@ -337,6 +385,11 @@ pub fn ingest_staged(
     if !buffered.is_empty() {
         rows += index.ingest(&buffered)?.rows;
     }
+    drop(buffered);
+    // After the upserts: keep-last left each key one surviving occurrence,
+    // so no key is both written and removed here, and a key with no row is
+    // nothing to do.
+    let removed = index.remove_keys(&removals)?;
     if skipped_purged > 0 {
         eprintln!(
             "bite-index: skipped {skipped_purged} rows matching recorded purge scopes (index_forget)"
@@ -352,6 +405,7 @@ pub fn ingest_staged(
         quarantined,
         skipped_purged,
         skipped_malformed,
+        removed,
     ))
 }
 
@@ -429,7 +483,7 @@ mod tests {
                 mail_record("4127", Some("iCloud"), "from iCloud"),
             ],
         );
-        let (batches, _rows, quarantined, _skipped, _malformed) =
+        let (batches, _rows, quarantined, _skipped, _malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!((batches, quarantined), (1, 0));
         assert_eq!(idx.count(Some("app = 'mail'")).unwrap(), 2);
@@ -539,7 +593,7 @@ mod tests {
                 mail_record("a", Some("Work"), "a last"),
             ],
         );
-        let (batches, rows, quarantined, skipped, _malformed) =
+        let (batches, rows, quarantined, skipped, _malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!((batches, rows, quarantined, skipped), (2, 4, 0, 0));
         let mut got = mail_hits(&idx);
@@ -580,7 +634,7 @@ mod tests {
             "notes.jsonl",
             &[mail_record("6", Some("Work"), "no seq at all")],
         );
-        let (batches, _rows, _quarantined, _skipped, _malformed) =
+        let (batches, _rows, _quarantined, _skipped, _malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!(batches, 3);
         assert_eq!(idx.count(Some("app = 'mail'")).unwrap(), 2);
@@ -616,7 +670,7 @@ mod tests {
         let staging = temp_staging("dir");
         let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
         std::fs::create_dir_all(staging.join("weird.jsonl")).unwrap();
-        let (batches, _rows, quarantined, _skipped, _malformed) =
+        let (batches, _rows, quarantined, _skipped, _malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!((batches, quarantined), (0, 0));
         assert!(staging.join("weird.jsonl").is_dir(), "directory untouched");
@@ -675,7 +729,7 @@ mod tests {
             container: Some("Junk".into()),
             recorded_ms: None,
         }];
-        let (batches, rows, quarantined, skipped, _malformed) =
+        let (batches, rows, quarantined, skipped, _malformed, _removed) =
             ingest_staged(&idx, &staging, &scopes).unwrap();
         assert_eq!((batches, quarantined, skipped), (1, 0, 1));
         assert_eq!(rows, 1, "only the inbox row was written");
@@ -693,7 +747,8 @@ mod tests {
                 mail_record("10", Some("Work"), "kept inbox v2"),
             ],
         );
-        let (_b, rows2, _q, skipped2, _malformed) = ingest_staged(&idx, &staging, &scopes).unwrap();
+        let (_b, rows2, _q, skipped2, _malformed, _removed) =
+            ingest_staged(&idx, &staging, &scopes).unwrap();
         assert_eq!((rows2, skipped2), (1, 1));
         assert_eq!(idx.count(Some("app = 'mail'")).unwrap(), 1);
         assert!(mail_hits(&idx)[0].1.contains("v2"), "kept row refreshed");
@@ -749,7 +804,7 @@ mod tests {
                 mail_record("b0000", Some("Work"), "only in the second file"),
             ],
         );
-        let (batches, rows, quarantined, skipped, _malformed) =
+        let (batches, rows, quarantined, skipped, _malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!(
             (batches, rows, quarantined, skipped),
@@ -788,7 +843,7 @@ mod tests {
             "crawl-3-0.jsonl",
             &mail_record("10", Some("Work"), "third"),
         );
-        let (batches, rows, quarantined, skipped, malformed) =
+        let (batches, rows, quarantined, skipped, malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!(
             (batches, rows, quarantined, skipped, malformed),
@@ -816,7 +871,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (batches, rows, quarantined, skipped, malformed) =
+        let (batches, rows, quarantined, skipped, malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!(
             (batches, rows, quarantined, skipped, malformed),
@@ -848,7 +903,7 @@ mod tests {
             "{\"app\":\"mail\",\"id\":\"9\",\"read\":\"not-a-bool\"}\n\n   \nnot json at all\n",
         )
         .unwrap();
-        let (batches, rows, quarantined, skipped, malformed) =
+        let (batches, rows, quarantined, skipped, malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!(
             (batches, rows, quarantined, skipped, malformed),
@@ -886,7 +941,7 @@ mod tests {
         bytes.push(0xFF);
         bytes.push(b'\n');
         std::fs::write(staging.join("crawl-2-0.jsonl"), &bytes).unwrap();
-        let (batches, rows, quarantined, skipped, malformed) =
+        let (batches, rows, quarantined, skipped, malformed, _removed) =
             ingest_staged(&idx, &staging, &[]).unwrap();
         assert_eq!(
             (batches, rows, quarantined, skipped, malformed),
@@ -938,5 +993,291 @@ mod tests {
         ];
         assert_eq!(keep_last_positions(&keys), set(&[0, 1]));
         assert!(keep_last_positions(&[]).is_empty());
+    }
+
+    /// A staged removal line as the worker writes it (dec-0zw4ws).
+    fn removal_line(app: &str, account: &str, id: &str) -> String {
+        serde_json::json!({ "app": app, "account": account, "id": id, "removed": true }).to_string()
+    }
+
+    fn write_lines(staging: &Path, name: &str, lines: &[String]) {
+        std::fs::write(staging.join(name), format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    fn body_record(id: &str, title: &str, body: &str) -> Record {
+        let mut r = mail_record(id, Some("Work"), title);
+        r.content = Some(body.into());
+        r
+    }
+
+    fn text_hits(idx: &EntityIndex, text: &str) -> Vec<String> {
+        idx.search(&SearchQuery {
+            text: Some(text.into()),
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.id)
+        .collect()
+    }
+
+    // int-20h904#ac4
+    #[test]
+    fn a_removal_record_deletes_its_row_from_search_and_count() {
+        let staging = temp_staging("removal");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[
+                body_record("1", "first", "a zephyrquill inside"),
+                body_record("2", "second", "plain words"),
+            ],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(text_hits(&idx, "zephyrquill"), vec!["1".to_string()]);
+
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[removal_line("mail", "Work", "1")],
+        );
+        let (batches, rows, quarantined, skipped, malformed, removed) =
+            ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(
+            (batches, rows, quarantined, skipped, malformed, removed),
+            (1, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            idx.count(Some("app = 'mail'")).unwrap(),
+            1,
+            "count drops it"
+        );
+        assert_eq!(idx.stats().unwrap().total, 1, "the total drops it");
+        assert!(text_hits(&idx, "zephyrquill").is_empty(), "search drops it");
+        assert_eq!(mail_hits(&idx), vec![("Work".into(), "second".into())]);
+        // and after the fold the next settle runs
+        idx.refresh_fts().unwrap();
+        assert!(text_hits(&idx, "zephyrquill").is_empty());
+        assert!(
+            staged_batches(&staging) == 0,
+            "the removal batch was consumed"
+        );
+    }
+
+    #[test]
+    fn a_removal_then_a_later_readd_of_the_key_keeps_the_row() {
+        let staging = temp_staging("removal-readd");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[mail_record("7", Some("Work"), "v1")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        // one call: the removal, then the re-add in a later batch of the job
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[removal_line("mail", "Work", "7")],
+        );
+        write_batch(
+            &staging,
+            "crawl-2-1.jsonl",
+            &[mail_record("7", Some("Work"), "v2")],
+        );
+        let (_, rows, _, _, _, removed) = ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!((rows, removed), (1, 0));
+        assert_eq!(mail_hits(&idx), vec![("Work".into(), "v2".into())]);
+        // across calls: removed, then staged again
+        write_lines(
+            &staging,
+            "crawl-3-0.jsonl",
+            &[removal_line("mail", "Work", "7")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        assert!(mail_hits(&idx).is_empty());
+        write_batch(
+            &staging,
+            "crawl-4-0.jsonl",
+            &[mail_record("7", Some("Work"), "v3")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(mail_hits(&idx), vec![("Work".into(), "v3".into())]);
+    }
+
+    #[test]
+    fn a_readd_then_a_later_removal_of_the_key_deletes_the_row() {
+        let staging = temp_staging("readd-removal");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[mail_record("8", Some("Work"), "v1")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        // in the same batch file, and with a new key never stored before
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[
+                serde_json::to_string(&mail_record("8", Some("Work"), "v2")).unwrap(),
+                serde_json::to_string(&mail_record("9", Some("Work"), "new")).unwrap(),
+                removal_line("mail", "Work", "8"),
+            ],
+        );
+        write_lines(
+            &staging,
+            "crawl-2-1.jsonl",
+            &[removal_line("mail", "Work", "9")],
+        );
+        let (_, rows, _, _, _, removed) = ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(rows, 0, "neither superseded upsert is written");
+        assert_eq!(removed, 1, "only the stored row was there to delete");
+        assert!(mail_hits(&idx).is_empty());
+    }
+
+    #[test]
+    fn a_removal_of_an_absent_row_changes_nothing() {
+        let staging = temp_staging("removal-absent");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[
+                mail_record("4127", Some("Work"), "work"),
+                mail_record("4127", Some("Home"), "home"),
+            ],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[
+                removal_line("mail", "Work", "99"),
+                removal_line("mail", "Other", "4127"),
+                removal_line("calendar", "Work", "4127"),
+            ],
+        );
+        let (batches, rows, quarantined, _, malformed, removed) =
+            ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(
+            (batches, rows, quarantined, malformed, removed),
+            (1, 0, 0, 0, 0)
+        );
+        assert_eq!(idx.count(Some("app = 'mail'")).unwrap(), 2);
+        // the key holds the account: removing Home's 4127 leaves Work's
+        write_lines(
+            &staging,
+            "crawl-3-0.jsonl",
+            &[removal_line("mail", "Home", "4127")],
+        );
+        let removed = ingest_staged(&idx, &staging, &[]).unwrap().5;
+        assert_eq!(removed, 1);
+        assert_eq!(mail_hits(&idx), vec![("Work".into(), "work".into())]);
+    }
+
+    #[test]
+    fn a_removal_holds_against_purge_scopes() {
+        let staging = temp_staging("removal-purge");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[
+                mail_record("12", Some("Work"), "inbox"),
+                mail_record("13", Some("Work"), "inbox too"),
+            ],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        let junk = vec![PurgeScope {
+            app: Some("mail".into()),
+            container: Some("Junk".into()),
+            recorded_ms: None,
+        }];
+        // 12 removed, then re-added inside the forgotten scope: the re-add
+        // is dropped and the removal still holds
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[
+                removal_line("mail", "Work", "12"),
+                serde_json::to_string(&junk_record("12", "moved to junk")).unwrap(),
+            ],
+        );
+        let (_, rows, _, skipped, _, removed) = ingest_staged(&idx, &staging, &junk).unwrap();
+        assert_eq!((rows, skipped, removed), (0, 1, 1));
+        assert_eq!(mail_hits(&idx), vec![("Work".into(), "inbox too".into())]);
+        // a removal inside a recorded scope deletes all the same
+        let all_mail = vec![PurgeScope {
+            app: Some("mail".into()),
+            container: None,
+            recorded_ms: None,
+        }];
+        write_lines(
+            &staging,
+            "crawl-3-0.jsonl",
+            &[removal_line("mail", "Work", "13")],
+        );
+        let removed = ingest_staged(&idx, &staging, &all_mail).unwrap().5;
+        assert_eq!(removed, 1);
+        assert_eq!(idx.count(Some("app = 'mail'")).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_malformed_removed_flag_is_skipped_like_any_malformed_line() {
+        let staging = temp_staging("removal-malformed");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[mail_record("5", Some("Work"), "kept")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        let mut not_removed = serde_json::to_value(mail_record("6", Some("Work"), "six")).unwrap();
+        not_removed["removed"] = serde_json::json!(false);
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[
+                r#"{"app":"mail","account":"Work","id":"5","removed":"yes"}"#.to_string(),
+                r#"{"app":"mail","account":"Work","id":"5","removed":null}"#.to_string(),
+                r#"{"app":"mail","account":"Work","removed":true}"#.to_string(),
+                not_removed.to_string(),
+            ],
+        );
+        let (batches, rows, quarantined, _, malformed, removed) =
+            ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(
+            (batches, rows, quarantined, malformed, removed),
+            (1, 1, 0, 3, 0)
+        );
+        let mut titles: Vec<String> = mail_hits(&idx).into_iter().map(|(_, t)| t).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["kept".to_string(), "six".to_string()]);
+    }
+
+    #[test]
+    fn a_removal_for_another_app_deletes_that_apps_row() {
+        let staging = temp_staging("removal-app");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        let mut event = mail_record("e1", Some("iCloud"), "standup");
+        event.app = "calendar".into();
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[event, mail_record("e1", Some("iCloud"), "mail")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        write_lines(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[removal_line("calendar", "iCloud", "e1")],
+        );
+        assert_eq!(ingest_staged(&idx, &staging, &[]).unwrap().5, 1);
+        assert_eq!(idx.count(Some("app = 'calendar'")).unwrap(), 0);
+        assert_eq!(idx.count(Some("app = 'mail'")).unwrap(), 1);
     }
 }

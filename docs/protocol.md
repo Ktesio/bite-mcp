@@ -703,7 +703,9 @@ skeleton, every conditional key present:
       "horizon_ms": 1702164400000,
       "backfill_edge_ms": 1702164400000,
       "backfill_complete": true,
-      "backfill_gaps": 0
+      "backfill_gaps": 0,
+      "source": "apple_events",
+      "source_reason": "no_access"
     },
     "calendar": { "rows": 812, "synced": true, "reason": null },
     "reminders": { "rows": 37, "synced": false, "reason": "needs_permission" },

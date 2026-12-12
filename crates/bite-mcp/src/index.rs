@@ -181,7 +181,10 @@ pub(crate) const REBUILT_SHOWN_MS: u64 = 30 * 86_400_000;
 
 /// The crawl state's keys a rebuild clears, so the next crawl is a full
 /// one: Mail's watermark, its backfill cursor and verdict, and the mirrors
-/// record. Every other key (the failures, the job, the state) is kept.
+/// record. Every other key (the failures, the job, the state) is kept, and
+/// so are `mail_source` and `mail_source_reason`: they say how the last
+/// pass read Mail, not what the store holds, and with no watermark the
+/// worker's disk pass starts over from no snapshot anyway (dec-nnrtcj).
 const CLEARED_BY_REBUILD: [&str; 4] = [
     "mail_completed_at",
     "backfill_edge_ms",
@@ -634,7 +637,7 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
         return;
     };
     match bite_index::ingest_staged(index, &staging(), &read_purge_scopes(&purge_scopes_path())) {
-        Ok((_, _, _, _, skipped_malformed)) => note_skipped_malformed(skipped_malformed),
+        Ok((_, _, _, _, skipped_malformed, _)) => note_skipped_malformed(skipped_malformed),
         Err(e) => {
             eprintln!("bite auto-ingest error: {e}");
             record_index_error("auto-ingest", &e.to_string());
@@ -940,7 +943,7 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
             }
             Ok(guard) => guard,
         };
-        let (batches, rows, quarantined, skipped_purged, skipped_malformed) =
+        let (batches, rows, quarantined, skipped_purged, skipped_malformed, removed) =
             bite_index::ingest_staged(index, &staging, &read_purge_scopes(&purge_scopes_path()))
                 .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
         if batches > 0 {
@@ -956,6 +959,10 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
         // healthy poll is noise an agent has to read past
         if skipped_purged > 0 {
             out["skipped_purged"] = json!(skipped_purged);
+        }
+        // rows a removal record deleted (dec-0zw4ws), likewise only when any
+        if removed > 0 {
+            out["removed"] = json!(removed);
         }
         if skipped_malformed > 0 {
             out["skipped_malformed"] = json!(skipped_malformed);
@@ -1344,7 +1351,10 @@ fn coverage_json(parts: &StatusParts<'_>, seen: &crate::daemon::Seen, live: Opti
         .and_then(|file| file.get("mirrors"))
         .and_then(Value::as_object);
     let held = complete_pass_held(parts.alive, seen, parts.now_ms);
-    let mail = mail_coverage(parts.stats, seen, parts.now_ms, live, rows("mail"));
+    let mut mail = mail_coverage(parts.stats, seen, parts.now_ms, live, rows("mail"));
+    let (source, source_reason) = mail_source_of(parts.crawl_state.as_ref());
+    mail["source"] = json!(source);
+    mail["source_reason"] = json!(source_reason);
     let mut complete = held || mail["synced"].as_bool() == Some(true);
     let mut coverage = serde_json::Map::new();
     coverage.insert("mail".to_string(), mail);
@@ -1489,6 +1499,29 @@ fn mail_coverage(
         "backfill_complete": seen.backfill_complete,
         "backfill_gaps": seen.backfill_gaps.len(),
     })
+}
+
+/// `coverage.mail.source` and `source_reason` (int-20h904#ac3, #ac5;
+/// dec-nnrtcj): how the last pass over all of Mail read it, from the crawl
+/// state's `mail_source`, `disk` or `apple_events`, and None when the file,
+/// the key or a known word is missing (a worker older than the disk pass).
+/// The reason is the `mail_source_reason` token the worker writes when an
+/// Apple Events pass ran because the disk could not be used; None for a
+/// disk pass, with no key, or for anything that is not a token. Pure.
+fn mail_source_of(state: Option<&Value>) -> (Option<&'static str>, Option<&str>) {
+    let source = state
+        .and_then(|state| state.get("mail_source"))
+        .and_then(Value::as_str)
+        .and_then(|word| {
+            ["disk", "apple_events"]
+                .into_iter()
+                .find(|known| *known == word)
+        });
+    let reason = (source == Some("apple_events"))
+        .then(|| state?.get("mail_source_reason")?.as_str())
+        .flatten()
+        .filter(|reason| is_reason_token(reason));
+    (source, reason)
 }
 
 /// Why a mirror is not synced, from its entry in the crawl state's
@@ -5952,6 +5985,8 @@ mod tests {
                     "oldest_ms",
                     "reason",
                     "rows",
+                    "source",
+                    "source_reason",
                     "synced",
                     "watermark_age_ms",
                     "watermark_ms"
@@ -7917,6 +7952,106 @@ mod tests {
                 assert!(!text.contains("someone"), "{text}");
                 assert!(!text.contains("READY"), "{text}");
             }
+        }
+
+        /// int-20h904#ac3, int-20h904#ac5: `coverage.mail.source` is the
+        /// crawl state's `mail_source` when it is `disk` or `apple_events`,
+        /// and null otherwise (no file, no key, an older worker, a word this
+        /// build does not know); `source_reason` is the fallback's token,
+        /// only beside `apple_events`. Both keys are always there.
+        #[test]
+        fn coverage_mail_source_is_disk_or_apple_events_with_the_fallbacks_reason() {
+            let mail = |extra: Value| healthy(extra).status()["coverage"]["mail"].clone();
+            let pair = |m: &Value| (m["source"].clone(), m["source_reason"].clone());
+            assert_eq!(
+                pair(&mail(json!({ "mail_source": "disk" }))),
+                (json!("disk"), Value::Null)
+            );
+            assert_eq!(
+                pair(&mail(
+                    json!({ "mail_source": "apple_events", "mail_source_reason": "no_access" })
+                )),
+                (json!("apple_events"), json!("no_access"))
+            );
+            assert_eq!(
+                pair(&mail(json!({ "mail_source": "apple_events" }))),
+                (json!("apple_events"), Value::Null),
+                "a pass the disk was not asked for (a --mailbox crawl) names no reason"
+            );
+            // a reason beside a disk pass, or one that is not a token, is not passed on
+            for extra in [
+                json!({ "mail_source": "disk", "mail_source_reason": "no_access" }),
+                json!({ "mail_source": "apple_events", "mail_source_reason": "/Users/someone" }),
+                json!({ "mail_source": "apple_events", "mail_source_reason": 3 }),
+            ] {
+                let m = mail(extra.clone());
+                assert!(m["source_reason"].is_null(), "{extra}: {m}");
+                assert!(!m.to_string().contains("someone"));
+            }
+            // unknown: null, and the keys are there
+            for extra in [
+                json!({}),
+                json!({ "mail_source": "DISK" }),
+                json!({ "mail_source": "/Users/someone/Library/Mail" }),
+                json!({ "mail_source": null, "mail_source_reason": "no_access" }),
+            ] {
+                let m = mail(extra.clone());
+                assert!(m.get("source").is_some_and(Value::is_null), "{extra}: {m}");
+                assert!(
+                    m.get("source_reason").is_some_and(Value::is_null),
+                    "{extra}: {m}"
+                );
+            }
+            let m = Situation::new(None).status()["coverage"]["mail"].clone();
+            assert!(m.get("source").is_some_and(Value::is_null), "{m}");
+        }
+
+        /// int-20h904#ac3: a disk pass that finished writes `done`, a fresh
+        /// `mail_completed_at` and no backfill key (dec-nnrtcj): Mail is
+        /// synced and, with the mirrors synced, the index complete after
+        /// that one pass. A disk pass the row budget cut short restarts the
+        /// cursor at its stamp (`backfill_edge_ms` = the watermark,
+        /// `backfill_complete: false`) and reads `backfill_pending`.
+        #[test]
+        fn a_disk_pass_with_no_backfill_keys_completes_mail_in_one_pass() {
+            let all_synced = |s: &mut Situation| {
+                let mirrors = &mut s.file.as_mut().unwrap()["mirrors"];
+                mirrors["notes"] = entry(true, None);
+                mirrors["messages"] = entry(true, None);
+            };
+            let mut s = healthy(json!({ "mail_source": "disk" }));
+            all_synced(&mut s);
+            let file = s.file.as_ref().unwrap();
+            assert!(
+                file.as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|k| !k.starts_with("backfill_")),
+                "{file}"
+            );
+            let v = s.status();
+            let mail = &v["coverage"]["mail"];
+            assert_eq!(mail["synced"], true, "{v}");
+            assert!(mail["reason"].is_null(), "{v}");
+            assert_eq!(mail["backfill_complete"], true, "{v}");
+            assert!(mail["backfill_edge_ms"].is_null(), "{v}");
+            assert_eq!(mail["source"], "disk");
+            assert_eq!(v["coverage"]["complete"], true, "{v}");
+            assert!(v.get("hint").is_none(), "{v}");
+
+            // the row-budget case: the cursor restarted at the stamp
+            let mut s = healthy(json!({
+                "mail_source": "disk",
+                "backfill_edge_ms": NOW - MINUTE,
+                "backfill_complete": false,
+            }));
+            all_synced(&mut s);
+            let v = s.status();
+            let mail = &v["coverage"]["mail"];
+            assert_eq!(mail["synced"], false, "{v}");
+            assert_eq!(mail["reason"], "backfill_pending", "{v}");
+            assert_eq!(mail["backfill_complete"], false, "{v}");
+            assert_eq!(v["coverage"]["complete"], false, "{v}");
         }
 
         /// int-bc6pqk#ac3: `no_access` names Full Disk Access and the command
