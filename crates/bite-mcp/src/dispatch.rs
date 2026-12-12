@@ -312,7 +312,7 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     p.insert("id".into(), json!(id));
                     insert_opt(&mut p, "mailbox", mailbox);
                     insert_opt(&mut p, "account", account);
-                    finish(call(&mut h, "mail_message_get", Value::Object(p))?)
+                    finish(mail_read(&mut h, "mail_message_get", Value::Object(p))?)
                 }
                 MailCmd::Send {
                     to,
@@ -740,9 +740,9 @@ fn as_json<T: serde::Serialize>(report: T) -> Result<Value, BiteError> {
     serde_json::to_value(report).map_err(|e| cli_error(e.to_string()))
 }
 
-/// One of the three Mail metadata reads: the helper's disk method first
-/// (int-gjwx9v), and on a fallback the existing path (the entity index for a
-/// search, then the live call) with `disk_fallback` added to its reply.
+/// One of the four Mail reads: the helper's disk method first
+/// (int-gjwx9v, int-p4r0ks), and on a fallback the existing path (the entity
+/// index for a search, then the live call) with `disk_fallback` added to its reply.
 fn mail_read(handle: &mut BridgeHandle, tool: &str, params: Value) -> Result<Value, BiteError> {
     let token = match crate::maildisk::ask_handle(handle, tool, &params) {
         Some(crate::maildisk::Outcome::Served(value)) => return Ok(value),

@@ -291,6 +291,22 @@ fn mail_fixture(method: &str, disk: bool) -> Option<Value> {
                 } ],
                 "scanned": 1, "truncated": false, "order": "newest_first"
             }),
+            "mail.message_get" => {
+                let mut message = serde_json::json!({
+                    "id": "1", "mailbox": "INBOX", "subject": "Hello",
+                    "from": "a@example.com", "date": "2026-01-02T03:04:05Z",
+                    "read": false, "flagged": false,
+                    "to": [ "b@example.com" ],
+                    "content": "Hello body",
+                    "date_received": "2026-01-02T03:04:06Z",
+                    "attachments": [ { "name": "report.pdf", "index": 0 } ]
+                });
+                // Only the disk reads know an attachment's size.
+                if disk {
+                    message["attachments"][0]["size"] = serde_json::json!(1234);
+                }
+                serde_json::json!({ "message": message })
+            }
             _ => return None,
         },
     };
@@ -336,7 +352,7 @@ fn fake_mail_reply(method: &str, id: &Value) -> Option<Value> {
     }
     let apple_events = matches!(
         method,
-        "mail.accounts" | "mail.mailboxes" | "mail.messages_search"
+        "mail.accounts" | "mail.mailboxes" | "mail.messages_search" | "mail.message_get"
     );
     if apple_events && std::env::var("BITE_FAKE_FAIL_APPLE_EVENTS").as_deref() == Ok("1") {
         return Some(serde_json::json!({

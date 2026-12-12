@@ -154,6 +154,9 @@ public struct MailEmlxFile: Equatable {
     public let via: MailEmlxLocation.Via
     /// The mailbox's name (the last decoded url component).
     public let mailbox: String
+    /// The id of the account in the mailbox url (a UUID for an IMAP account);
+    /// never returned to a client, only resolved to a name to compare.
+    public let accountID: String
     public let read: Bool
     public let flagged: Bool
     /// messages.date_received read as unix seconds; nil when NULL or 0.
@@ -723,6 +726,7 @@ extension MailDiskReader {
         case .some(.failure(let error)): throw error
         case .some(.success(let (data, via))):
             return MailEmlxFile(data: data, via: via, mailbox: Self.split(url: url)?.name ?? "",
+                                accountID: Self.split(url: url)?.account ?? "",
                                 read: row.read, flagged: row.flagged, dateReceived: row.dateReceived)
         }
     }

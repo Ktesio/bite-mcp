@@ -176,6 +176,13 @@ public struct MailDiskReader {
         }
     }
 
+    /// The name of the account with this id (as a mailbox url holds it), or
+    /// nil when the Accounts database has no row for it. Throws
+    /// `accountNamesUnavailable` when that database cannot be read.
+    public func accountName(id: String) throws -> String? {
+        try withEnvelope { _, budget in try accountNames([id], budget: budget)[id]?.name }
+    }
+
     public func search(_ query: MailDiskSearchQuery) throws -> MailDiskSearchResult {
         try withEnvelope { db, budget in
             try runSearch(db, budget, query)
