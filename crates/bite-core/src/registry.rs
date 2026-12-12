@@ -430,12 +430,12 @@ pub static TOOLS: &[Tool] = &[
 
     // ─── Contacts ───────────────────────────────────────────────────────────
     t("contacts_search", App::Contacts, "contacts.search",
-        "Search contacts by name/email/phone substring.",
+        "Search contacts by name/email/phone substring. Results carry no notes.",
         ps![
             ParamSpec::req("query", ParamKind::Str, "substring to match"),
             ParamSpec::opt("limit", ParamKind::Int, "max results (default 25)"),
         ]),
-    t("contacts_get", App::Contacts, "contacts.get", "Fetch one contact by id.",
+    t("contacts_get", App::Contacts, "contacts.get", "Fetch one contact by id (without its note).",
         ps![ParamSpec::req("id", ParamKind::Str, "contact id")]),
     tn("contacts_create", App::Contacts, "contacts.create",
         "Create a contact. emails/phones/urls are arrays of {label,value}.",
@@ -443,7 +443,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("first", ParamKind::Str, "given name"),
             ParamSpec::opt("last", ParamKind::Str, "family name"),
             ParamSpec::opt("org", ParamKind::Str, "organization"),
-            ParamSpec::opt("note", ParamKind::Str, "note"),
+            ParamSpec::opt("note", ParamKind::Str, "note, passed to Contacts as is; bite cannot read it back, so the reply does not show it"),
             ParamSpec::opt("emails", ParamKind::StrArray, r#"[{"label":"work","value":"a@b.c"}]"#),
             ParamSpec::opt("phones", ParamKind::StrArray, r#"[{"label":"mobile","value":"+1555…"}]"#),
             ParamSpec::opt("urls", ParamKind::StrArray, r#"[{"label":"home","value":"https://…"}]"#),
@@ -455,7 +455,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("first", ParamKind::Str, "given name"),
             ParamSpec::opt("last", ParamKind::Str, "family name"),
             ParamSpec::opt("org", ParamKind::Str, "organization"),
-            ParamSpec::opt("note", ParamKind::Str, "note"),
+            ParamSpec::opt("note", ParamKind::Str, "not supported: refused with invalid_params, nothing changed (edit notes in Contacts)"),
             ParamSpec::opt("emails", ParamKind::StrArray, "replace all emails"),
             ParamSpec::opt("phones", ParamKind::StrArray, "replace all phones"),
             ParamSpec::opt("urls", ParamKind::StrArray, "replace all urls"),

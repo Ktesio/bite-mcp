@@ -91,6 +91,13 @@ it can ship.
 
 ### Fixed
 
+- `contacts_search`, `contacts_get` and the other Contacts tools no longer
+  crash the helper: a search that found someone aborted it, because bite
+  asked macOS for each contact's note, which needs an entitlement bite does
+  not have. Contacts now come back without their notes, and
+  `contacts_update` with a `note` is refused with `invalid_params` before
+  anything changes (edit the note in Contacts). `contacts_create` still
+  passes a note on to Contacts, without showing it in the reply.
 - When a disk read of Mail falls back to Apple Events and that then fails,
   the error now also says `disk_fallback: <token>`, so you can see why the
   disk was skipped and not only that Mail did not answer.
