@@ -13,6 +13,10 @@ it can ship.
 
 ### Added
 
+- `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) in the environment turns the
+  disk path off: the Mail tools and the crawl worker then read Mail through
+  Apple Events as before, and tool replies carry no `disk_fallback`. It is for
+  comparing the two paths side by side and for support (#131).
 - The indexer reads Mail from Mail's own database and message files when it
   can: a Mail pass takes seconds, with the bodies in the full-text index, no
   Apple Event and no running Mail, and a fresh index is complete after one

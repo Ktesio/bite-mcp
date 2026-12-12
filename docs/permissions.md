@@ -216,6 +216,13 @@ opens the Full Disk Access pane when the indexer's view is `no_access`.
 `bite index status` gives a hint for `no_access` and `unknown_schema` only
 when nothing else needs a person.
 
+### Turning the disk path off
+
+`BITE_MAIL_DISK=0` (also `off`, `false`, `no`) in a process's environment makes
+the Mail tools and the crawl worker skip the disk path and read Mail through
+Apple Events as before; replies then carry no `disk_fallback`. Run the same
+command with and without it to compare the two answers side by side.
+
 ### The indexer's fast Mail pass
 
 The indexer's own Mail pass reads Mail's database and message files when the
