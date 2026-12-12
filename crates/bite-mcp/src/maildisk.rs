@@ -137,6 +137,12 @@ pub fn annotate(tool: &str, mut value: Value, token: &str, is_error: bool) -> Va
     value
 }
 
+/// The message of an error from the existing path after a fallback: it ends
+/// with why the disk was skipped, or the reason would be lost with the reply.
+pub fn error_message(message: &str, token: &str) -> String {
+    format!("{message}; disk_fallback: {token}")
+}
+
 /// Annotate the structured content and the text of an MCP tool result.
 pub fn annotate_tool_result(tool: &str, mut result: Value, token: &str) -> Value {
     let Some(content) = result.get("structuredContent").cloned() else {
