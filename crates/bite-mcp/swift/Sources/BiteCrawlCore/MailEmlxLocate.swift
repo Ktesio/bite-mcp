@@ -12,22 +12,29 @@
 //    the digit folders being floor(ROWID / 1000) written least significant
 //    digit first, none below 1000 (49371 is `Data/9/4/Messages`);
 //  - a body not fully downloaded is `<ROWID>.partial.emlx`.
-// The computed path is tried first, under every store folder of the mailbox;
-// when it misses, a bounded breadth-first search of the mailbox folder
-// (nested `.mbox` folders left out) looks for either name. The probe option
+// The computed path is tried first, under the mailbox's store folders (GUID
+// names first, so a store is not missed behind thousands of other entries);
+// when it misses, or finds only a partial file, a bounded breadth-first
+// search of the mailbox folder (nested `.mbox` folders left out) looks for
+// either name: a full file anywhere wins over a partial one. The probe option
 // (`bite-crawl --mail-disk-probe --emlx`) reports which one found a file and
 // the path's shape, so the layout can be corrected from what it prints.
 //
 // Safety (ac4): never a write, never a link followed. Every folder from the
 // resolved `V<n>` down is checked with lstat and must be a real directory; a
-// link on the way is refused (`malformed`), and the search never enters one.
-// A url component that decodes to an empty name, `.`, `..`, or one holding
-// `/` or NUL is refused before any file call, and every name walked is checked
+// link on the computed path or as the file is refused at once (`malformed`).
+// A link met while listing (a store folder, a folder the search would enter)
+// is never entered, and when no file is found after it the answer is
+// `malformed`, not `missing`: `missing` means nothing was there. A url
+// component that decodes to an empty name, `.`, `..`, or one holding `/` or
+// NUL is refused before any file call, and every name walked is checked
 // again. The file must be a regular file by lstat, resolve inside the
 // resolved `V<n>`, open with O_RDONLY | O_NOFOLLOW | O_NONBLOCK (never
-// O_CREAT, never mmap), be the same inode by fstat, be no larger than
-// `maxFileBytes` before a byte is read, and read back exactly its size with
-// size and mtime unchanged afterwards.
+// O_CREAT, never mmap), be the same inode by fstat, have the path the kernel
+// reports for the open descriptor (F_GETPATH) inside the resolved `V<n>` (a
+// parent swapped for a link after the check, which O_NOFOLLOW does not
+// cover, is refused), be no larger than `maxFileBytes` before a byte is read,
+// and read back exactly its size with size and mtime unchanged afterwards.
 import Foundation
 import SQLite3
 
@@ -161,6 +168,9 @@ public enum MailEmlxLocate {
     public static let maxFileBytes = MailEmlx.maxMessageBytes + slackBytes
     /// Store folders of one mailbox the computed path is tried under.
     public static let maxStoreFolders = 16
+    /// Entries of a mailbox folder read while looking for its store folders
+    /// (any kind; folders also count against `maxEntriesPerDir`).
+    public static let storeScanMaxEntries = 100_000
     public static let searchMaxDirs = 1024
     public static let searchMaxEntriesPerDir = 10_000
     public static let searchMaxDepth = 8
@@ -170,6 +180,18 @@ public enum MailEmlxLocate {
     /// Messages the probe looks at when none is asked, and at most.
     public static let probeDefaultCount = 5
     public static let probeMaxCount = 20
+
+    /// The probe's message count from `bite-crawl`'s arguments: the integer
+    /// after `--emlx-count`, clamped to 1...`probeMaxCount`; the default when
+    /// the flag is absent or its value missing or not an integer (the probe
+    /// prints its JSON and exits 0 whatever it is given). The value is only
+    /// read, so a flag after `--emlx-count` is still seen as a flag.
+    public static func probeCount(arguments: [String]) -> Int {
+        guard let at = arguments.lastIndex(of: "--emlx-count") else { return probeDefaultCount }
+        let next = arguments.index(after: at)
+        guard next < arguments.endIndex, let n = Int(arguments[next]) else { return probeDefaultCount }
+        return min(max(n, 1), probeMaxCount)
+    }
 
     // ── the layout ──
 
@@ -265,34 +287,87 @@ public enum MailEmlxLocate {
                                          size: Int64(info.st_size), device: info.st_dev, inode: info.st_ino))
     }
 
-    /// The names of the entries of `dir` (`.` and `..` left out), at most
-    /// `cap`, with whether each is a real directory (by d_type, lstat when
-    /// the file system does not say). Nil with errno set when it cannot be listed.
-    static func list(_ dir: String, cap: Int) -> [(name: String, isDir: Bool)]? {
+    /// What a folder entry is, never through a link.
+    enum EntryKind { case dir, link, other }
+
+    /// The name and kind of a `readdir` entry (by d_type, lstat when the file
+    /// system does not say).
+    private static func named(_ item: UnsafeMutablePointer<dirent>, in dir: String) -> (name: String, kind: EntryKind) {
+        let name = withUnsafeBytes(of: item.pointee.d_name) { raw -> String in
+            String(decoding: raw.prefix(Int(item.pointee.d_namlen)), as: UTF8.self)
+        }
+        switch item.pointee.d_type {
+        case UInt8(DT_DIR): return (name, .dir)
+        case UInt8(DT_LNK): return (name, .link)
+        case UInt8(DT_UNKNOWN):
+            var info = stat()
+            guard lstat(dir + "/" + name, &info) == 0 else { return (name, .other) }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR: return (name, .dir)
+            case S_IFLNK: return (name, .link)
+            default: return (name, .other)
+            }
+        default: return (name, .other)
+        }
+    }
+
+    /// The entries of `dir` (`.` and `..` left out), at most `cap`, with
+    /// their kinds. Nil with errno set when it cannot be listed.
+    static func list(_ dir: String, cap: Int) -> [(name: String, kind: EntryKind)]? {
         guard let handle = opendir(dir) else { return nil }
         defer { closedir(handle) }
-        var out: [(String, Bool)] = []
+        var out: [(String, EntryKind)] = []
         var seen = 0
         while seen < cap, let item = readdir(handle) {
             seen += 1
-            let name = withUnsafeBytes(of: item.pointee.d_name) { raw -> String in
-                String(decoding: raw.prefix(Int(item.pointee.d_namlen)), as: UTF8.self)
-            }
-            if name == "." || name == ".." { continue }
-            var isDir = item.pointee.d_type == UInt8(DT_DIR)
-            if item.pointee.d_type == UInt8(DT_UNKNOWN) {
-                var info = stat()
-                isDir = lstat(dir + "/" + name, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
-            }
-            out.append((name, isDir))
+            let entry = named(item, in: dir)
+            if entry.name == "." || entry.name == ".." { continue }
+            out.append(entry)
         }
         return out
     }
 
+    /// The store folders of a mailbox folder, read incrementally: real
+    /// folders that are not nested mailboxes, GUID-shaped names first (each
+    /// group sorted), at most `maxStoreFolders`; and whether a link was met.
+    /// Reading stops at `storeScanMaxEntries` entries, at `cap` folders, or
+    /// once `maxStoreFolders` GUID-shaped folders are found, so a store is
+    /// not missed behind many other entries. Nil with errno set when the
+    /// folder cannot be listed.
+    static func storeFolders(_ dir: String, cap: Int) -> (stores: [String], linkSeen: Bool)? {
+        guard let handle = opendir(dir) else { return nil }
+        defer { closedir(handle) }
+        var guids: [String] = []
+        var others: [String] = []
+        var linkSeen = false
+        var total = 0
+        var folders = 0
+        while total < storeScanMaxEntries, folders < cap, guids.count < maxStoreFolders, let item = readdir(handle) {
+            total += 1
+            let entry = named(item, in: dir)
+            if entry.name == "." || entry.name == ".." { continue }
+            switch entry.kind {
+            case .link: linkSeen = true
+            case .other: continue
+            case .dir:
+                folders += 1
+                guard !entry.name.hasSuffix(".mbox"), safe(entry.name) else { continue }
+                if isUUID(entry.name) {
+                    guids.append(entry.name)
+                } else if others.count < maxStoreFolders {
+                    others.append(entry.name)
+                }
+            }
+        }
+        return (Array((guids.sorted() + others.sorted()).prefix(maxStoreFolders)), linkSeen)
+    }
+
     /// The message's file under the resolved `root` (`V<n>`): the computed
-    /// path under each store folder first, then the bounded search. A full
-    /// file wins over a partial one; a partial one is returned as found
-    /// (`kind` partial) for the caller to refuse.
+    /// path under each store folder first, then (on a miss or a partial
+    /// file only) the bounded search. A full file anywhere wins over a
+    /// partial one; a partial one is returned as found (`kind` partial) for
+    /// the caller to refuse. Nothing found after a link was met is
+    /// `malformed`; nothing found at all is `missing`.
     static func locate(rowid: Int64, mailboxURL: String, root: String, layout: MailEmlxLayout = .standard,
                        bounds: MailEmlxSearchBounds = .standard,
                        budget: MailDiskBudget) -> Result<MailEmlxLocation, MailEmlxReadError> {
@@ -311,15 +386,13 @@ public enum MailEmlxLocate {
         case .success(let path): mboxPath = path
         }
 
-        // the computed path, under every store folder (a real directory that
-        // is not a nested mailbox)
-        guard let entries = list(mboxPath, cap: bounds.maxEntriesPerDir) else {
+        // the computed path, under the store folders (real directories that
+        // are not nested mailboxes, GUID names first)
+        guard let scan = storeFolders(mboxPath, cap: bounds.maxEntriesPerDir) else {
             return .failure(refused(errno) ? .unreadable : .missing)
         }
-        let stores = entries.filter { $0.isDir && !$0.name.hasSuffix(".mbox") && safe($0.name) }
-            .map(\.name).sorted().prefix(maxStoreFolders)
         var partial: MailEmlxLocation?
-        for store in stores {
+        for store in scan.stores {
             let rel = mailbox + [store] + layout.messageFolders(rowid)
             let dir: String
             switch walk(root, rel) {
@@ -345,12 +418,20 @@ public enum MailEmlxLocate {
                 }
             }
         }
+        // a partial file at the computed path does not end the look: a full
+        // one elsewhere wins
+        let searched = search(names: names, mboxPath: mboxPath, mailbox: mailbox, root: root, bounds: bounds,
+                              budget: budget)
+        if case .success(let found) = searched, found.kind == .emlx { return searched }
         if let partial { return .success(partial) }
-        return search(names: names, mboxPath: mboxPath, mailbox: mailbox, root: root, bounds: bounds, budget: budget)
+        if case .failure(.missing) = searched, scan.linkSeen { return .failure(.malformed) }
+        return searched
     }
 
     /// Breadth first from the mailbox folder, never into a link or a nested
-    /// `.mbox`, within `bounds` and the budget; either name in any folder.
+    /// `.mbox`, within `bounds` and the budget; either name in any folder. A
+    /// full file wins; then a partial one; then a refusal met on the way (a
+    /// link anywhere is `malformed`); then `missing`.
     static func search(names: (full: String, partial: String), mboxPath: String, mailbox: [String], root: String,
                        bounds: MailEmlxSearchBounds, budget: MailDiskBudget) -> Result<MailEmlxLocation, MailEmlxReadError> {
         let deadline = MailDiskBudget(ms: min(bounds.ms, budget.remainingMs), clock: budget.clock)
@@ -368,6 +449,7 @@ public enum MailEmlxLocate {
             }
             listed += 1
             for item in entries {
+                if item.kind == .link { refusal = refusal ?? .malformed }
                 if item.name == names.full || item.name == names.partial {
                     let full = item.name == names.full
                     switch entry(dir, item.name) {
@@ -383,7 +465,7 @@ public enum MailEmlxLocate {
                     }
                     continue
                 }
-                guard item.isDir, !item.name.hasSuffix(".mbox"), safe(item.name), depth < bounds.maxDepth,
+                guard item.kind == .dir, !item.name.hasSuffix(".mbox"), safe(item.name), depth < bounds.maxDepth,
                       queue.count - head + listed < bounds.maxDirs else { continue }
                 queue.append((dir + "/" + item.name, rel + [item.name], depth + 1))
             }
@@ -397,12 +479,16 @@ public enum MailEmlxLocate {
     /// The located file's bytes: re-resolved inside `root`, opened
     /// read-only without following a link, the same inode as when it was
     /// found, a regular file no larger than `maxBytes`, read whole and
-    /// unchanged while read. `afterOpen` lets a test change the file between
-    /// the stat and the read.
+    /// unchanged while read, and opened at a path (F_GETPATH) inside
+    /// `root`. `beforeOpen` lets a test change the folders between the
+    /// realpath check and the open, `afterOpen` the file between the stat
+    /// and the read.
     static func read(_ found: MailEmlxLocation, root: String, maxBytes: Int = maxFileBytes,
+                     beforeOpen: (() -> Void)? = nil,
                      afterOpen: (() -> Void)? = nil) -> Result<Data, MailEmlxReadError> {
         guard let real = MailDisk.resolved(found.path) else { return .failure(refused(errno) ? .unreadable : .missing) }
         guard MailDisk.isInside(real, root) else { return .failure(.malformed) }
+        beforeOpen?()
         let fd = Darwin.open(found.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let err = errno
@@ -415,6 +501,12 @@ public enum MailEmlxLocate {
         guard fstat(fd, &info) == 0 else { return .failure(.unreadable) }
         guard info.st_mode & S_IFMT == S_IFREG, info.st_dev == found.device, info.st_ino == found.inode,
               info.st_size >= 0 else { return .failure(.malformed) }
+        // O_NOFOLLOW guards the last name only: where the kernel says the
+        // open file is must still be inside Mail's folder
+        var opened = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &opened) != -1 else { return .failure(.malformed) }
+        let openedPath = opened.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        guard MailDisk.isInside(openedPath, root) else { return .failure(.malformed) }
         guard info.st_size <= Int64(maxBytes) else { return .failure(.tooLarge) }
         afterOpen?()
         let size = Int(info.st_size)

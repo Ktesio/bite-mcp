@@ -285,13 +285,14 @@ final class MailEmlxLocateTests: XCTestCase {
         try fm.createSymbolicLink(atPath: computedDir.appendingPathComponent("loop").path, withDestinationPath: "49371.emlx")
         XCTAssertEqual(failure(Self.rowid), .malformed)
 
-        // a folder loop met by the search is never entered: the search ends, missing
+        // a folder loop met by the search is never entered: the search ends,
+        // and a link met with no file found is malformed, not missing
         try fm.removeItem(at: inbox)
         let data = inbox.appendingPathComponent("\(Self.store)/Data")
         try fm.createDirectory(at: data, withIntermediateDirectories: true)
         try fm.createSymbolicLink(atPath: data.appendingPathComponent("again").path, withDestinationPath: ".")
         try fm.createSymbolicLink(atPath: data.appendingPathComponent("up").path, withDestinationPath: "..")
-        XCTAssertEqual(failure(Self.rowid), .missing)
+        XCTAssertEqual(failure(Self.rowid), .malformed)
     }
 
     // int-p4r0ks#ac4
@@ -344,6 +345,61 @@ final class MailEmlxLocateTests: XCTestCase {
         // a smaller bound than the file
         loc = try found()
         XCTAssertEqual(MailEmlxLocate.read(loc, root: realRoot, maxBytes: 10).failureToken, "too_large")
+    }
+
+    // int-p4r0ks#ac4
+    func testAParentSwappedForALinkBeforeTheOpenIsRefused() throws {
+        let file = try put(computedDir, "49371.emlx")
+        // the same inode outside Mail's folder, so only where it was opened differs
+        let outside = home.appendingPathComponent("outside/Messages", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        XCTAssertEqual(link(file.path, outside.appendingPathComponent("49371.emlx").path), 0)
+        let loc = try MailEmlxLocate.locate(rowid: Self.rowid, mailboxURL: "imap://\(Self.uuidA)/INBOX",
+                                            root: realRoot, budget: budget()).get()
+        let messages = computedDir.path
+        let result = MailEmlxLocate.read(loc, root: realRoot, beforeOpen: {
+            XCTAssertEqual(rename(messages, messages + ".real"), 0)
+            XCTAssertEqual(symlink(outside.path, messages), 0)
+        })
+        XCTAssertEqual(result.failureToken, "malformed")
+    }
+
+    // int-p4r0ks#ac4
+    func testASymlinkedStoreFolderIsMalformedNotMissing() throws {
+        let outside = home.appendingPathComponent("outside/\(Self.store)", isDirectory: true)
+        try put(outside.appendingPathComponent("Data/9/4/Messages"), "49371.emlx")
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: inbox.appendingPathComponent(Self.store),
+                                                   withDestinationURL: outside)
+        XCTAssertEqual(failure(Self.rowid), .malformed)
+        // nothing there at all is missing
+        try FileManager.default.removeItem(at: inbox.appendingPathComponent(Self.store))
+        XCTAssertEqual(failure(Self.rowid), .missing)
+    }
+
+    // int-p4r0ks#ac2
+    func testAStoreFolderIsFoundBehindManyOtherEntries() throws {
+        try put(computedDir, "49371.emlx")
+        for i in 0..<10_500 {
+            let fd = open(inbox.appendingPathComponent("other-\(i)").path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            close(fd)
+        }
+        // a folder cap well below the other entries: they are not folders, so
+        // reading goes on to the store
+        var bounds = MailEmlxSearchBounds.standard
+        bounds.maxEntriesPerDir = 100
+        XCTAssertEqual(try reader().emlx(rowid: Self.rowid, bounds: bounds).via, .computed)
+        XCTAssertEqual(try reader().emlx(rowid: Self.rowid).via, .computed)
+    }
+
+    // int-p4r0ks#ac2
+    func testAFullFileElsewhereWinsOverAComputedPartial() throws {
+        try put(computedDir, "49371.partial.emlx")
+        try put(inbox.appendingPathComponent("\(Self.store)/Data/1/2/Messages"), "49371.emlx")
+        let got = try reader().emlx(rowid: Self.rowid)
+        XCTAssertEqual(got.via, .search)
+        XCTAssertEqual(got.data, Self.emlxBytes())
     }
 
     // int-p4r0ks#ac2
@@ -407,6 +463,24 @@ final class MailEmlxLocateTests: XCTestCase {
         XCTAssertEqual(report.state, "not_found")
         XCTAssertEqual(report.messages, [])
         XCTAssertFalse(report.json().contains(home.path))
+    }
+
+    // int-p4r0ks#ac2
+    func testTheProbeCountNeverFailsOnABadValue() {
+        let d = MailEmlxLocate.probeDefaultCount
+        let cases: [([String], Int)] = [
+            (["--mail-disk-probe", "--emlx"], d),
+            (["--mail-disk-probe", "--emlx", "--emlx-count"], d),
+            (["--mail-disk-probe", "--emlx-count", "--emlx"], d),
+            (["--emlx-count", "abc"], d),
+            (["--emlx-count", ""], d),
+            (["--emlx-count", "99999999999999999999999"], d),
+            (["--emlx-count", "7"], 7),
+            (["--emlx-count", "50"], MailEmlxLocate.probeMaxCount),
+            (["--emlx-count", "0"], 1),
+            (["--emlx-count", "-3"], 1),
+        ]
+        for (args, want) in cases { XCTAssertEqual(MailEmlxLocate.probeCount(arguments: args), want, "\(args)") }
     }
 
     func testSizeClasses() {

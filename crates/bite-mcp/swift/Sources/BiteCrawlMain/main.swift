@@ -55,7 +55,6 @@ var askRequested = false
 var mailDiskProbe = false
 var mailDiskSchema = false
 var mailDiskEmlx = false
-var emlxCount = MailEmlxLocate.probeDefaultCount
 
 func fatalArg(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("[worker] \(msg)\n".utf8))
@@ -152,11 +151,8 @@ while let arg = it.next() {
     case "--mail-disk-probe": mailDiskProbe = true
     case "--schema": mailDiskSchema = true
     case "--emlx": mailDiskEmlx = true
-    case "--emlx-count":
-        guard let raw = it.next(), let v = Int(raw) else {
-            fatalArg("--emlx-count expects an integer from 1 to \(MailEmlxLocate.probeMaxCount)")
-        }
-        emlxCount = min(max(v, 1), MailEmlxLocate.probeMaxCount)
+    // --emlx-count's value is read by MailEmlxLocate.probeCount below, never
+    // consumed here: a missing or bad value is the default, never an exit 2
     default: break
     }
 }
@@ -166,7 +162,8 @@ if mailDiskProbe {
     // With --emlx, where the newest messages' files are (int-p4r0ks): the
     // path's shape only, one JSON object, --schema not printed beside it.
     if mailDiskEmlx {
-        print(MailDiskReader().emlxProbe(count: emlxCount).json())
+        let count = MailEmlxLocate.probeCount(arguments: Array(CommandLine.arguments.dropFirst()))
+        print(MailDiskReader().emlxProbe(count: count).json())
     } else {
         print(MailDisk.probe(schema: mailDiskSchema).json())
     }
