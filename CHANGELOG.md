@@ -13,8 +13,12 @@ it can ship.
 
 ### Added
 
-- Disk reads find a message's file by the number Mail names it with: the
-  IMAP uid (`remote_id`), or the row id for mail outside IMAP that has none.
+- Disk reads find a message's file under both numbers Mail names files
+  with, the IMAP uid (`remote_id`) and the row id, and use a file only when
+  its own headers show it is that message: the same Message-ID as Mail's
+  database stores, or, where either has none, the same date (within a
+  second), sender and subject. Otherwise `mail get` falls back to Apple
+  Events, and the indexer leaves the body out and tries again later.
   `bite-crawl --mail-disk-probe --emlx-census` prints the shape of Mail's
   folders, with every name replaced by its class, for when files are not
   found (#132).
@@ -39,8 +43,13 @@ it can ship.
 - `mail_message_get` now reads the message from its own file on disk when it
   can: the headers, the plain-text body and the attachment names, with a
   `size` on each, in the shape it always had plus `source: "disk"`. It needs
-  no running Mail. A partial or missing file (a message not downloaded yet),
-  an unreadable or malformed one, a message that is not in Mail's database,
+  no running Mail. A partly downloaded file (`.partial.emlx`, which Mail
+  writes for most new messages) is read when it holds the message's text,
+  and the reply then says `partial: true`; an attachment Mail has not
+  downloaded is still listed, with an estimated size. A partial file without
+  the text, a
+  missing one (a message not downloaded yet), an unreadable or malformed
+  one, a message that is not in Mail's database,
   or a `mailbox` or `account` that does not match the message falls back to
   Apple Events with `disk_fallback` naming the reason (`partial`, `missing`,
   `unreadable`, `malformed`, `too_large`, `truncated`, `unsupported`, or
@@ -82,6 +91,9 @@ it can ship.
 
 ### Fixed
 
+- When a disk read of Mail falls back to Apple Events and that then fails,
+  the error now also says `disk_fallback: <token>`, so you can see why the
+  disk was skipped and not only that Mail did not answer.
 - A fresh indexer's first crawl is no longer held back by a failure count an
   older bite left behind: upgrading from 0.3.0 kept `failures: 34` in the
   crawl state, so the new daemon reported `backoff` and would have waited up

@@ -72,17 +72,39 @@ final class MailDiskCrawlTests: XCTestCase {
     /// database does not name; 4 is deleted and 13 has no date.
     private static let resolvedLive: Set<String> = ["1", "2", "3", "5", "6", "7", "8", "9", "10", "12", "14"]
 
-    // the pass asks for a body by the file number and keys the record by the row id
-    func testABodyIsAskedForByTheUidAndTheRecordKeepsTheRowId() throws {
+    // the pass asks for a body by both candidate numbers, uid first, with the row's facts
+    // its file must match, and keys the record by the row id
+    func testABodyIsAskedForByTheUidAndTheRowIdAndTheRecordKeepsTheRowId() throws {
         try MailDiskFixture.makeFixture(home)
         try MailDiskFixture.makeAccounts(home)
         edit("UPDATE messages SET remote_id = 4000 + ROWID")
-        var asked: [Int64: Int64] = [:]
+        var asked: [Int64: MailEmlxIdentity] = [:]
         let collect = Collect()
-        _ = pass(collect.sink, body: { rowid, number, _ in asked[rowid] = number; return .success("body") })
-        XCTAssertEqual(asked[1], 4001)
-        XCTAssertEqual(Set(asked.values), Set(asked.keys.map { 4000 + $0 }))
+        _ = pass(collect.sink, body: { rowid, identity, _ in asked[rowid] = identity; return .success("body") })
+        XCTAssertEqual(asked[1]?.numbers, [4001, 1])
+        XCTAssertEqual(asked[1]?.dateSent, MailDiskFixture.t0 + 100)
+        XCTAssertEqual(asked[1]?.sender, "alice@example.com")
+        XCTAssertEqual(asked[1]?.messageID, MailDiskFixture.messageID(1))
+        for (rowid, identity) in asked { XCTAssertEqual(identity.numbers, [4000 + rowid, rowid]) }
         XCTAssertEqual(Set(byID(collect.records).keys), Self.resolvedLive)
+    }
+
+    // asm-w472g6: the crawl's bodies take a file only when it proves to be the row's message
+    func testThePassTakesABodyOnlyFromTheRowsOwnFile() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        edit("UPDATE messages SET remote_id = 4000 + ROWID")
+        // row 1's uid path holds another message's file; row 2's row-id path holds its own
+        try MailDiskFixture.putEmlx(home, mailboxURL: Self.inboxA, rowid: 4001, body: "someone else's words",
+                                    messageID: "<someone-else@bite.test>")
+        try MailDiskFixture.putEmlx(home, mailboxURL: Self.inboxA, rowid: 2, body: "row two's own words")
+        let collect = Collect()
+        let result = pass(collect.sink, body: nil)
+        let records = byID(collect.records)
+        XCTAssertNil(try XCTUnwrap(records["1"]).content)
+        XCTAssertEqual(records["2"]?.content, "row two's own words")
+        XCTAssertEqual(result.bodiesMissing, 10)
+        XCTAssertFalse(collect.records.contains { $0.content == "someone else's words" })
     }
 
     // ── ac1 ──
@@ -553,12 +575,21 @@ final class MailDiskCrawlTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: snapshot.path))
     }
 
-    // int-20h904#ac1: a partial or missing .emlx is staged title-only and re-read at the next pass;
-    // the body arrives in a re-staged record.
+    /// A `.partial.emlx` for row `rowid` whose text part Mail emptied out.
+    private func putPartialWithoutText(rowid: Int64) throws {
+        let dir = try MailDiskFixture.messagesFolder(home, mailboxURL: Self.inboxA, rowid: rowid)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let message = "Message-ID: \(MailDiskFixture.messageID(rowid))\r\nSubject: s\r\nFrom: a@example.com\r\n"
+            + "Content-Type: text/plain\r\nX-Apple-Content-Length: 80\r\n\r\n"
+        try Data("\(message.utf8.count)\n\(message)".utf8).write(to: dir.appendingPathComponent("\(rowid).partial.emlx"))
+    }
+
+    // int-20h904#ac1 int-p4r0ks#ac2: a partial .emlx without its text, or a missing one, is staged
+    // title-only and re-read at the next pass; the body arrives in a re-staged record.
     func testAMissingOrPartialBodyIsStagedTitleOnlyAndReadAgain() throws {
         try MailDiskFixture.makeFixture(home)
         try MailDiskFixture.makeAccounts(home)
-        try MailDiskFixture.putEmlx(home, mailboxURL: Self.inboxA, rowid: 1, body: "half", partial: true)
+        try putPartialWithoutText(rowid: 1)
         let collect = Collect()
         let first = pass(collect.sink, body: nil)
         let one = try XCTUnwrap(byID(collect.records)["1"])
@@ -568,6 +599,8 @@ final class MailDiskCrawlTests: XCTestCase {
         XCTAssertEqual(first.bodiesMissing, 11)
 
         try MailDiskFixture.putEmlx(home, mailboxURL: Self.inboxA, rowid: 1, body: "whole body now")
+        try FileManager.default.removeItem(at: MailDiskFixture.messagesFolder(home, mailboxURL: Self.inboxA, rowid: 1)
+            .appendingPathComponent("1.partial.emlx"))
         collect.reset()
         let second = pass(collect.sink, body: nil)
         XCTAssertEqual(collect.records.map(\.id), ["1"], "only the body that arrived is staged again")
@@ -576,6 +609,21 @@ final class MailDiskCrawlTests: XCTestCase {
 
         collect.reset()
         XCTAssertEqual(pass(collect.sink, body: nil).recordsStaged, 0)
+    }
+
+    // asm-r7d5kp: the crawl's body reader serves a partial file that holds the text, through the
+    // same rule as mail.disk_message_get, and refuses one whose text part is emptied out
+    func testTheBodyReaderServesAPartialFileThatHoldsTheText() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.putEmlx(home, mailboxURL: Self.inboxA, rowid: 1, body: "text of a partial file", partial: true)
+        try putPartialWithoutText(rowid: 2)
+        let read = MailDiskCrawl.fileBodies(source: source)
+        func row(_ id: Int64) -> MailEmlxIdentity {
+            MailEmlxIdentity(rowid: id, remoteID: id, dateSent: nil, sender: nil, messageID: MailDiskFixture.messageID(id))
+        }
+        XCTAssertEqual(try read(1, row(1), Self.inboxA).get(), "text of a partial file")
+        XCTAssertEqual(read(2, row(2), Self.inboxA).failureToken, "partial")
+        XCTAssertEqual(read(3, row(3), Self.inboxA).failureToken, "missing")
     }
 
     // int-20h904#ac1: a body that never arrives is read at most maxBodyRetries times.
@@ -642,5 +690,12 @@ final class MailDiskCrawlTests: XCTestCase {
         for error in MailDiskReadError.allCases {
             XCTAssertEqual(MailDiskCrawlStop(error).token, error.token)
         }
+    }
+}
+
+private extension Result where Failure == MailEmlxReadError {
+    var failureToken: String? {
+        if case .failure(let error) = self { return error.token }
+        return nil
     }
 }

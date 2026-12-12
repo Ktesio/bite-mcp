@@ -331,7 +331,10 @@ final class MailDiskRPCTests: XCTestCase {
         "Content-Transfer-Encoding: base64", "", "aGVsbG8=", "--b1--", "",
     ].joined(separator: "\r\n")
 
+    /// Every file here is row 1's, so it carries the Message-ID the fixture
+    /// stores for row 1: a file is served only when it proves to be the row's message.
     private static func emlx(_ message: String = message) -> Data {
+        let message = "Message-ID: \(MailDiskFixture.messageID(1))\r\n" + message
         let plist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n"
         return Data("\(message.utf8.count)\n\(message)\(plist)".utf8)
     }
@@ -360,7 +363,7 @@ final class MailDiskRPCTests: XCTestCase {
         assertShape(m, required: ["id": "String", "mailbox": "String", "subject": "String", "from": "String",
                                   "date": "String", "read": "Bool", "flagged": "Bool", "content": "String"],
                     optional: ["to": "[String]", "date_received": "String", "attachments": "[Any]",
-                               "body_truncated": "Bool"])
+                               "body_truncated": "Bool", "partial": "Bool"])
         XCTAssertEqual(m["id"] as? String, "1")
         XCTAssertEqual(m["mailbox"] as? String, "INBOX")
         XCTAssertEqual(m["subject"] as? String, "Quarterly Report")
@@ -370,6 +373,7 @@ final class MailDiskRPCTests: XCTestCase {
         XCTAssertEqual(m["read"] as? Bool, false)
         XCTAssertEqual(m["date"] as? String, D.format(Date(timeIntervalSince1970: TimeInterval(MailDiskFixture.t0 + 100))))
         XCTAssertNil(m["body_truncated"], "only added when true")
+        XCTAssertNil(m["partial"], "only added for a partial file")
         let atts = try XCTUnwrap(m["attachments"] as? [[String: Any]])
         XCTAssertEqual(atts.count, 1)
         assertShape(atts[0], required: ["name": "String", "index": "Int", "size": "Int"])
@@ -399,8 +403,12 @@ final class MailDiskRPCTests: XCTestCase {
         try MailDiskFixture.makeAccounts(home)
         // not downloaded: no file at all, and a message the database does not have
         expectFallback("missing", [get(["id": "1"]), get(["id": "987654"])])
-        // partial
-        let partial = try put("1.partial.emlx")
+        // partial, without the text: no body, or its text part emptied out
+        let partial = try put("1.partial.emlx", Self.emlx("Subject: s\r\nFrom: a@example.com\r\n\r\n"))
+        expectFallback("partial", [get(["id": "1"])])
+        try put("1.partial.emlx", Self.emlx(Self.message.replacingOccurrences(
+            of: "Content-Type: text/plain; charset=utf-8\r\n\r\nNumbers inside.",
+            with: "Content-Type: text/plain; charset=utf-8\r\nX-Apple-Content-Length: 15\r\n")))
         expectFallback("partial", [get(["id": "1"])])
         try FileManager.default.removeItem(at: partial)
         // unreadable
@@ -420,6 +428,34 @@ final class MailDiskRPCTests: XCTestCase {
         try handle.truncate(atOffset: UInt64(MailEmlxLocate.maxFileBytes + 1))
         try handle.close()
         expectFallback("too_large", [get(["id": "1"])])
+        XCTAssertEqual(appleEventUses, 0)
+    }
+
+    // asm-r7d5kp: a partial file that holds the text is served from disk with partial: true;
+    // an attachment Mail emptied out is listed at its index with a size from its header
+    func testAPartialFileWithItsTextIsServedAndSaysPartial() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let emptied = Self.message.replacingOccurrences(
+            of: "Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=",
+            with: "Content-Transfer-Encoding: base64\r\nX-Apple-Content-Length: 4000\r\n")
+        XCTAssertNotEqual(emptied, Self.message)
+        try put("1.partial.emlx", Self.emlx(emptied))
+        let reply = get(["id": "1"])
+        XCTAssertEqual(reply["source"] as? String, "disk")
+        let m = try XCTUnwrap(reply["message"] as? [String: Any])
+        XCTAssertEqual(m["partial"] as? Bool, true)
+        XCTAssertEqual(m["content"] as? String, "Numbers inside.")
+        XCTAssertEqual(m["subject"] as? String, "Quarterly Report")
+        let atts = try XCTUnwrap(m["attachments"] as? [[String: Any]])
+        XCTAssertEqual(atts.map { $0["name"] as? String }, ["q.pdf"])
+        XCTAssertEqual(atts.map { $0["index"] as? Int }, [0])
+        XCTAssertEqual(atts.map { $0["size"] as? Int }, [3000])
+        // the full file, once there, is read instead and says nothing of partial
+        try put("1.emlx")
+        try FileManager.default.removeItem(at: messageDir().appendingPathComponent("1.partial.emlx"))
+        let full = try XCTUnwrap(get(["id": "1"])["message"] as? [String: Any])
+        XCTAssertNil(full["partial"])
         XCTAssertEqual(appleEventUses, 0)
     }
 

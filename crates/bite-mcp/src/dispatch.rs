@@ -742,7 +742,8 @@ fn as_json<T: serde::Serialize>(report: T) -> Result<Value, BiteError> {
 
 /// One of the four Mail reads: the helper's disk method first
 /// (int-gjwx9v, int-p4r0ks), and on a fallback the existing path (the entity
-/// index for a search, then the live call) with `disk_fallback` added to its reply.
+/// index for a search, then the live call) with `disk_fallback` added to its reply,
+/// or to the message of the error it ends in.
 fn mail_read(handle: &mut BridgeHandle, tool: &str, params: Value) -> Result<Value, BiteError> {
     let token = match crate::maildisk::ask_handle(handle, tool, &params) {
         Some(crate::maildisk::Outcome::Served(value)) => return Ok(value),
@@ -760,7 +761,12 @@ fn mail_read(handle: &mut BridgeHandle, tool: &str, params: Value) -> Result<Val
     };
     let value = match indexed {
         Some(v) => v,
-        None => call(handle, tool, params)?,
+        None => call(handle, tool, params).map_err(|mut e| {
+            if let Some(token) = &token {
+                e.0.message = crate::maildisk::error_message(&e.0.message, token);
+            }
+            e
+        })?,
     };
     Ok(match token {
         Some(token) => crate::maildisk::annotate(tool, value, &token, false),

@@ -537,3 +537,75 @@ fn with_the_disk_ready_no_apple_event_is_sent_for_any_of_the_four_reads() {
     let result = loud.response("mail_message_get", json!({ "id": "1", "force_live": true }));
     assert!(result.to_string().contains("apple_events_used"), "{result}");
 }
+
+#[test]
+fn an_error_on_the_existing_path_still_says_why_the_disk_was_skipped_through_mcp() {
+    let mut mcp = Mcp::start(&[
+        ("BITE_FAKE_MAIL_DISK", "no_access"),
+        ("BITE_FAKE_FAIL_APPLE_EVENTS", "1"),
+    ]);
+    for (tool, params) in [
+        ("mail_accounts", args("mail_accounts")),
+        ("mail_mailboxes_list", args("mail_mailboxes_list")),
+        ("mail_messages_search", args("mail_messages_search")),
+        // the search's other way to Apple Events: the empty-index degrade
+        ("mail_messages_search", json!({ "mailbox": "INBOX" })),
+        ("mail_message_get", json!({ "id": "1", "force_live": true })),
+    ] {
+        let response = mcp.response(tool, params);
+        assert_eq!(response["error"]["code"], json!(-32000), "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains("apple_events_used"), "{tool}: {message}");
+        assert!(
+            message.ends_with("; disk_fallback: no_access"),
+            "{tool}: {message}"
+        );
+    }
+}
+
+/// The CLI has no working way past the live gate while the index is empty, so
+/// one Mail row is staged and ingested first: then the reads go live.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_error_on_the_existing_path_still_says_why_the_disk_was_skipped_through_the_cli() {
+    let home = tempfile::Builder::new()
+        .prefix("bite-mail-disk-")
+        .tempdir()
+        .expect("isolated data dir");
+    let batches = home.path().join("Library/Application Support/bite/batches");
+    std::fs::create_dir_all(&batches).unwrap();
+    let at: u64 = 1_900_000_000_000;
+    let row = json!({
+        "app": "mail", "id": "m1", "account": "Fake", "container": "INBOX",
+        "title": "Hello", "content": "hello there", "participants": "a@example.com",
+        "start_ms": at, "updated_ms": at,
+    });
+    std::fs::write(batches.join("crawl-1-0.jsonl"), format!("{row}\n")).unwrap();
+    let status = cli(home.path(), &[], &["index", "status"]);
+    assert_eq!(status["pending_batches"], json!(0), "{status}");
+    for verb in [
+        &["mail", "accounts"][..],
+        &["mail", "mailboxes"],
+        &["mail", "get", "1"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bite"))
+            .args(verb)
+            .env("BITE_HELPER_BIN", common::fake_helper_path())
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("BITE_FAKE_MAIL_DISK", "no_access")
+            .env("BITE_FAKE_FAIL_APPLE_EVENTS", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run bite");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{verb:?}: {stderr}");
+        // the reason ends the message; the rendered line puts the code after it
+        assert!(
+            stderr
+                .trim_end()
+                .ends_with("; disk_fallback: no_access (apple_events_used)"),
+            "{verb:?}: {stderr}"
+        );
+    }
+}

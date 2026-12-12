@@ -112,7 +112,7 @@ extension MailDiskReader {
         let rows: [EmlxRow]
         do {
             rows = try withEnvelope { db, _ in
-                try emlxRows(db, Self.emlxSelect + "WHERE m.deleted = 0 ORDER BY m.ROWID DESC LIMIT ?1", [Int64(n)])
+                try emlxRows(db, "WHERE m.deleted = 0 ORDER BY m.ROWID DESC LIMIT ?1", [Int64(n)])
             }
         } catch {
             return failed((error as? MailDiskReadError)?.token ?? MailDiskReadError.queryError.token)

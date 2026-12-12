@@ -16,7 +16,9 @@
 //     within the horizon, one cheap SELECT per page. A row not in the
 //     snapshot (new above the watermark, or unknown) or whose mailbox,
 //     account, read or flagged differ from it is staged in full: subject,
-//     sender, To recipients and the `.emlx` body. A row whose body was
+//     sender, To recipients and the `.emlx` body (only from a file whose
+//     headers prove it is the row's message, `MailEmlxLocate.fetch`; the
+//     record's key stays the row id). A row whose body was
 //     missing is re-read on later passes, at most `maxBodyRetries` times.
 //  3. Removals, in batches of their own after every record batch: a row in
 //     the snapshot that the sweep did not see live is a removal record,
@@ -159,9 +161,10 @@ public struct MailDiskCrawlSink {
     }
 }
 
-/// The plain-text body of one message, from its row id and its mailbox url;
-/// a failure is the locator's or the parser's token.
-public typealias MailDiskCrawlBody = (_ rowid: Int64, _ fileNumber: Int64, _ mailboxURL: String) -> Result<String, MailEmlxReadError>
+/// The plain-text body of one message, from its row id, what its row says of
+/// it (the candidate file numbers and the facts its file must match) and its
+/// mailbox url; a failure is the locator's or the parser's token.
+public typealias MailDiskCrawlBody = (_ rowid: Int64, _ identity: MailEmlxIdentity, _ mailboxURL: String) -> Result<String, MailEmlxReadError>
 
 public enum MailDiskCrawl {
     /// Rows the sweep reads per page (one read-only open of the database each).
@@ -223,13 +226,17 @@ public enum MailDiskCrawl {
         if !MailCrawler.atomicReplace(tmp: tmp, dst: url) { try? FileManager.default.removeItem(at: tmp) }
     }
 
-    /// Bodies read from Mail's files: the `.emlx` found by the locator (a
-    /// partial file is `partial`), parsed, its plain text. Each file read is
-    /// bounded by `MailEmlxLocate.fileDeadlineMs`.
+    /// Bodies read from Mail's files: the `.emlx` that
+    /// `MailEmlxLocate.fetch` proves is the row's message (the same check
+    /// `mail.disk_message_get` makes), served by
+    /// `MailEmlxLocate.message(_:partial:)` (a partial file that does not
+    /// hold the text is `partial`), its plain text. Each message's file
+    /// stage, every candidate read included, is bounded by
+    /// `MailEmlxLocate.fileDeadlineMs`.
     public static func fileBodies(source: MailDiskReadSource,
                                   layout: MailEmlxLayout = .standard) -> MailDiskCrawlBody {
         var root: Result<String, MailEmlxReadError>?
-        return { _, rowid, url in
+        return { _, identity, url in
             if root == nil {
                 switch MailDisk.locate(home: source.home) {
                 case .success(let found): root = .success(found.folder)
@@ -244,14 +251,14 @@ public enum MailDiskCrawl {
             case .none: return .failure(.notFound)
             }
             let fetched = MailDisk.within(ms: MailEmlxLocate.fileDeadlineMs) {
-                MailEmlxLocate.fetch(rowid: rowid, mailboxURL: url, root: base, layout: layout)
+                MailEmlxLocate.fetch(identity: identity, mailboxURL: url, root: base, layout: layout)
             }
             switch fetched {
             case .none: return .failure(.unreadable)
             case .some(.failure(let e)): return .failure(e)
-            case .some(.success(let (data, _))):
-                do { return .success(try MailEmlx.parse(data).body) } catch let e as MailEmlxError {
-                    return .failure(MailEmlxReadError(e))
+            case .some(.success(let (data, _, partial))):
+                do { return .success(try MailEmlxLocate.message(data, partial: partial).body) } catch let e as MailEmlxReadError {
+                    return .failure(e)
                 } catch {
                     return .failure(.malformed)
                 }
@@ -384,7 +391,9 @@ public enum MailDiskCrawl {
                 staged += 1
                 var entry = current
                 let content: String?
-                switch readBody(row.rowid, MailEmlxLocate.fileNumber(rowid: row.rowid, remoteID: row.remoteID, mailboxURL: box.url), box.url) {
+                let identity = MailEmlxIdentity(rowid: row.rowid, remoteID: row.remoteID, dateSent: row.dateSec,
+                                                sender: full.address, messageID: full.messageID, subject: full.title)
+                switch readBody(row.rowid, identity, box.url) {
                 case .success(let text): content = text
                 case .failure:
                     content = nil
@@ -474,6 +483,10 @@ public enum MailDiskCrawl {
     struct FullRow {
         let title: String
         let sender: String
+        /// The sender's bare address, for matching the message's file; nil when none.
+        let address: String?
+        /// The stored Message-ID (`MailDiskReader.hasStoredMessageID`); nil when none.
+        let messageID: String?
     }
 
     struct PageRead {
@@ -545,7 +558,7 @@ public enum MailDiskCrawl {
                                            read: row.read, flagged: row.flagged, bodyTries: 0)
             if needs(now, old[row.rowid], restageAll: restageAll) != nil { wanted.append(row.rowid) }
         }
-        let full = try fullRows(db, wanted)
+        let full = try fullRows(db, wanted, storedID: wanted.isEmpty ? false : MailDiskReader.hasStoredMessageID(db))
         let recipients = try reader.toRecipients(db, wanted)
         return PageRead(sweep: sweep, full: full, recipients: recipients, names: names, boxes: boxes,
                         asked: asked, unresolvable: unresolvable)
@@ -599,19 +612,23 @@ public enum MailDiskCrawl {
 
     /// Subject (prefix and all) and sender ("Name <address>" or the
     /// address), each at most `MailDiskReader.maxText` characters, as the
-    /// reader's search gives them.
-    static func fullRows(_ db: OpaquePointer, _ ids: [Int64]) throws -> [Int64: FullRow] {
+    /// reader's search gives them; and for matching the message's file, the
+    /// sender's bare address and, with `storedID`, the stored Message-ID.
+    static func fullRows(_ db: OpaquePointer, _ ids: [Int64], storedID: Bool = false) throws -> [Int64: FullRow] {
         guard !ids.isEmpty else { return [:] }
         var out: [Int64: FullRow] = [:]
-        let sql = "SELECT m.ROWID, \(MailDiskReader.subjectExpr), a.address, a.comment FROM messages m "
+        let sql = "SELECT m.ROWID, \(MailDiskReader.subjectExpr), a.address, a.comment"
+            + (storedID ? ", g.message_id_header" : "") + " FROM messages m "
             + "LEFT JOIN subjects s ON s.ROWID = m.subject LEFT JOIN addresses a ON a.ROWID = m.sender "
+            + (storedID ? "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id " : "")
             + "WHERE m.ROWID IN (" + Array(repeating: "?", count: ids.count).joined(separator: ",") + ")"
         try each(db, sql, ids) { stmt in
             let address = text(stmt, 2) ?? ""
             let comment = text(stmt, 3) ?? ""
             out[sqlite3_column_int64(stmt, 0)] = FullRow(
                 title: String((text(stmt, 1) ?? "").prefix(MailDiskReader.maxText)),
-                sender: String((comment.isEmpty ? address : "\(comment) <\(address)>").prefix(MailDiskReader.maxText)))
+                sender: String((comment.isEmpty ? address : "\(comment) <\(address)>").prefix(MailDiskReader.maxText)),
+                address: text(stmt, 2), messageID: storedID ? text(stmt, 4) : nil)
         }
         return out
     }

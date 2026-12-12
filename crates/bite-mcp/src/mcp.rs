@@ -438,9 +438,11 @@ fn handle_request(state: &ServerState, method: &str, params: &Value) -> Result<V
                 }))
             })();
             match disk_fallback {
-                Some(token) => {
-                    result.map(|r| crate::maildisk::annotate_tool_result(name, r, &token))
-                }
+                Some(token) => result
+                    .map(|r| crate::maildisk::annotate_tool_result(name, r, &token))
+                    .map_err(|(code, message)| {
+                        (code, crate::maildisk::error_message(&message, &token))
+                    }),
                 None => result,
             }
         }
