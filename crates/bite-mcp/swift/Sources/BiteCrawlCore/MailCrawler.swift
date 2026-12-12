@@ -41,17 +41,30 @@ public struct CrawlRecord: Codable {
     public var completed: Bool?
     public var priority: Int?
     public var props: String?
+    /// `true` on a removal record: the item with this (app, account, id)
+    /// left the app and its index row goes (int-20h904 ac4). Omitted when
+    /// nil, so every other record encodes as before.
+    public var removed: Bool?
 
     public init(app: String, id: String, account: String?, container: String?,
                 title: String?, content: String?, participants: String?,
                 start_ms: Int64?, end_ms: Int64?, updated_ms: Int64?,
                 read: Bool?, flagged: Bool?, junk: Bool?, completed: Bool?,
-                priority: Int?, props: String?) {
+                priority: Int?, props: String?, removed: Bool? = nil) {
         self.app = app; self.id = id; self.account = account; self.container = container
         self.title = title; self.content = content; self.participants = participants
         self.start_ms = start_ms; self.end_ms = end_ms; self.updated_ms = updated_ms
         self.read = read; self.flagged = flagged; self.junk = junk
         self.completed = completed; self.priority = priority; self.props = props
+        self.removed = removed
+    }
+
+    /// A removal record: `{"app", "id", "account", "removed": true}` and
+    /// nothing else.
+    public static func removal(app: String, account: String?, id: String) -> CrawlRecord {
+        CrawlRecord(app: app, id: id, account: account, container: nil, title: nil, content: nil,
+                    participants: nil, start_ms: nil, end_ms: nil, updated_ms: nil, read: nil,
+                    flagged: nil, junk: nil, completed: nil, priority: nil, props: nil, removed: true)
     }
 }
 

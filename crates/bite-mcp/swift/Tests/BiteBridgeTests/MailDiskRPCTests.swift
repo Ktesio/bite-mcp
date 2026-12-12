@@ -279,8 +279,10 @@ final class MailDiskRPCTests: XCTestCase {
         let reader = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailDiskRead.swift"), encoding: .utf8)
         let emlx = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailEmlx.swift"), encoding: .utf8)
         let locate = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailEmlxLocate.swift"), encoding: .utf8)
+        // int-20h904#ac1: the crawl's disk pass is held to the same rule
+        let crawl = try String(contentsOf: sources.appendingPathComponent("BiteCrawlCore/MailDiskCrawl.swift"), encoding: .utf8)
         for (name, whole) in [("MailDiskRPC", rpc), ("MailDiskRead", reader), ("MailEmlx", emlx),
-                              ("MailEmlxLocate", locate)] {
+                              ("MailEmlxLocate", locate), ("MailDiskCrawl", crawl)] {
             // comments may name what the code must not use
             let text = whole.split(separator: "\n", omittingEmptySubsequences: false)
                 .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
