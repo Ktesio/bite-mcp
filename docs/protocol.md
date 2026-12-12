@@ -629,11 +629,10 @@ returns), a decimal string; any other id, or a `mailbox` or `account` that is
 not the message's own, is a fallback (`unsupported`), never another message.
 The helper finds the message's `.emlx` file (the mailbox's folder under
 `~/Library/Mail/V<n>`, then the `Data` subfolders its file number implies,
-then a bounded search), reads it and parses it. Mail names the file by the
+and nowhere else), reads it and parses it. Mail names the file by the
 message's `remote_id` (the IMAP uid) where it has one, and by the row id
 where it has none outside IMAP; an IMAP message with no uid, or a uid whose
-file is in two store folders, is `missing`. The search looks only in
-`Messages` folders and never inside `Attachments`. The reply is the Apple Events
+file is in two store folders, is `missing`. The reply is the Apple Events
 `mail.message_get` shape (`message` with `id`, `mailbox`, `subject`, `from`,
 `date`, `read`, `flagged`, `to`, `content`, `date_received`, `attachments`)
 plus `source: "disk"`; `attachments` entries also carry `size` (the decoded
@@ -658,8 +657,7 @@ default 5; a bad value is ignored) prints one JSON object and exits 0
 whatever happens: `state`, `count`, `elapsed_ms`, `stopped` and `messages`,
 one entry per newest message with `found`, `kind` (`emlx`, `partial`,
 `missing`), `shape` (the path with each folder reduced to a class such as
-`uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed` or
-`search`), `size` (a class such as `<100KB`) and `reason`. No subject,
+`uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed`), `size` (a class such as `<100KB`) and `reason`. No subject,
 address, name, id or real path is ever printed.
 
 `bite-crawl --mail-disk-probe --emlx-census [--emlx-count N]` is for when

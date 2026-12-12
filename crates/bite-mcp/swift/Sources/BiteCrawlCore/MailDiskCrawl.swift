@@ -226,10 +226,9 @@ public enum MailDiskCrawl {
     /// Bodies read from Mail's files: the `.emlx` found by the locator (a
     /// partial file is `partial`), parsed, its plain text. Each file read is
     /// bounded by `MailEmlxLocate.fileDeadlineMs`.
-    public static func fileBodies(source: MailDiskReadSource, layout: MailEmlxLayout = .standard,
-                                  bounds: MailEmlxSearchBounds = .standard) -> MailDiskCrawlBody {
+    public static func fileBodies(source: MailDiskReadSource,
+                                  layout: MailEmlxLayout = .standard) -> MailDiskCrawlBody {
         var root: Result<String, MailEmlxReadError>?
-        let clock = source.clock
         return { _, rowid, url in
             if root == nil {
                 switch MailDisk.locate(home: source.home) {
@@ -245,8 +244,7 @@ public enum MailDiskCrawl {
             case .none: return .failure(.notFound)
             }
             let fetched = MailDisk.within(ms: MailEmlxLocate.fileDeadlineMs) {
-                MailEmlxLocate.fetch(rowid: rowid, mailboxURL: url, root: base, layout: layout, bounds: bounds,
-                                     budget: MailDiskBudget(ms: MailEmlxLocate.fileDeadlineMs, clock: clock))
+                MailEmlxLocate.fetch(rowid: rowid, mailboxURL: url, root: base, layout: layout)
             }
             switch fetched {
             case .none: return .failure(.unreadable)
