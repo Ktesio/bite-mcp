@@ -111,6 +111,7 @@ public final class CrawlState {
     private var mailboxFilterActive = false
     private var jobWatermarkMs: Int64?
     private var watermarkFromCatchUpOnly = false
+    private var mailSourceValue: (source: String, reason: String?)?
     private let cancelSem = DispatchSemaphore(value: 0)
 
     public init() {}
@@ -155,6 +156,20 @@ public final class CrawlState {
     public var isWatermarkFromCatchUpOnly: Bool {
         lock.lock(); defer { lock.unlock() }
         return watermarkFromCatchUpOnly
+    }
+
+    /// What this pass reads Mail through (`mail_source`, `disk` or
+    /// `apple_events`) and, for Apple Events, why the disk was not used
+    /// (`mail_source_reason`, a token). Set by `MailCrawler.runMailPass`
+    /// for a pass over all of Mail; nil leaves the file's pair as it is.
+    public func setMailSource(_ source: String?, reason: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        mailSourceValue = source.map { ($0, reason) }
+    }
+
+    public var mailSource: (source: String, reason: String?)? {
+        lock.lock(); defer { lock.unlock() }
+        return mailSourceValue
     }
 
     public func stop() {
@@ -387,6 +402,19 @@ public enum MailCrawler {
         return (state, at)
     }
 
+    /// The `mail_source` the state file holds (`disk` or `apple_events`)
+    /// and its `mail_source_reason` token (a `MailDiskCrawlStop` token, nil
+    /// when absent or outside the vocabulary); nil when it holds no source
+    /// or one outside the two, and then no reason is kept either.
+    static func existingMailSource() -> (source: String, reason: String?)? {
+        guard let data = try? Data(contentsOf: statePath()),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let source = obj["mail_source"] as? String,
+              source == mailSourceDisk || source == mailSourceAppleEvents else { return nil }
+        let reason = (obj["mail_source_reason"] as? String).flatMap { MailDiskCrawlStop(rawValue: $0)?.token }
+        return (source, source == mailSourceAppleEvents ? reason : nil)
+    }
+
     /// `reason` and `probe` (additive keys, dec-39q2g1) are written only
     /// when given: they describe this one write, so a later `running` or
     /// `done` carries none. The one exception is a `blocked` write that
@@ -503,6 +531,15 @@ public enum MailCrawler {
         if let disk = (coversAllMail ? MailDiskLog.shared.stamped() : nil) ?? existingMailDisk() {
             dict["mail_disk"] = disk.state.rawValue
             if let at = disk.atMs { dict["mail_disk_at_ms"] = at }
+        }
+        // What the pass read Mail through (`mail_source`, int-20h904) and,
+        // on Apple Events, why not the disk (`mail_source_reason`): set by
+        // `runMailPass` for a pass over all of Mail, then kept like the
+        // cursor; a bulk job or a filtered crawl copies the file's pair.
+        // Absent in a file no such pass wrote (unknown).
+        if let source = (coversAllMail ? CrawlState.shared.mailSource : nil) ?? existingMailSource() {
+            dict["mail_source"] = source.source
+            if let why = source.reason { dict["mail_source_reason"] = why }
         }
         var block = (reason: reason, probe: probe)
         if state == "blocked" && reason == nil && probe == nil {
@@ -1937,15 +1974,193 @@ public enum MailCrawler {
     /// batch sequence counter so mirror crawls continue the same job's
     /// numbering instead of colliding with mail batches. jobID comes from
     /// the caller — one source of truth for the state file and batch names.
+    ///
+    /// The Mail part is `runMailPass`: the disk pass when the probe this
+    /// pass began with (`MailDiskLog`) says `ready`, else the Apple Events
+    /// crawl (`runJob`). The disk pass stages through the same staging dir,
+    /// job id and `seq` as the mirrors after it, needs no access to Mail and
+    /// sends no Apple Event; with `--no-body` it reads no `.emlx` file (a
+    /// new row is staged title-only and its body read by a later pass, a
+    /// changed row whose body is indexed is held, so no body is wiped).
     public static func runCrawlWorker(jobID: String, windowDays: Int, storeBody: Bool,
                                       mailboxFilter: String?, forceFull: Bool,
                                       progress: @escaping (String, Int, Int) -> Void)
         -> (state: String, seq: SeqCounter) {
         let seq = SeqCounter(0)
         writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil)
-        let terminal = runJob(jobID: jobID, windowDays: windowDays, storeBody: storeBody,
-                              mailboxFilter: mailboxFilter, forceFull: forceFull,
-                              seq: seq, progress: progress)
+        let terminal = runMailPass(
+            jobID: jobID, mailboxFilter: mailboxFilter, forceFull: forceFull,
+            probe: MailDiskLog.shared.current(), snapshot: MailDiskCrawl.snapshotURL(),
+            disk: { snapshot in
+                let staging = stagingDir()
+                sweepStaleTmp(at: staging)
+                // the probe said ready moments ago; the pass's own opens
+                // still stop with a typed reason if that changed since
+                return MailDiskCrawl.run(probe: { .ready },
+                                         body: storeBody ? nil : { _, _ in .failure(.missing) },
+                                         snapshot: snapshot,
+                                         sink: .staging(staging, jobID: jobID, seq: seq),
+                                         isCancelled: { CrawlState.shared.isCancelled },
+                                         progress: { rows, staged in progress("running", rows, staged) })
+            },
+            appleEvents: {
+                runJob(jobID: jobID, windowDays: windowDays, storeBody: storeBody,
+                       mailboxFilter: mailboxFilter, forceFull: forceFull,
+                       seq: seq, progress: progress)
+            },
+            progress: progress)
         return (terminal, seq)
+    }
+
+    // ── the Mail pass: from disk, or through Apple Events (int-20h904) ──
+
+    /// `mail_source` of a pass that read Mail's own files.
+    public static let mailSourceDisk = "disk"
+    /// `mail_source` of a pass that ran the Apple Events crawl.
+    public static let mailSourceAppleEvents = "apple_events"
+
+    /// The window label and the log line naming a pass's source: tokens
+    /// only, never a path, account or mailbox.
+    public static func mailPassLabel(_ source: String, reason: String? = nil) -> String {
+        reason.map { "mail pass: \(source) (\($0))" } ?? "mail pass: \(source)"
+    }
+
+    static func logMailPass(_ line: String) {
+        FileHandle.standardError.write(Data("[worker] \(line)\n".utf8))
+    }
+
+    /// How a disk pass ended for `runMailPass`.
+    enum DiskPassOutcome: Equatable {
+        /// The terminal state written: `done`, `cancelled` or `failed`.
+        case finished(String)
+        /// Stopped before it could finish with a not-ready reason: this pass
+        /// runs the Apple Events crawl instead.
+        case fellBack(MailDiskCrawlStop)
+    }
+
+    /// The Mail part of one crawl pass, disk or Apple Events (int-20h904#ac1,
+    /// #ac5). Returns the terminal state, as `runJob` does.
+    ///
+    /// Only a pass over all of Mail may read the disk: a bulk job (`bulk-*`)
+    /// and a crawl filtered to one mailbox run `appleEvents` and leave
+    /// `mail_source` as the file holds it. For a pass over all of Mail:
+    ///
+    /// - `probe` (the state `MailDiskLog` holds for this pass) is `ready`:
+    ///   `disk` runs with `snapshot`, which holds the disk watermark (no
+    ///   copy of it goes in the crawl state). The snapshot is deleted first,
+    ///   so the pass re-stages every live row of the horizon, on `--full`
+    ///   (`forceFull`) and when the state has no usable `mail_completed_at`
+    ///   (a first crawl, a wiped or rebuilt index, whose rows a kept snapshot
+    ///   would wrongly say are there), as the Apple Events crawl resets its
+    ///   backfill cursor then; otherwise it resumes from it, whatever passes
+    ///   ran in between. Finished: `done` with `mail_completed_at` stamped
+    ///   with the pass's start and every backfill key dropped (the disk
+    ///   covers the horizon in one pass), or, when rows were left to the
+    ///   next pass by the row budget, the same stamp with the backfill
+    ///   cursor started over at it (`backfill_edge_ms` = the stamp,
+    ///   `backfill_complete: false`: pending until a disk pass completes, and
+    ///   a whole-horizon backfill for an Apple Events pass that takes
+    ///   over); `cancelled` as the Apple Events crawl writes it; a
+    ///   batch or snapshot that could not be written is `failed`, counted.
+    ///   Any other stop (a not-ready reason, `query_error`, `too_many_rows`,
+    ///   `suspicious_removal`) falls back to Apple Events for this pass.
+    /// - not `ready` (or no probe ran): Apple Events, as before.
+    ///
+    /// Every Apple Events pass writes `mail_source: apple_events` with the
+    /// reason as `mail_source_reason`; a disk pass `mail_source: disk`. An
+    /// Apple Events pass after a disk pass finds a watermark and no cursor,
+    /// which it reads as a backfill already complete (the disk covered the
+    /// horizon), so it walks the delta only and no stale cursor of an
+    /// earlier Apple Events pass survives a finished disk pass.
+    static func runMailPass(jobID: String, mailboxFilter: String?, forceFull: Bool,
+                            probe: MailDiskState?, snapshot: URL,
+                            nowMs: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+                            disk: (URL) -> MailDiskCrawlResult,
+                            appleEvents: () -> String,
+                            progress: (String, Int, Int) -> Void) -> String {
+        CrawlState.shared.setMailboxFiltered(mailboxFilter != nil)
+        guard mailboxFilter == nil, !jobID.hasPrefix("bulk-") else { return appleEvents() }
+        var fallback: String?
+        if let probe {
+            if let notReady = MailDiskCrawlStop(probe) {
+                fallback = notReady.token
+            } else {
+                switch diskPass(jobID: jobID, forceFull: forceFull, snapshot: snapshot, nowMs: nowMs,
+                                disk: disk, progress: progress) {
+                case .finished(let terminal): return terminal
+                case .fellBack(let stop): fallback = stop.token
+                }
+            }
+        }
+        CrawlState.shared.setMailSource(mailSourceAppleEvents, reason: fallback)
+        let label = mailPassLabel(mailSourceAppleEvents, reason: fallback)
+        logMailPass(label)
+        writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: label)
+        return appleEvents()
+    }
+
+    /// One disk pass and its terminal write; see `runMailPass`.
+    static func diskPass(jobID: String, forceFull: Bool, snapshot: URL, nowMs: () -> Int64,
+                         disk: (URL) -> MailDiskCrawlResult,
+                         progress: (String, Int, Int) -> Void) -> DiskPassOutcome {
+        let started = nowMs()
+        if forceFull || usableWatermark(nowMs: started, existingMailCompletedAtMs()) == nil {
+            try? FileManager.default.removeItem(at: snapshot)
+        }
+        // only this pass's own finish stamps the watermark: a `done` written
+        // after it (the post-mirror one) keeps that stamp, or the file's
+        CrawlState.shared.setJobWatermark(nil)
+        CrawlState.shared.setWatermarkFromCatchUpOnly(true)
+        CrawlState.shared.setMailSource(mailSourceDisk)
+        let label = mailPassLabel(mailSourceDisk)
+        logMailPass(label)
+        writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: label)
+
+        let result = disk(snapshot)
+        let processed = result.rowsRead
+        let found = result.recordsStaged
+        func terminal(_ state: String, window: String?, cursor: BackfillCursor? = nil) -> DiskPassOutcome {
+            let counters = terminalCounters(state: state, previousFailures: existingFailureCount(),
+                                            previousSkipped: existingSkippedCount(), newSkips: 0)
+            if let cursor {
+                // the Apple Events retry cap and its gaps never outlive a
+                // finished disk pass: it read every live row of the horizon
+                writeState(jobID: jobID, state: state, processed: processed, found: found, window: window,
+                           failures: counters.failures, skipped: counters.skipped, watermarkMs: started,
+                           backfill: cursor, skips: BackfillSkips())
+            } else {
+                writeState(jobID: jobID, state: state, processed: processed, found: found, window: window,
+                           failures: counters.failures, skipped: counters.skipped)
+            }
+            progress(state, processed, found)
+            return .finished(state)
+        }
+        switch result.stopped {
+        case nil:
+            CrawlState.shared.tally(processedAdd: processed, foundAdd: found)
+            logMailPass("mail pass: disk done rows=\(processed) staged=\(found) removed=\(result.removed) "
+                        + "deferred=\(result.deferred)")
+            // complete: an empty cursor writes none of the backfill keys, and
+            // later writes copy none. Rows left to the next pass by the row
+            // budget: a cursor that starts over at the pass's start, so the
+            // status reads the backfill as pending and the indexer starts
+            // the next pass without waiting for the watermark, and an Apple
+            // Events pass that takes over walks the whole horizon as a
+            // first crawl does. The watermark is stamped either way, so the
+            // next disk pass keeps the snapshot and picks the rest up.
+            let cursor = result.complete
+                ? BackfillCursor(edgeMs: nil, complete: false)
+                : BackfillCursor(edgeMs: started, complete: false)
+            return terminal("done", window: nil, cursor: cursor)
+        case .cancelled?:
+            return terminal("cancelled", window: nil)
+        case .writeFailed?:
+            let why = mailPassLabel(mailSourceDisk, reason: MailDiskCrawlStop.writeFailed.token)
+            logMailPass(why)
+            return terminal("failed", window: why)
+        case let stop?:
+            logMailPass(mailPassLabel(mailSourceDisk, reason: stop.token))
+            return .fellBack(stop)
+        }
     }
 }

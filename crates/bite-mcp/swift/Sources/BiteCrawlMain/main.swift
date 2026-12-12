@@ -11,6 +11,15 @@
 //                               --full resets the cursor and forces the full
 //                               schedule; --skip-mirrors <a,b,...> leaves the
 //                               named mirrors out, dec-ksw310)
+//                               Mail is read from its own files on disk
+//                               instead (one pass from the snapshot's
+//                               watermark, no Apple Event, Mail need not
+//                               run) when the pass's probe says ready;
+//                               otherwise, or when the disk pass stops
+//                               with a not-ready reason, the Apple Events
+//                               crawl above. `mail_source` in the crawl
+//                               state says which (int-20h904); --full
+//                               starts the disk pass from an empty snapshot
 //   --bulk-worker --bulk-op …   one-shot bulk Mail operation
 //   --probe-mail [--ask]        doctor diagnostic (one-shot Mail OSA probe;
 //                               only --ask may show the automation dialog,
@@ -232,7 +241,8 @@ if workerMode == "crawl" {
     // probed before anything talks to Mail so it is there while Mail is
     // closed; a crawl filtered to one mailbox copies the file's instead.
     // The probe answers with a state whatever it finds and never fails the
-    // crawl.
+    // crawl. Its state also picks the pass's Mail source: `ready` runs the
+    // disk pass (MailCrawler.runMailPass), anything else Apple Events.
     if mailboxFilter == nil {
         MailDiskLog.shared.begin { MailDisk.probe(schema: false) }
     }
