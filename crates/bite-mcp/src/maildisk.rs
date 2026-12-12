@@ -184,6 +184,79 @@ pub fn ask_handle(
 mod tests {
     use super::*;
 
+    /// Every fallback token the Swift sources can emit: the cases of the
+    /// three error enums (their raw value, else the case name) and the
+    /// literals handed to `fallback(...)` in MailBridge.swift.
+    fn swift_tokens() -> std::collections::BTreeSet<String> {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("swift/Sources");
+        let read = |rel: &str| std::fs::read_to_string(base.join(rel)).expect(rel);
+        let mut out = std::collections::BTreeSet::new();
+        for (file, name) in [
+            ("BiteCrawlCore/MailDiskRead.swift", "MailDiskReadError"),
+            ("BiteCrawlCore/MailEmlx.swift", "MailEmlxError"),
+            ("BiteCrawlCore/MailEmlxLocate.swift", "MailEmlxReadError"),
+        ] {
+            let text = read(file);
+            let head = format!("enum {name}");
+            let start = text
+                .find(&head)
+                .unwrap_or_else(|| panic!("{head} in {file}"));
+            let mut cases = 0;
+            for line in text[start..].lines().skip(1) {
+                if line.starts_with('}') {
+                    break;
+                }
+                let Some(rest) = line.trim().strip_prefix("case ") else {
+                    continue;
+                };
+                let rest = rest.split("//").next().unwrap().trim();
+                let token = match rest.split_once('=') {
+                    Some((_, raw)) => raw.trim().trim_matches('"').to_string(),
+                    None => rest.to_string(),
+                };
+                out.insert(token);
+                cases += 1;
+            }
+            assert!(cases > 0, "no cases found in {name}");
+        }
+        for line in read("BiteHelper/MailBridge.swift").lines() {
+            let line = line.trim();
+            if line.starts_with("//") || line.starts_with("///") {
+                continue;
+            }
+            if line.contains("func fallback(") {
+                continue;
+            }
+            let Some(at) = line.find("fallback(") else {
+                continue;
+            };
+            let code = line[at..].split("//").next().unwrap();
+            let pieces: Vec<&str> = code.split('"').collect();
+            for i in (1..pieces.len()).step_by(2) {
+                // a literal that is a subscript key (`params["body"]`) is no token
+                if !pieces[i - 1].ends_with('[') {
+                    out.insert(pieces[i].to_string());
+                }
+            }
+        }
+        out
+    }
+
+    // int-p4r0ks#ac2: a token added on one side only fails here.
+    #[test]
+    fn the_swift_tokens_and_the_closed_set_are_the_same() {
+        let swift = swift_tokens();
+        let rust: std::collections::BTreeSet<String> =
+            FALLBACK_TOKENS.iter().map(|t| t.to_string()).collect();
+        assert!(!rust.contains(HELPER_ERROR), "helper_error is Rust-only");
+        let unknown_to_rust: Vec<_> = swift.difference(&rust).collect();
+        let unused_by_swift: Vec<_> = rust.difference(&swift).collect();
+        assert!(
+            unknown_to_rust.is_empty() && unused_by_swift.is_empty(),
+            "Swift emits {unknown_to_rust:?} that FALLBACK_TOKENS lacks; FALLBACK_TOKENS has {unused_by_swift:?} no Swift code emits"
+        );
+    }
+
     #[test]
     fn methods_map_one_to_one() {
         assert_eq!(method_for("mail_accounts"), Some("mail.disk_accounts"));

@@ -436,9 +436,12 @@ fn an_index_hit_keeps_its_source_and_gains_the_token() {
     assert_eq!(value["disk_fallback"], json!("no_access"));
 }
 
-// int-p4r0ks#ac1
+// int-p4r0ks#ac1: this pins the fake helper's two fixtures and the MCP/CLI
+// plumbing (source, disk_fallback, size as the only extra key). It cannot
+// catch drift in MailBridge.swift; the real shape is proved in Swift, in
+// MailDiskRPCTests.testMessageGetHasTheAppleEventsShapePlusSizeAndSource.
 #[test]
-fn the_message_get_disk_reply_has_the_shape_of_the_apple_events_reply_plus_size_and_source() {
+fn the_fake_message_get_fixtures_and_the_plumbing_differ_only_by_source_and_size() {
     let args = json!({ "id": "1", "mailbox": "INBOX", "force_live": true });
     let mut disk = Mcp::start(&[("BITE_FAKE_MAIL_DISK", "ready")]);
     let mut live = Mcp::start(&[("BITE_FAKE_MAIL_DISK", "partial")]);

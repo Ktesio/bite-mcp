@@ -345,7 +345,8 @@ final class MailDiskRPCTests: XCTestCase {
 
     private func get(_ params: [String: Any]) -> [String: Any] { call("mail.disk_message_get", params) }
 
-    // int-p4r0ks#ac1
+    // int-p4r0ks#ac1: the real-shape proof. tests/mail_disk_tools.rs only pins the fake
+    // helper's fixtures and the Rust plumbing; drift in MailBridge.swift is caught here.
     func testMessageGetHasTheAppleEventsShapePlusSizeAndSource() throws {
         try MailDiskFixture.makeFixture(home)
         try MailDiskFixture.makeAccounts(home)
@@ -446,5 +447,34 @@ final class MailDiskRPCTests: XCTestCase {
         try put("1.emlx")
         expectFallback("account_names_unavailable", [get(["id": "1", "account": "Work"])])
         XCTAssertEqual(get(["id": "1"])["source"] as? String, "disk", "no account given: no names needed")
+    }
+
+    // int-p4r0ks#ac1: what the parser lists, in order, for an inline image, a nested
+    // multipart/alternative and a text/plain attachment. `index` is this order; whether it
+    // equals Apple Events' `mailAttachments` order is unverified on a real Mac.
+    func testAttachmentIndexIsTheParsersOrderForInlineNestedAndTextAttachments() throws {
+        try MailDiskFixture.makeFixture(home)
+        let message = [
+            "Subject: Mixed", "From: a@example.com", "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed; boundary=\"m\"", "", "--m",
+            "Content-Type: multipart/related; boundary=\"r\"", "", "--r",
+            "Content-Type: multipart/alternative; boundary=\"a\"", "", "--a",
+            "Content-Type: text/plain; charset=utf-8", "", "plain body", "--a",
+            "Content-Type: text/html; charset=utf-8", "", "<p>html body</p>", "--a--", "--r",
+            "Content-Type: image/png; name=\"logo.png\"", "Content-ID: <logo>",
+            "Content-Disposition: inline; filename=\"logo.png\"", "Content-Transfer-Encoding: base64", "",
+            "aGVsbG8=", "--r--", "--m",
+            "Content-Type: text/plain; name=\"notes.txt\"", "Content-Disposition: attachment; filename=\"notes.txt\"",
+            "", "attached text", "--m",
+            "Content-Type: application/pdf; name=\"q.pdf\"", "Content-Disposition: attachment; filename=\"q.pdf\"",
+            "Content-Transfer-Encoding: base64", "", "aGVsbG8gd29ybGQ=", "--m--", "",
+        ].joined(separator: "\r\n")
+        try put("1.emlx", Self.emlx(message))
+        let m = try XCTUnwrap(get(["id": "1"])["message"] as? [String: Any])
+        XCTAssertEqual(m["content"] as? String, "plain body")
+        let atts = try XCTUnwrap(m["attachments"] as? [[String: Any]])
+        XCTAssertEqual(atts.map { $0["name"] as? String }, ["logo.png", "notes.txt", "q.pdf"])
+        XCTAssertEqual(atts.map { $0["index"] as? Int }, [0, 1, 2])
+        XCTAssertEqual(atts.map { $0["size"] as? Int }, [5, 13, 11])
     }
 }

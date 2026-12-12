@@ -13,6 +13,20 @@ it can ship.
 
 ### Added
 
+- `mail_message_get` now reads the message from its own file on disk when it
+  can: the headers, the plain-text body and the attachment names, with a
+  `size` on each, in the shape it always had plus `source: "disk"`. It needs
+  no running Mail. A partial or missing file (a message not downloaded yet),
+  an unreadable or malformed one, a message that is not in Mail's database,
+  or a `mailbox` or `account` that does not match the message falls back to
+  Apple Events with `disk_fallback` naming the reason (`partial`, `missing`,
+  `unreadable`, `malformed`, `too_large`, `truncated`, `unsupported`, or
+  one of the earlier ones). The file is read with hard limits on size, depth
+  and parts, never written, and never followed out of Mail's folder.
+  Saving an attachment still goes through Apple Events; check an attachment's
+  `index` against its `name` before saving one from a disk answer. `bite-crawl
+  --mail-disk-probe --emlx` prints, for the newest few messages, whether
+  their file was found and only the shape of its path (#128).
 - `mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` now ask
   Mail's own database first: read-only, in milliseconds, and with the Mail
   app closed. A served answer has the same fields as before plus

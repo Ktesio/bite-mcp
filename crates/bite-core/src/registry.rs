@@ -280,7 +280,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("skip_count", ParamKind::Bool, "skip the exact-total COUNT scan (a second full pass) — `count` returns null like full-text queries; results unchanged"),
         ]),
     t("mail_message_get", App::Mail, "mail.message_get",
-        "Full message: headers, body, attachment manifest (names, and sizes when read from disk). `id` is the message id a search returned. Asks Mail's own files first (the .emlx; Mail need not run): the reply then carries `source: \"disk\"`. When the file is partial, missing or unreadable, Apple Events answer with `source: \"apple_events\"` and `disk_fallback` names the reason. Pass the `mailbox` from the search result for a fast lookup.",
+        "Full message: headers, body, attachment manifest (names, and sizes when read from disk). `id` is the message id a search returned. Asks Mail's own files first (the .emlx; Mail need not run): the reply then carries `source: \"disk\"`. When the file is partial, missing or unreadable, Apple Events answer with `source: \"apple_events\"` and `disk_fallback` names the reason. On a disk answer, check an attachment's `index` against its `name` before mail_attachment_save. Pass the `mailbox` from the search result for a fast lookup.",
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
