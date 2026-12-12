@@ -80,7 +80,8 @@ enum MailDiskRPC {
         let limit = max(1, J.optInt(params, "limit") ?? 20)
         let skipCount = J.optBool(params, "skip_count") ?? false
         let query = MailDiskSearchQuery(
-            mailbox: J.optStr(params, "mailbox") ?? "INBOX", account: J.optStr(params, "account"),
+            // no mailbox: every mailbox (asm-pc2kwm); the Apple Events path keeps INBOX
+            mailbox: J.optStr(params, "mailbox"), account: J.optStr(params, "account"),
             from: J.optStr(params, "from"), to: J.optStr(params, "to"), subject: J.optStr(params, "subject"),
             unread: J.optBool(params, "unread"), flagged: J.optBool(params, "flagged"),
             since: since, until: until, limit: limit, skip: 0, skipCount: skipCount)
@@ -92,9 +93,13 @@ enum MailDiskRPC {
                     "date": D.format(m.date) ?? "", "read": m.read, "flagged": m.flagged,
                 ]
                 if !m.to.isEmpty { d["to"] = m.to }
+                // which account's mailbox: a follow-up passes it back with `mailbox`
+                if !m.account.isEmpty { d["account"] = m.account }
                 return d
             }
-            let truncated = found.count.map { $0 > messages.count } ?? (messages.count == min(limit, MailDiskReader.maxLimit))
+            // a count given up at the deadline: more may match (conservative)
+            let truncated = found.countStopped
+                || (found.count.map { $0 > messages.count } ?? (messages.count == min(limit, MailDiskReader.maxLimit)))
             var out: [String: Any] = [
                 "messages": messages, "scanned": messages.count, "truncated": truncated,
                 "order": "newest_first", "source": "disk",
@@ -121,7 +126,8 @@ extension MailDiskRPC {
     /// `"source": "disk"`. A `.partial.emlx` is served when it holds the
     /// text (`MailEmlxLocate.message(_:partial:)`), with `partial: true` in
     /// the message; otherwise it is the `partial` fallback. `id` is the
-    /// message row id; `mailbox` and `account`, when given, must name the row's own, else `unsupported`
+    /// message row id; `mailbox` and `account`, when given, must name the row's own mailbox or a
+    /// label mailbox it is labelled into (`MailDiskReader.labelMailboxes`), else `unsupported`
     /// (another mailbox's message is never returned for them).
     static func messageGet(_ params: [String: Any]) -> [String: Any] {
         guard let id = params["id"] as? String, !id.isEmpty,
@@ -131,15 +137,30 @@ extension MailDiskRPC {
         let reader = MailDiskHook.reader()
         do {
             let file = try reader.emlx(rowid: rowid)
-            if let mailbox = J.optStr(params, "mailbox"),
-               mailbox.caseInsensitiveCompare(file.mailbox) != .orderedSame { return fallback("unsupported") }
-            if let account = J.optStr(params, "account") {
-                guard let name = try reader.accountName(id: file.accountID),
-                      name.caseInsensitiveCompare(account) == .orderedSame else { return fallback("unsupported") }
+            let wantedBox = J.optStr(params, "mailbox")
+            let wantedAccount = J.optStr(params, "account")
+            /// Does the mailbox (name, account id) answer the `mailbox` and
+            /// `account` asked for?
+            func answers(_ name: String, _ accountID: String) throws -> Bool {
+                if let wantedBox, wantedBox.caseInsensitiveCompare(name) != .orderedSame { return false }
+                if let wantedAccount {
+                    guard let acct = try reader.accountName(id: accountID),
+                          acct.caseInsensitiveCompare(wantedAccount) == .orderedSame else { return false }
+                }
+                return true
+            }
+            // its own mailbox, or one it is labelled into (Gmail's INBOX and
+            // labels keep it in All Mail); reported as the mailbox asked for
+            var mailbox = file.mailbox
+            if try !answers(file.mailbox, file.accountID) {
+                guard wantedBox != nil,
+                      let label = try reader.labelMailboxes(rowid: rowid).first(where: { try answers($0.name, $0.accountID) })
+                else { return fallback("unsupported") }
+                mailbox = label.name
             }
             let parsed = try MailEmlxLocate.message(file.data, partial: file.partial)
             var d: [String: Any] = [
-                "id": id, "mailbox": file.mailbox, "subject": parsed.subject, "from": parsed.from,
+                "id": id, "mailbox": mailbox, "subject": parsed.subject, "from": parsed.from,
                 "date": D.format(parsed.date) ?? "", "read": file.read, "flagged": file.flagged,
                 "content": parsed.body,
             ]
@@ -196,13 +217,36 @@ enum MailBridge {
         return first
     }
 
-    /// Locate a message by id. `mailbox` scopes the scan (recommended); without
-    /// it we scan the newest 100 messages of every mailbox, capped.
+    /// Every mailbox of that name (without case), in account order, in every
+    /// account or in `account`. Throws `not_found` when none matches.
+    static func findMailboxes(_ app: SBApplication, account: String?, name: String) throws -> [(SBObject, String)] {
+        let accounts = try accounts(app)
+        var out: [(SBObject, String)] = []
+        for i in 1...accounts.count {
+            guard let acct = sbAt(accounts, i) else { continue }
+            if let account, sbStr(acct, "name").caseInsensitiveCompare(account) != .orderedSame { continue }
+            guard let boxes = sbElements(acct, "mailboxes"), boxes.count > 0 else { continue }
+            for j in 1...boxes.count {
+                guard let box = sbAt(boxes, j) else { continue }
+                let boxName = sbStr(box, "name")
+                if boxName.caseInsensitiveCompare(name) == .orderedSame { out.append((box, boxName)) }
+            }
+        }
+        if out.isEmpty {
+            throw BridgeError.notFound("No mailbox named '\(name)'" + (account.map { " in account '\($0)'" } ?? ""), app: "Mail")
+        }
+        return out
+    }
+
+    /// Locate a message by id. `mailbox` scopes the scan (recommended): without
+    /// `account` that mailbox name is tried in every account, so an id from a
+    /// search over every account (whose rows carry `account`) is still found;
+    /// without `mailbox` we scan the newest 100 messages of every mailbox, capped.
     static func findMessage(_ app: SBApplication, id: String, mailbox: String?, account: String?) throws -> SBObject {
         let cap = 1000
         var targets: [(SBObject, String)] = []
         if let mailbox {
-            targets = [try findMailbox(app, account: account, name: mailbox)]
+            targets = try findMailboxes(app, account: account, name: mailbox)
         } else {
             let accounts = try accounts(app)
             for i in 1...accounts.count {

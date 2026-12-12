@@ -653,6 +653,7 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     mailbox,
                     full,
                     no_body,
+                    with_body,
                 } => {
                     let mut p = Map::new();
                     insert_opt(&mut p, "window_days", window_days);
@@ -660,8 +661,12 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     if full {
                         p.insert("full".into(), json!(true));
                     }
+                    // Only an explicit flag sets the body choice; neither
+                    // leaves it as an earlier rebuild made it.
                     if no_body {
                         p.insert("no_body".into(), json!(true));
+                    } else if with_body {
+                        p.insert("no_body".into(), json!(false));
                     }
                     finish(crate::index::run_local_unwrapped(
                         "index_rebuild",

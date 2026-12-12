@@ -227,7 +227,13 @@ when nothing else needs a person.
 `BITE_MAIL_DISK=0` (also `off`, `false`, `no`) in a process's environment makes
 the Mail tools and the crawl worker skip the disk path and read Mail through
 Apple Events as before; replies then carry no `disk_fallback`. Run the same
-command with and without it to compare the two answers side by side.
+command with and without it to compare the two answers side by side. It
+covers only the processes that have it in their environment: a `bite`
+command, a `bite mcp` server started with it, and the crawls that server
+starts. The indexer runs under launchd, which does not pass on a shell's
+environment, so the variable never reaches it; to stop the indexer's disk
+reads, remove Full Disk Access from the `bite` that `bite daemon status`
+names under `program`.
 
 ### The indexer's fast Mail pass
 

@@ -3,8 +3,9 @@
 **Native Apple apps for AI agents** — Calendar, Reminders, Mail, Notes,
 Contacts and Messages over MCP. Rust control plane, native Swift helper
 (EventKit + ScriptingBridge), plus a detached Swift crawl worker that
-compiles AppleScript through NSAppleScript (OSA) to index Mail. No
-`osascript` processes, no Python.
+indexes Mail from Mail's own files (read-only, with Full Disk Access) or
+else through AppleScript compiled by NSAppleScript (OSA). No `osascript`
+processes, no Python.
 
 > **Disclaimer:** bite is an independent open-source project. It is **not
 > affiliated with, sponsored, or endorsed by Apple Inc.** macOS, iMessage,
@@ -79,8 +80,11 @@ operation plus verification counts — a handful of
 Apple Events total, still O(1) vs per-message: Mail iterates internally
 while bite waits.
 
-Mail crawl throughput depends on Mail's own Apple Event latency; the
-index-side numbers above are the LanceDB bench.
+With Full Disk Access for the indexer's `bite` the crawl worker reads
+Mail's own database and message files, and a Mail pass takes seconds;
+without it the crawl goes through Apple Events and its throughput depends
+on Mail's own Apple Event latency. The index-side numbers above are the
+LanceDB bench.
 
 ## Why this architecture
 
@@ -95,7 +99,8 @@ bite-helper (Swift, installed once at a stable path):
      └─ ScriptingBridge     → Mail, Notes, Messages (Apple Events, no osascript)
 
 bite (Rust) also spawns a background worker for the Mail index:
-bite-crawl (Swift, detached worker): Mail crawl → staged JSONL batches
+bite-crawl (Swift, detached worker): Mail from its own files (Full Disk
+      Access) or Apple Events → staged JSONL batches
      │  batches/*.jsonl
      ▼
 bite (Rust) ingests them into the entity index (LanceDB) — instant local search
@@ -131,6 +136,9 @@ bite daemon run (Rust): ticks every minute, starts a crawl when one is
 | crates.io (source) | `cargo install bite-mcp` | Xcode Command Line Tools (compiles both Swift binaries — helper + crawl worker) |
 | marketplace (Claude/ZCode) | `/plugin marketplace add ktesio/bite-mcp` | `bite` on PATH first |
 | other agent CLIs | `bite setup` (writes their MCP config) | `bite` on PATH |
+
+Upgrading: after `cargo install bite-mcp`, run `bite install-helper --force`
+(a running indexer does it itself); otherwise the old helper stays.
 
 ## First run
 

@@ -22,10 +22,15 @@ it can ship.
   `bite-crawl --mail-disk-probe --emlx-census` prints the shape of Mail's
   folders, with every name replaced by its class, for when files are not
   found (#132).
-- `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) in the environment turns the
-  disk path off: the Mail tools and the crawl worker then read Mail through
-  Apple Events as before, and tool replies carry no `disk_fallback`. It is for
-  comparing the two paths side by side and for support (#131).
+- `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) turns the disk path off for
+  the processes that have it in their environment: a `bite` command, a
+  `bite mcp` server started with it, and a crawl that server starts. They
+  then read Mail through Apple Events as before, and tool replies carry no
+  `disk_fallback`. It is for comparing the two paths side by side and for
+  support. The indexer runs under launchd, which does not pass on a shell's
+  environment, so the variable does not reach it: to stop the indexer's
+  disk reads, remove Full Disk Access from the `bite` that `bite daemon
+  status` names under `program` (#131).
 - The indexer reads Mail from Mail's own database and message files when it
   can: a Mail pass takes seconds, with the bodies in the full-text index, no
   Apple Event and no running Mail, and a fresh index is complete after one
@@ -71,9 +76,9 @@ it can ship.
   errors that did not before; `mail_accounts` and `mail_mailboxes_list`
   answered by Apple Events say `source: "apple_events"`. The agent app that
   runs `bite mcp` needs Full Disk Access for the disk path; without it
-  everything keeps working through Apple Events. The index and every write
-  stay on Apple Events; message bodies are read from disk since #128, above
-  (#127).
+  everything keeps working through Apple Events. Every write stays on
+  Apple Events; message bodies are read from disk since #128 and the index
+  is filled from disk since #130, both above (#127).
 
 - `bite doctor` says whether Mail's own database can be read on disk, in a
   `mail disk reads` line: ✓ when it can, ○ otherwise (no Full Disk Access,
@@ -88,8 +93,58 @@ it can ship.
   attach to an issue: table and column names, row counts and timings,
   never a message, address, subject, path or account (`bite-crawl
   --mail-disk-probe --schema` underneath) (#124).
+- `mail_messages_search` declares its `mailbox` parameter over MCP (the
+  CLI's `--mailbox` keeps its `INBOX` default). When Mail's own database
+  answers, a search with no `mailbox` covers every mailbox of every account
+  (of `account` when one is given), as the index did in 0.6.1, and a named
+  mailbox is that name in every account (or in `account`); a mailbox whose
+  account the Accounts database does not name is left out instead of
+  failing the search. A named mailbox includes the messages labelled into
+  it: Mail keeps a Gmail INBOX's or label's messages in All Mail, so a
+  search of a Gmail INBOX found nothing before; they now come back once
+  each, newest first, under the mailbox asked for, and the count counts
+  them. A search with no `mailbox` lists each message once, under its own
+  mailbox. Each disk result also names its `account`; pass it back with
+  `mailbox` to `mail_message_get`, `mail_reply`, `mail_move`, `mail_mark` or
+  `mail_delete`. `mail_message_get` from disk accepts a `mailbox` the
+  message is labelled into, and the Apple Events lookup tries a `mailbox`
+  given without `account` in every account before it gives up. A count that
+  runs out of time after the page was read leaves `count` out and says
+  `truncated: true` instead of falling back. The Apple Events fallback still
+  searches one mailbox, INBOX when none is named. On a 100,000-message
+  fixture an every-mailbox search reads through the index and never scans
+  the messages table, and a Gmail INBOX of 5,000 labelled messages reads
+  those 5,000 through the labels' index, not the 100,000.
+
+### Changed
+
+- Upgrading from 0.6.x: after `cargo install bite-mcp`, run
+  `bite install-helper --force` (a running indexer does it itself);
+  otherwise the old helper stays, and the disk reads above need the new one.
 
 ### Fixed
+
+- `bite index rebuild --no-body` (`index_rebuild` with `no_body: true`) now
+  keeps bodies out for good: the choice is remembered in a `mail-no-body`
+  marker in the data dir, so the indexer's next pass, a server's lazy crawl
+  and every later one start with `--no-body` too, where before the next
+  normal pass read every body back. While the marker is there every staged
+  Mail record is stored without its body, whatever staged it (a crawl that
+  was already running, a batch staged before), and the rebuild stops a
+  crawl that is running so its own pass starts. A message that changes
+  while bodies are off is stored again without its body. `bite index
+  status` says `mail_bodies: "off"` while it holds. Only an explicit request
+  for bodies removes it: `bite index rebuild --with-body` (new), or
+  `no_body: false`; a rebuild that does not say keeps it, and `bite index
+  wipe` keeps it too. With bodies back, a message is read with its body
+  when it next changes in Mail; `bite index rebuild --full --with-body`
+  reads them all.
+- `bite index wipe` also removes the disk pass's `mail-disk-snapshot.bin`
+  (row numbers, mailboxes, account names and dates of the indexed mail) and
+  its `mail-disk-suspicious` counter, so a wipe leaves a clean slate. It
+  first stops a running crawl and waits for it, so the crawl cannot write
+  its state or the snapshot back, and says `crawl_still_running` when it
+  could not.
 
 - `contacts_search`, `contacts_get` and the other Contacts tools no longer
   crash the helper: a search that found someone aborted it, because bite

@@ -146,9 +146,12 @@ reminders: `list_lists` · `search {list?/list_id?, text?, completed?, due_withi
 `update {id, …}` · `delete {id, confirm?}`
 
 contacts: `search {query, limit?}` · `get {id}` · `create {first?, last?, org?, note?, emails?, phones?, urls?}` ·
-`update {id, …}` · `delete {id, confirm?}` · `groups {}`
+`update {id, …}` · `delete {id, confirm?}` · `groups {}` (macOS hands a contact's note only to
+apps with an entitlement bite does not have: `search`, `get` and `create` replies carry no `note`,
+`create` still passes a given note on to Contacts, and an `update` carrying `note` is refused with
+`invalid_params` before anything changes, its fix saying to edit the note in Contacts)
 
-mail: `accounts` · `mailboxes {account?}` · `messages_search {mailbox?=INBOX, account?, from?, to?, subject?, body?, unread?, flagged?, since?, until?, limit?=20, max_scan?=400, skip_count?}` (newest-first walk, honest `truncated`; client `limit` is clamped to 1..200 and `max_scan` — the walk's real bound, helper default 400 — to 1..2000, at the MCP boundary on every path: index, empty-index degrade and `force_live` re-call; numeric floats are truncated first, matching the helper's int read; index-served filter-only searches run an exact-total COUNT scan unless `skip_count` is set — then `count` is null, like full-text pages) ·
+mail: `accounts` · `mailboxes {account?}` · `messages_search {mailbox?, account?, from?, to?, subject?, body?, unread?, flagged?, since?, until?, limit?=20, max_scan?=400, skip_count?}` (newest-first walk, honest `truncated`; client `limit` is clamped to 1..200 and `max_scan` — the walk's real bound, helper default 400 — to 1..2000, at the MCP boundary on every path: index, empty-index degrade and `force_live` re-call; numeric floats are truncated first, matching the helper's int read; index-served filter-only searches run an exact-total COUNT scan unless `skip_count` is set — then `count` is null, like full-text pages) ·
 `message_get {id, mailbox?, account?}` · `send {to[], cc?, bcc?, subject, body?, html?, account?, attachments?}` ·
 `reply {id, mailbox?, reply_all?, body?, html?}` · `forward {id, to[], …}` ·
 `move {id, to_mailbox, mailbox?, confirm?}` · `mark {id, read?, flagged?, junk?}` ·
@@ -217,8 +220,8 @@ outcomes are recorded when they settle.
 Entity dicts are flat and snake_case. Canonical keys: event
 (`id, calendar_id, calendar, title, start, end, all_day, location?, notes?, url?, recurrence?, status?`),
 reminder (`id, list_id, list, title, notes?, due?, due_has_time, completed, priority, url?, alarms?`),
-contact (`id, first, last, org?, emails?, phones?, urls?, note?, birthday?`),
-mail message (`id, mailbox, subject, from, to?, date, read, flagged, snippet?, content?, attachments?`),
+contact (`id, first, last, org?, emails?, phones?, urls?, birthday?`; no `note`, see contacts above),
+mail message (`id, mailbox, subject, from, to?, date, read, flagged, snippet?, content?, attachments?`; a disk search's also `account`),
 note (`id, title, folder?, body?, markdown?, created?, updated?`),
 chat (`id, name?, participants?, last_message?`), message (`id, text, from, time?`).
 
@@ -618,9 +621,32 @@ address. When that path ends in an error, the error's code stays and its
 message gains `; disk_fallback: <token>`, before the `fix` where one is
 shown. The disk reader returns the newest-first page and, unless
 `skip_count`, an exact `count`; its `scanned` is the rows returned, `order`
-is `newest_first`, an id is the message's row id in Mail's database, and a
-name filter matches the first mailbox of that name (the default INBOX is a
-top-level one). `max_scan` and `force_live` do not apply to it.
+is `newest_first`, and an id is the message's row id in Mail's database.
+Its scope (asm-pc2kwm): with no `mailbox`, every mailbox of every account,
+or of `account` when one is given; a named `mailbox` is every mailbox of
+that name (its last path component, without case, at any depth) in every
+account, or in `account`. A mailbox of an account the Accounts database does
+not name is left out rather than failing the search; only an `account`
+filter that matches nothing while such a mailbox exists, or no account name
+at all, is `account_names_unavailable`. A named mailbox also covers the
+messages labelled into it: Mail keeps the messages of a label mailbox (a
+Gmail INBOX or user label) in its source mailbox (All Mail) and lists them
+in the `labels` table (`message_id` = `messages.ROWID`, `mailbox_id` =
+`mailboxes.ROWID`), which the reader looks for at run time and never
+requires. They are read through `labels(mailbox_id)`, each message by its
+row id, never by scanning the messages table; each message comes back
+once, newest first, under the mailbox asked for, and `count` counts it
+once. With no `mailbox` the labels are not read: every message is listed
+once, under its own mailbox. Each message of a disk answer also carries
+`account`, the name of its mailbox's account (additive: the Apple Events
+rows have none), for a follow-up call to pass back with `mailbox`; the
+Apple Events lookup of those calls tries a `mailbox` given without
+`account` in every account, in account order, before it fails. When the
+page was read and the count then runs out of the read's time budget, the
+reply has no `count` and `truncated: true`, rather than the `query_error`
+fallback. The Apple Events path searches one mailbox (INBOX when none is
+named), and `bite mail search` keeps sending `--mailbox INBOX` by default.
+`max_scan` and `force_live` do not apply to the disk reader.
 
 ### `mail_message_get` answered from the message's file
 
@@ -628,7 +654,10 @@ top-level one). `max_scan` and `force_live` do not apply to it.
 (dec-wchc5x, dec-2ked01, dec-5v7xps), the same way as the three tools above.
 `id` is the message's row id in Mail's database (the `id` a disk search
 returns), a decimal string; any other id, or a `mailbox` or `account` that is
-not the message's own, is a fallback (`unsupported`), never another message.
+neither the message's own mailbox nor a mailbox it is labelled into (Mail's
+optional `labels` table, as for a search below: a Gmail INBOX or label), is
+a fallback (`unsupported`), never another message. A message matched
+through a label is reported under the mailbox asked for.
 The helper finds the message's `.emlx` file (the mailbox's folder under
 `~/Library/Mail/V<n>`, then the `Data` subfolders a file number implies,
 and nowhere else), reads it and parses it. Mail names a message's file
@@ -853,6 +882,7 @@ skeleton, every conditional key present:
     }
   },
   "mail_disk": "no_access",
+  "mail_bodies": "off",
   "hint": "Reminders did not sync in the last pass: access was refused or the read failed, so `bite doctor --fix` opens the settings pane to grant it",
   "jobs": {
     "jobs": [
@@ -887,6 +917,7 @@ client.
 | `indexer.state` | with no daemon alive, the login item's word: `unavailable` (no launchd here), `not_installed`, `starting` (inside the 30 s after a registration) or `not_running`. With one alive, the daemon's own: `idle` (ticking until a crawl is due), `running` (a crawl it watches is alive), `blocked` (no crawl gets through until a person acts: the crawl state cannot be read, is `blocked`, or was left `waiting_mail` by a dead crawl; the last tick could not do what it decided; or the crawl worker could not be installed, `detail.install` `failed`), or `backoff` (five crawls or more failed in a row). While the worker is being installed (`detail.install` `installing`) the state reads as the gates say, `idle` when a crawl is due: it is a wait, not a block |
 | `indexer.next` | what the daemon does from here. `action` is `crawl` (it starts a crawl at `at_ms`, `in_ms` from now), `watch` (a crawl is alive and it ingests what the crawler stages) or `wait` (nothing is scheduled: no daemon is alive, none may start until a person acts, or the crawl worker is being installed or could not be, which `detail.install` says). `held_by` names the gate that holds a crawl longest: `spacing` (the crawl state's last word is younger than one interval), `own_start` (the daemon started a crawl inside the interval), `backoff` (a failing crawl is left alone) or `watermark` (the last completed crawl is younger than the interval); null when the crawl is due now. Until a daemon has started a crawl on this install (no heartbeat, or one whose `crawl_started_ms` is null), the crawl state's own `failures` are left out of the backoff, so a count an older bite left does not hold the first crawl; from the first start on they count as before. The watermark holds no crawl while the Mail backfill is pending (`coverage.mail.backfill_complete` false): its windows are walked one crawl after another, held by `spacing`, `own_start` or `backoff` like any other. A `blocked` crawl is probed again by a crawl start held by its reason instead of the interval: 2 minutes after the block for `mail_not_running`, 5 for `needs_permission`, 15 for any other reason or none, from the state's last word (`spacing`) and from the daemon's own start (`own_start`); the backoff and the watermark never hold it, and a probe stamp in `access-granted` at or after the block's last word makes it due now. The rules are the daemon's own, so the status and a tick cannot disagree |
 | `mail_disk` | always there: what the indexer's crawl worker saw of Mail's own database on disk when its last pass began, the crawl state's `mail_disk` token (`ready`, `no_access`, `not_found` or `unknown_schema`; see [crawl-state.json](#crawl-statejson)), or null with no crawl state, no key, a word outside the four, which is never passed on, or a token that is not fresh (its `mail_disk_at_ms` missing, older than an hour, or more than one crawl interval ahead of the clock). It is the indexer's own access, not the terminal's. A token, never a path, account or mailbox. Whatever it says, Mail is read through Apple Events where the disk cannot be, so it is not a problem: it gives a hint only when nothing else does (below) |
+| `mail_bodies` | `"off"` while `bite index rebuild --no-body` (`index_rebuild` with `no_body: true`) is remembered: the `mail-no-body` marker in the data dir, which makes every crawl, the indexer's and a server's included, start with `--no-body`, and every ingest store Mail records without their body. Only `no_body: false` (CLI `--with-body`) removes it; a rebuild that does not say, and `bite index wipe`, keep it. Absent otherwise |
 | `hint` | one string naming the first thing a person can fix, absent when nothing is left to fix. In order: the indexer is not installed (`bite daemon install`), and a daemon run by hand is named to stop first; the daemon that is alive was run by hand (stop it, or `bite daemon uninstall`); registered and not running (`launchctl print gui/<uid>/dev.ktesio.bite.indexer` says why; then `bite daemon uninstall` and `bite daemon install`); the crawl worker cannot be installed (run `bite install-helper --force` and read its output; the indexer tries again by itself, waiting longer after each failure); a mirror was refused access or could not be read (`bite doctor --fix`); a mirror needs Full Disk Access (Messages), which nothing can ask for (add the `bite` that `bite daemon status` names under `program`, which the crawl worker runs under, in System Settings > Privacy & Security > Full Disk Access, a pane `bite doctor --fix` opens; or leave it out with `bite config set index-exclude messages`); a mirror did not answer in time (`bite doctor --fix`); an app is not running (open it: bite never opens it, and the next pass reads it; or leave it out with `bite config set index-exclude notes`). The two `index-exclude` commands name the sources the hint is about after those the config already leaves out, so running one keeps them; a source that is left out never gives a hint; the crawl state cannot be read (the indexer moves `crawl-state.json` aside by itself once it has stayed unreadable for 15 minutes, then crawls from scratch; if it is still there after that, the data dir is not writable: move it out of the data dir and run `bite index rebuild --full`); config.toml is there and is not valid TOML, so every optional source is left out (`config.toml cannot be read, so Calendar, Reminders, Contacts, Notes and Messages are left out until it is fixed: run bite config get`, no path); Mail is open and allowed but not answering the crawler (give it a moment, or quit and reopen it); a crawl left `blocked`, by its reason: `needs_permission` (`bite doctor --fix`, which opens the Automation pane and has launchd ask as the indexer; crawls resume by themselves within about 5 minutes of the grant), `mail_not_running` (open Mail, which bite never opens; the indexer retries every 2 minutes), any other (`bite doctor` says what, `bite doctor --fix` opens the pane, then `bite index rebuild --full`); the last tick of the daemon that is alive failed (its error, with paths removed); any other blocked indexer (`bite doctor`); the last crawl failed (its `window`, and `bite index rebuild --full` starts one now); crawls are in backoff; after every hint a person can act on, the index was rebuilt from scratch after it could not be opened, said until `coverage.complete` is true again (the old one is kept as `index.lance.corrupt-<ms>` in the data dir, by name and no path, safe to delete when it is not needed); the Mail backfill is still catching up (`coverage.mail.reason` `backfill_pending`: the index is catching up on older Mail by itself; if `backfill_edge_ms` has not moved for a day, a mailbox may be skipped every time: `last_errors` says which, and `bite doctor` is the next step; while the retry cap counts at the edge, it adds on how many crawls in a row the oldest window left has ended with a mailbox skipped, and that at 3 it is crossed and recorded as a gap); staged and quarantined batches; last of all, backfill windows were crossed (`coverage.mail.backfill_gaps` above 0: `N windows of older Mail were crossed because a mailbox could not be read while they were crawled: that mail is not indexed; bite index rebuild --full tries them again`, in the singular for one, no mailbox, account or path named; `coverage.complete` stays true with gaps); and only when nothing above claims the hint, what the indexer saw of Mail's database: `mail_disk` `no_access` (`Mail reads can be much faster: add the bite that bite daemon status names under program to System Settings > Privacy & Security > Full Disk Access (bite doctor --fix opens the pane); nothing breaks without it`) or `unknown_schema` (`Mail's database has a layout this bite does not know: bite doctor --mail-disk prints its table and column names and counts (no mail) to share`); `ready`, `not_found` and null give none |
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
@@ -1050,7 +1081,30 @@ start (and `backfill_complete` to `false`) before its first window.
 lead window width of a full plan; `no_body` (tool param, CLI
 `bite index rebuild --no-body`, worker `--no-body`) rebuilds with mail
 metadata only — message bodies are never stored, the data-minimization
-counterpart to `index_forget`'s scoped purge.
+counterpart to `index_forget`'s scoped purge. The choice is remembered
+(asm-zzzgf9): `no_body: true` writes `<data-dir>/mail-no-body` (0600), and
+while it is there `spawn_crawl`, the one place that builds the worker's
+arguments, passes `--no-body` to every crawl, the daemon's and a server's
+lazy one included, and every ingest (the explicit one and the opportunistic
+one) writes Mail records without `content`, whatever staged them: a crawl
+that was running before the choice, a batch staged before it, an older
+worker. That ingest rule is the guarantee; the rebuild also stops a crawl
+that is alive (SIGTERM, waited for up to about 3 s, as `index_crawl_cancel`
+does) so its own pass starts, and says so in `stopped_crawl` (`{pid,
+stopped}`) beside `started`. Only an explicit `no_body: false` (CLI `bite
+index rebuild --with-body`) removes the marker; a rebuild with no
+`no_body`, or one that is not a boolean, leaves the choice as it is, and
+`index wipe` keeps it. A disk pass with bodies off reads no `.emlx` file,
+stages a new or changed row title-only (a changed row's indexed body goes
+with it) and marks it as having used every body retry, so a later pass
+with bodies reads its body only when the row changes again (a `--full`
+with bodies, which re-stages every row, reads them all). With bodies on, a
+changed row whose file is missing is still held so its indexed body is
+not wiped. `index wipe` first stops a crawl that is alive and waits for it
+the same way, holding the spawn lock so no new one starts, then removes
+`mail-disk-snapshot.bin`, its `mail-disk-suspicious` counter and any
+half-written snapshot with the rest; a crawl it could not stop is named in
+`crawl_still_running` (its pid) with a `note`.
 
 ### Scoped purge
 

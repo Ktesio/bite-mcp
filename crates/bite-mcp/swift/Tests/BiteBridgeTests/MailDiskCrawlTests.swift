@@ -49,10 +49,12 @@ final class MailDiskCrawlTests: XCTestCase {
                       probe: (() -> MailDiskState)? = nil, nowMs: Int64 = MailDiskCrawlTests.nowMs,
                       rowBudget: Int = MailDiskCrawl.defaultRowBudget, pageRows: Int = MailDiskCrawl.pageRows,
                       snapshotLimit: Int = MailDiskCrawl.maxSnapshotRows,
+                      restageAll: Bool = false, storeBody: Bool = true,
                       isCancelled: @escaping () -> Bool = { false },
                       progress: @escaping (Int, Int) -> Void = { _, _ in }) -> MailDiskCrawlResult {
         MailDiskCrawl.run(source: source, probe: probe, body: body, nowMs: { nowMs }, snapshot: snapshot,
                           sink: sink, rowBudget: rowBudget, pageRows: pageRows, snapshotLimit: snapshotLimit,
+                          restageAll: restageAll, storeBody: storeBody,
                           isCancelled: isCancelled,
                           progress: progress)
     }
@@ -639,6 +641,69 @@ final class MailDiskCrawlTests: XCTestCase {
         for _ in 0..<(Int(MailDiskCrawl.maxBodyRetries) + 3) { _ = pass(collect.sink, body: body) }
         XCTAssertEqual(asked, Int(MailDiskCrawl.maxBodyRetries))
         XCTAssertEqual(collect.records.filter { $0.id == "2" }.count, 1, "staged once, title-only")
+    }
+
+    // asm-zzzgf9: a pass with bodies off (`--no-body`) reads no message file and stages every row
+    // title-only, and queues no body retry: the indexer's next pass, with bodies, reads none of
+    // them back by itself. A changed row is staged title-only while bodies are off, its indexed
+    // body included (ingest drops Mail bodies while the marker holds anyway); with bodies back a
+    // row that changes again is read with its body, and a `--full` with bodies (every row staged
+    // again) brings them all back.
+    func testABodyOffPassQueuesNoBodyRetryForALaterPassWithBodies() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        var asked = 0
+        let body: MailDiskCrawlBody = { _, _, _ in asked += 1; return .success("body") }
+        let collect = Collect()
+
+        let off = pass(collect.sink, body: body, storeBody: false)
+        XCTAssertNil(off.stopped)
+        XCTAssertEqual(asked, 0, "no message file is read with bodies off")
+        XCTAssertEqual(Set(collect.records.map(\.id)), Self.resolvedLive)
+        XCTAssertTrue(collect.records.allSatisfy { $0.content == nil }, "title-only")
+        XCTAssertEqual(off.bodiesMissing, 0, "a body that was not wanted is not missing")
+
+        // the indexer's next pass, with bodies: nothing is read again
+        collect.reset()
+        let normal = pass(collect.sink, body: body)
+        XCTAssertNil(normal.stopped)
+        XCTAssertEqual(normal.recordsStaged, 0)
+        XCTAssertEqual(asked, 0, "no body retry was queued")
+        for _ in 0..<Int(MailDiskCrawl.maxBodyRetries) { _ = pass(collect.sink, body: body) }
+        XCTAssertEqual(asked, 0, "nor on any later pass")
+        XCTAssertTrue(collect.records.isEmpty)
+
+        // a row first staged with bodies on has its body; changed with bodies off it is staged
+        // title-only, not held: the body is meant to go
+        edit("INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted) VALUES (200, 1, 1, \(Self.t0 + 600), 1, 0, 0, 0)")
+        _ = pass(collect.sink, body: body)
+        XCTAssertEqual(collect.records.map(\.id), ["200"])
+        XCTAssertEqual(collect.records.first?.content, "body")
+        XCTAssertEqual(asked, 1)
+        edit("UPDATE messages SET read = 1 WHERE ROWID IN (1, 200)")
+        collect.reset()
+        let changed = pass(collect.sink, body: body, storeBody: false)
+        XCTAssertEqual(changed.held, 0, "nothing is held with bodies off")
+        XCTAssertEqual(Set(collect.records.map(\.id)), ["1", "200"], "each change is staged title-only")
+        XCTAssertTrue(collect.records.allSatisfy { $0.content == nil })
+        XCTAssertEqual(asked, 1)
+
+        // bodies back: an unchanged row is not read again, a row that changes again is
+        collect.reset()
+        XCTAssertEqual(pass(collect.sink, body: body).recordsStaged, 0)
+        edit("UPDATE messages SET flagged = 1 WHERE ROWID = 200")
+        _ = pass(collect.sink, body: body)
+        XCTAssertEqual(collect.records.map(\.id), ["200"])
+        XCTAssertEqual(collect.records.first?.content, "body", "a changed row is read with its body")
+        XCTAssertEqual(asked, 2)
+
+        // a rebuild with bodies (`--full`: every live row again) brings them back
+        collect.reset()
+        let full = pass(collect.sink, body: body, restageAll: true)
+        XCTAssertNil(full.stopped)
+        XCTAssertEqual(Set(collect.records.map(\.id)), Self.resolvedLive.union(["200"]))
+        XCTAssertTrue(collect.records.allSatisfy { $0.content == "body" })
+        XCTAssertEqual(collect.records.first { $0.id == "200" }?.read, true)
     }
 
     // int-20h904#ac3: a row budget defers the rest to later passes, which finish the job.

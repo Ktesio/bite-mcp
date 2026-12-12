@@ -25,6 +25,10 @@ If `cargo` is not installed yet, install Rust first
 make sure that directory is on your `PATH` (`bite --version` should
 print).
 
+Upgrading an install: after `cargo install bite-mcp`, run
+`bite install-helper --force` (a running indexer does it itself); otherwise
+the old helper stays.
+
 Claude Code / ZCode users can alternatively start from the plugin
 marketplace (`/plugin marketplace add ktesio/bite-mcp`) — but that path
 still needs `bite` on `PATH` first, so the install above happens either
@@ -60,10 +64,12 @@ One command, five stages, in order:
    replace it. This is the one thing `bite setup` registers at the OS
    level, and nothing is registered before it runs. Running setup again
    changes no file and asks launchd for nothing it does not already
-   hold. The indexer's first crawl starts at once. It never raises a
-   prompt itself: if the indexer may not control Mail yet, the crawl
-   stops as `blocked`, `bite doctor` names why, and `bite doctor --fix`
-   has the indexer ask macOS (see Step 3). If the registration is refused
+   hold. The indexer's first crawl starts at once. When the indexer's
+   `bite` has Full Disk Access it reads Mail's own files and needs no Mail
+   permission. Otherwise it asks Mail, and never raises a prompt itself:
+   if the indexer may not control Mail yet, the crawl stops as `blocked`,
+   `bite doctor` names why, and `bite doctor --fix` has the indexer ask
+   macOS (see Step 3). If the registration is refused
    (launchd said no, the `bite` is in a folder others can write, or this
    ran with `sudo`), the rendered error says which and setup exits 2; on
    a platform without launchd this stage is a note.
@@ -199,7 +205,9 @@ The first real call per app family raises macOS's own prompt once:
   chain.
 - **Mail indexing** — the crawl worker is a separate binary with its own
   TCC identity, and it never shows a dialog by itself: once the indexer
-  is registered its first crawl starts right after `bite setup`, and
+  is registered its first crawl starts right after `bite setup`. With
+  Full Disk Access for the indexer's `bite` it reads Mail's own files and
+  needs no Mail access (see Fast Mail reads below); without that and
   without Mail access it stops as blocked. `bite doctor` then names the
   blocked crawl; `bite doctor --fix` opens the Automation pane and has
   launchd run `bite daemon probe` as the indexer, so the "wants to
@@ -227,7 +235,13 @@ The first real call per app family raises macOS's own prompt once:
   back to Apple Events and its reply says why (`disk_fallback`), and
   `bite index status` shows `coverage.mail.source`. `bite doctor` has a
   `mail disk reads` line (`mail_disk`: `ready`, `no_access`, `not_found` or
-  `unknown_schema`); `BITE_MAIL_DISK=0` turns the disk path off.
+  `unknown_schema`). `BITE_MAIL_DISK=0` turns the disk path off only for
+  the processes that have it in their environment (a `bite` command, a
+  `bite mcp` server started with it, and the crawls that server starts).
+  The indexer runs under launchd, which does not pass on your shell's
+  environment, so the variable does not reach it: to stop the indexer's
+  disk reads, remove Full Disk Access from the `bite` that `bite daemon
+  status` names under `program`.
 
 Approve the first four from a real terminal when they appear (prompts
 raised from deep inside an agent session can be awkward to attribute —
