@@ -1432,7 +1432,12 @@ mod tests {
         // TTL against the live clock, so epoch-scale synthetic times would
         // read as long-expired there and mask the load-side assertions.
         let stale = now.saturating_sub(PERSIST_TTL_SECS + 1);
-        let fresh = now.saturating_sub(PERSIST_TTL_SECS); // boundary: kept
+        // A minute inside the TTL, not exactly at it: `reserve` below checks
+        // the entry against the LIVE clock, so an entry sitting on the
+        // boundary reads as expired whenever the second ticks over between
+        // `unix_now()` above and that call (a rare CI flake). The strict
+        // `>` rule is still pinned by `stale`, one second past the TTL.
+        let fresh = now.saturating_sub(PERSIST_TTL_SECS - 60);
         let doc = json!({
             "v": 1,
             "entries": [
