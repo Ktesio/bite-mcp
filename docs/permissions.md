@@ -13,6 +13,12 @@ to make them obvious, one-time, and recoverable.
 | Contacts | Contacts | "…full access to contacts" | yes |
 | Apple Events (per app) | Mail, Notes, Messages | "'Terminal' wants to control Mail" — attributed to the *parent* app of the process chain (your terminal or the agent CLI) | yes once granted to that parent |
 
+Contact **notes** are the exception: macOS gives them only to apps with
+Apple's `com.apple.developer.contacts.notes` entitlement, which bite does not
+have. Contacts tools return contacts without their notes, and
+`contacts_update` with a `note` is refused (`invalid_params`) before anything
+changes; edit notes in the Contacts app.
+
 Messages **history** additionally reads `~/Library/Messages/chat.db`, which
 needs **Full Disk Access** for the terminal/agent app. Without FDA,
 `messages_history` degrades to active-chats data; send/list always work.
