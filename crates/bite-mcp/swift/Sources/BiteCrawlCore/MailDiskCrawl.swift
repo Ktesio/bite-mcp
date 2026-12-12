@@ -18,13 +18,35 @@
 //     account, read or flagged differ from it is staged in full: subject,
 //     sender, To recipients and the `.emlx` body. A row whose body was
 //     missing is re-read on later passes, at most `maxBodyRetries` times.
-//  3. Removals: a row in the snapshot that the sweep did not see live is a
-//     removal record, unless its date left the horizon (then it is dropped
-//     without one). A moved message is a new ROWID plus a removal of the old.
+//  3. Removals, in batches of their own after every record batch: a row in
+//     the snapshot that the sweep did not see live is a removal record,
+//     unless its date left the horizon (then it is dropped without one). A
+//     moved message is a new ROWID plus a removal of the old. A live row
+//     whose account no longer resolves is carried over as it was: neither
+//     removed nor staged. When the removals look like a broken read rather
+//     than the person's mail (more than `massRemovalMaxPercent` of a snapshot
+//     of at least `massRemovalMinRows` rows, or no live row left at all) the
+//     pass stops as `suspicious_removal` and stages none of them.
 //  4. The snapshot (and with it the watermark) is replaced atomically.
-// A read error, a failed write or a cancel stops the pass with a typed
-// reason before step 4, so the snapshot and the watermark stay as they were
-// and the next pass redoes the work (the upsert is idempotent).
+// A read error, a failed write, a cancel, a snapshot over its limit or a
+// suspicious removal stops the pass with a typed reason before step 4, so the
+// snapshot and the watermark stay as they were and the next pass redoes the
+// work (the upsert is idempotent).
+//
+// The upsert (bite-index store.rs `ingest`: merge_insert on (app, account,
+// id), `when_matched_update_all`) replaces every column of a matched row,
+// nulls included. Two consequences:
+//  - A changed row whose body was indexed but cannot be read this pass is
+//    not staged (it would replace the body with nothing); its old snapshot
+//    entry is kept so the change is tried again next pass.
+//  - `junk` is not read from disk: the envelope-v1 layout the reader checks
+//    has no junk column on `messages` (Mail keeps junk levels on
+//    `server_messages`, a table outside the checked layout whose values are
+//    unverified), so a disk record leaves `junk` unset and the upsert
+//    overwrites a junk flag the Apple Events crawl set with null; the index's
+//    junk filter (`junk IS NOT NULL AND junk = v`) then matches such a row
+//    for neither value. Known limitation, to revisit once a probe has read
+//    the junk columns on a real Mac.
 //
 // Never a path, subject, address or name in an error, a stop or a count.
 import Foundation
@@ -41,6 +63,9 @@ public enum MailDiskCrawlStop: String, Error, CaseIterable {
     case accountNamesUnavailable = "account_names_unavailable"
     /// More live rows in the horizon than the snapshot holds.
     case tooManyRows = "too_many_rows"
+    /// The removals would wipe most of what the index knows: a broken read
+    /// is likelier than the person deleting their mail. Nothing is removed.
+    case suspiciousRemoval = "suspicious_removal"
     // mid-pass: batches already staged stand, the snapshot is not written
     case queryError = "query_error"
     case writeFailed = "write_failed"
@@ -86,8 +111,12 @@ public struct MailDiskCrawlResult: Equatable {
     public var recordsStaged = 0
     /// Removal records staged.
     public var removed = 0
-    /// Rows staged with their title and sender only, the body not readable.
+    /// Bodies that could not be read this pass (staged title-only when the
+    /// index had no body for the row; held back when it had one).
     public var bodiesMissing = 0
+    /// Changed rows not staged because their indexed body could not be read
+    /// again: the change is tried at the next pass.
+    public var held = 0
     /// Rows that needed staging and were left to a later pass by the row budget.
     public var deferred = 0
     /// Live rows whose mailbox belongs to no account the Accounts database names.
@@ -132,6 +161,12 @@ public enum MailDiskCrawl {
     public static let maxSnapshotRows = 1_000_000
     /// How many passes read a missing body before it is left title-only.
     public static let maxBodyRetries: UInt8 = 5
+    /// The mass-removal guard applies to a snapshot of at least this many rows.
+    public static let massRemovalMinRows = 100
+    /// More removals than this share of the snapshot, in percent, stops the pass.
+    public static let massRemovalMaxPercent = 50
+    /// Test seam: called each time the pass reads the Accounts database.
+    static var onAccountsRead: (() -> Void)?
     /// The snapshot's file name in the data dir.
     public static let snapshotName = "mail-disk-snapshot.bin"
 
@@ -190,6 +225,7 @@ public enum MailDiskCrawl {
                            sink: MailDiskCrawlSink,
                            rowBudget: Int = MailDiskCrawl.defaultRowBudget,
                            pageRows: Int = MailDiskCrawl.pageRows,
+                           snapshotLimit: Int = MailDiskCrawl.maxSnapshotRows,
                            isCancelled: () -> Bool = { false },
                            progress: (Int, Int) -> Void = { _, _ in }) -> MailDiskCrawlResult {
         let previous = MailDiskSnapshot.load(snapshotURL)
@@ -212,17 +248,23 @@ public enum MailDiskCrawl {
         let reader = MailDiskReader(source: source)
         var names: [String: String] = [:]   // account id -> name
         var boxes: [Int64: Box] = [:]
+        var asked: Set<String> = []          // account ids already looked up this pass
+        var unresolvableBoxes: Set<Int64> = [] // mailboxes of accounts the database does not name
         do {
-            let ready = try reader.withEnvelope { db, budget -> (names: [String: String], boxes: [Int64: Box], live: Int) in
+            let ready = try reader.withEnvelope { db, budget -> (names: [String: String], boxes: [Int64: Box], live: Int, asked: Set<String>, unresolvable: Set<Int64>) in
                 let rows = try mailboxRows(db)
+                onAccountsRead?()
                 let resolved = try reader.accountNames(Set(rows.map { $0.account }), budget: budget)
                     .mapValues { $0.name }
                 if !rows.isEmpty && resolved.isEmpty { throw MailDiskReadError.accountNamesUnavailable }
-                return (resolved, boxesOf(rows, resolved), try liveCount(db, horizonSec: horizonSec))
+                return (resolved, boxesOf(rows, resolved), try liveCount(db, horizonSec: horizonSec),
+                        Set(rows.map { $0.account }), unresolvable(rows, resolved))
             }
-            if ready.live > maxSnapshotRows { return stop(.tooManyRows) }
+            if ready.live > snapshotLimit { return stop(.tooManyRows) }
             names = ready.names
             boxes = ready.boxes
+            asked = ready.asked
+            unresolvableBoxes = ready.unresolvable
         } catch let error as MailDiskReadError {
             return stop(MailDiskCrawlStop(error))
         } catch {
@@ -233,6 +275,7 @@ public enum MailDiskCrawl {
         let old = previous?.rows ?? [:]
         var next: [Int64: MailDiskSnapshot.Row] = [:]
         var pending: [CrawlRecord] = []
+        var renamed: [CrawlRecord] = []   // removals of keys an account rename replaced
         var staged = 0   // rows read in full, against the budget
         var cursor: Int64 = 0
         let page = max(1, pageRows)
@@ -250,7 +293,8 @@ public enum MailDiskCrawl {
             do {
                 read = try reader.withEnvelope { db, budget in
                     try readPage(db, budget, reader: reader, after: cursor, limit: page, horizonSec: horizonSec,
-                                 names: names, boxes: boxes, old: old, budgetLeft: max(0, rowBudget - staged))
+                                 names: names, boxes: boxes, asked: asked, unresolvable: unresolvableBoxes,
+                                 old: old, budgetLeft: max(0, rowBudget - staged))
                 }
             } catch let error as MailDiskReadError {
                 return stop(MailDiskCrawlStop(error))
@@ -259,12 +303,19 @@ public enum MailDiskCrawl {
             }
             names = read.names
             boxes = read.boxes
+            asked = read.asked
+            unresolvableBoxes = read.unresolvable
             if read.sweep.isEmpty { break }
             result.rowsRead += read.sweep.count
 
             for row in read.sweep {
-                guard let box = boxes[row.mailbox] else { result.unresolved += 1; continue }
                 let was = old[row.rowid]
+                guard let box = boxes[row.mailbox] else {
+                    // still live, its account just not named now: carried over, never removed
+                    result.unresolved += 1
+                    if let was { next[row.rowid] = was }
+                    continue
+                }
                 let current = MailDiskSnapshot.Row(mailbox: row.mailbox, dateSec: row.dateSec, account: box.account,
                                                    read: row.read, flagged: row.flagged, bodyTries: 0)
                 guard let why = needs(current, was) else { next[row.rowid] = was; continue }
@@ -283,15 +334,21 @@ public enum MailDiskCrawl {
                 case .failure:
                     content = nil
                     result.bodiesMissing += 1
+                    if let was, was.bodyTries == 0 {
+                        // the index holds this row's body and the upsert would
+                        // replace it with nothing: hold the change for the next pass
+                        next[row.rowid] = was
+                        result.held += 1
+                        continue
+                    }
                     entry.bodyTries = min((was?.bodyTries ?? 0) + 1, maxBodyRetries)
                 }
                 next[row.rowid] = entry
                 // only the body was wanted and it is still not there: nothing new to stage
                 if why == .bodyRetry && content == nil { continue }
                 if let was, was.account != box.account {
-                    // a renamed account changes the key: the old one goes
-                    pending.append(.removal(app: "mail", account: was.account, id: String(row.rowid)))
-                    result.removed += 1
+                    // a renamed account changes the key: the old one goes, after the records
+                    renamed.append(.removal(app: "mail", account: was.account, id: String(row.rowid)))
                 }
                 pending.append(record(row: row, full: full, box: box, content: content,
                                       recipients: read.recipients[row.rowid] ?? []))
@@ -305,10 +362,15 @@ public enum MailDiskCrawl {
         if !flush() { return stop(.writeFailed) }
 
         // removals: known before, not live now, still inside the horizon
-        for (rowid, was) in old.sorted(by: { $0.key < $1.key }) where next[rowid] == nil {
-            guard was.dateSec >= horizonSec else { continue }
+        let vanished = old.keys.sorted().filter { next[$0] == nil && old[$0]!.dateSec >= horizonSec }
+        if old.count >= massRemovalMinRows
+            && (next.isEmpty || vanished.count * 100 > old.count * massRemovalMaxPercent) {
+            return stop(.suspiciousRemoval)
+        }
+        if next.count > snapshotLimit { return stop(.tooManyRows) }
+        for removal in renamed + vanished.map({ CrawlRecord.removal(app: "mail", account: old[$0]!.account, id: String($0)) }) {
             if isCancelled() { return stop(.cancelled) }
-            pending.append(.removal(app: "mail", account: was.account, id: String(rowid)))
+            pending.append(removal)
             result.removed += 1
             if pending.count >= batchSize && !flush() { return stop(.writeFailed) }
         }
@@ -358,6 +420,8 @@ public enum MailDiskCrawl {
         let recipients: [Int64: [String]]
         let names: [String: String]
         let boxes: [Int64: Box]
+        let asked: Set<String>
+        let unresolvable: Set<Int64>
     }
 
     enum Need { case unknown, changed, bodyRetry }
@@ -369,6 +433,10 @@ public enum MailDiskCrawl {
             || was.flagged != now.flagged { return .changed }
         if was.bodyTries > 0 && was.bodyTries < maxBodyRetries { return .bodyRetry }
         return nil
+    }
+
+    static func unresolvable(_ rows: [MailboxRow], _ names: [String: String]) -> Set<Int64> {
+        Set(rows.filter { names[$0.account] == nil }.map { $0.rowid })
     }
 
     static func boxesOf(_ rows: [MailboxRow], _ names: [String: String]) -> [Int64: Box] {
@@ -384,19 +452,25 @@ public enum MailDiskCrawl {
     /// this twice when Mail starts during the read).
     static func readPage(_ db: OpaquePointer, _ budget: MailDiskBudget, reader: MailDiskReader, after: Int64,
                          limit: Int, horizonSec: Int64, names: [String: String], boxes: [Int64: Box],
+                         asked: Set<String>, unresolvable: Set<Int64>,
                          old: [Int64: MailDiskSnapshot.Row], budgetLeft: Int) throws -> PageRead {
         let sweep = try sweepRows(db, after: after, limit: limit, horizonSec: horizonSec)
         var names = names
         var boxes = boxes
-        if sweep.contains(where: { boxes[$0.mailbox] == nil }) {
+        var asked = asked
+        var unresolvable = unresolvable
+        if sweep.contains(where: { boxes[$0.mailbox] == nil && !unresolvable.contains($0.mailbox) }) {
             // a mailbox this pass has not met: read the list again, and the
-            // names of accounts not yet asked for
+            // names of accounts not yet asked for (each account once a pass)
             let rows = try mailboxRows(db)
-            let unknown = Set(rows.map { $0.account }).subtracting(names.keys)
+            let unknown = Set(rows.map { $0.account }).subtracting(asked)
             if !unknown.isEmpty {
+                onAccountsRead?()
                 for (id, row) in try reader.accountNames(unknown, budget: budget) { names[id] = row.name }
+                asked.formUnion(unknown)
             }
             boxes = boxesOf(rows, names)
+            unresolvable = Self.unresolvable(rows, names)
         }
         var wanted: [Int64] = []
         for row in sweep where wanted.count < budgetLeft {
@@ -407,7 +481,8 @@ public enum MailDiskCrawl {
         }
         let full = try fullRows(db, wanted)
         let recipients = try reader.toRecipients(db, wanted)
-        return PageRead(sweep: sweep, full: full, recipients: recipients, names: names, boxes: boxes)
+        return PageRead(sweep: sweep, full: full, recipients: recipients, names: names, boxes: boxes,
+                        asked: asked, unresolvable: unresolvable)
     }
 
     static func record(row: SweepRow, full: FullRow, box: Box, content: String?, recipients: [String]) -> CrawlRecord {

@@ -48,10 +48,12 @@ final class MailDiskCrawlTests: XCTestCase {
     private func pass(_ sink: MailDiskCrawlSink, body: MailDiskCrawlBody? = { _, _ in .success("body") },
                       probe: (() -> MailDiskState)? = nil, nowMs: Int64 = MailDiskCrawlTests.nowMs,
                       rowBudget: Int = MailDiskCrawl.defaultRowBudget, pageRows: Int = MailDiskCrawl.pageRows,
+                      snapshotLimit: Int = MailDiskCrawl.maxSnapshotRows,
                       isCancelled: @escaping () -> Bool = { false },
                       progress: @escaping (Int, Int) -> Void = { _, _ in }) -> MailDiskCrawlResult {
         MailDiskCrawl.run(source: source, probe: probe, body: body, nowMs: { nowMs }, snapshot: snapshot,
-                          sink: sink, rowBudget: rowBudget, pageRows: pageRows, isCancelled: isCancelled,
+                          sink: sink, rowBudget: rowBudget, pageRows: pageRows, snapshotLimit: snapshotLimit,
+                          isCancelled: isCancelled,
                           progress: progress)
     }
 
@@ -325,6 +327,140 @@ final class MailDiskCrawlTests: XCTestCase {
         XCTAssertEqual(Set(collect.removals.map(\.id)), moved)
         XCTAssertTrue(collect.removals.allSatisfy { $0.account == "Job" })
         XCTAssertEqual(second.removed, moved.count)
+        // int-20h904#ac4: removals in batches of their own, after every record batch (dec-0zw4ws)
+        let kinds = collect.batches.map { batch -> Bool in
+            XCTAssertTrue(batch.allSatisfy { ($0.removed == true) == (batch.first?.removed == true) },
+                          "a batch mixes records and removals")
+            return batch.first?.removed == true
+        }
+        XCTAssertEqual(kinds, kinds.sorted { !$0 && $1 }, "a removal batch came before a record batch")
+    }
+
+    // int-20h904#ac4: an account the Accounts database stops naming is not a deletion: its live rows
+    // are neither removed nor staged again.
+    func testAnAccountThatStopsResolvingIsNeitherRemovedNorRestaged() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let collect = Collect()
+        _ = pass(collect.sink)
+        let db = MailDiskFixture.openRW(MailDiskFixture.accountsURL(home))
+        MailDiskFixture.exec(db, "DELETE FROM ZACCOUNT WHERE ZIDENTIFIER = '\(MailDiskFixture.uuidB)'")
+        sqlite3_close_v2(db)
+        collect.reset()
+        let second = pass(collect.sink)
+        XCTAssertNil(second.stopped)
+        XCTAssertEqual(second.unresolved, 2, "row 6 of the account and row 11 of the orphan")
+        XCTAssertTrue(collect.batches.isEmpty, "no removal and no record")
+        XCTAssertEqual(MailDiskSnapshot.load(snapshot)?.rows[6]?.account, "Personal", "carried over as it was")
+    }
+
+    /// `n` live messages in account A's INBOX, ROWIDs 1...n, inside the horizon.
+    private func makeBulk(_ n: Int) throws {
+        try MailDiskFixture.makeSchema(home)
+        try MailDiskFixture.makeAccounts(home)
+        edit("""
+            INSERT INTO mailboxes (ROWID, url, unread_count) VALUES (1, '\(Self.inboxA)', 0);
+            INSERT INTO addresses (ROWID, address, comment) VALUES (1, 'alice@example.com', NULL);
+            INSERT INTO subjects (ROWID, subject) VALUES (1, 'Bulk');
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(n))
+            INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted)
+                SELECT i, 1, 1, \(Self.t0) + i, 1, 0, 0, 0 FROM n;
+            """)
+    }
+
+    // int-20h904#ac4: removals of more than half a large snapshot, or of every live row, look like a
+    // broken read: nothing is removed and the snapshot and the watermark stay; 30% is genuine.
+    func testAMassRemovalStopsThePassAndAGenuineOneDoesNot() throws {
+        try makeBulk(200)
+        let collect = Collect()
+        let first = pass(collect.sink)
+        XCTAssertEqual(first.recordsStaged, 200)
+        let before = try Data(contentsOf: snapshot)
+
+        edit("UPDATE messages SET deleted = 1 WHERE ROWID <= 120")
+        collect.reset()
+        let most = pass(collect.sink)
+        XCTAssertEqual(most.stopped, .suspiciousRemoval)
+        XCTAssertEqual(most.stopped?.token, "suspicious_removal")
+        XCTAssertTrue(collect.removals.isEmpty)
+        XCTAssertEqual(most.watermark, first.watermark)
+        XCTAssertEqual(try Data(contentsOf: snapshot), before)
+
+        // every row out of the horizon at once: no live row left
+        collect.reset()
+        let none = pass(collect.sink, nowMs: Self.nowMs + 400 * 86_400_000)
+        XCTAssertEqual(none.stopped, .suspiciousRemoval)
+        XCTAssertEqual(try Data(contentsOf: snapshot), before)
+
+        edit("UPDATE messages SET deleted = 0 WHERE ROWID > 60; UPDATE messages SET deleted = 1 WHERE ROWID <= 60")
+        collect.reset()
+        let genuine = pass(collect.sink)
+        XCTAssertNil(genuine.stopped)
+        XCTAssertEqual(genuine.removed, 60)
+        XCTAssertEqual(collect.removals.count, 60)
+    }
+
+    // int-20h904#ac4: a changed row whose indexed body cannot be read this pass is not staged over it;
+    // the change lands at the next pass, body and all.
+    func testAChangedRowWithAnUnreadableIndexedBodyIsHeldForTheNextPass() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let collect = Collect()
+        _ = pass(collect.sink)
+        edit("UPDATE messages SET read = 1 WHERE ROWID = 3")
+        collect.reset()
+        let held = pass(collect.sink, body: { rowid, _ in rowid == 3 ? .failure(.unreadable) : .success("body") })
+        XCTAssertNil(held.stopped)
+        XCTAssertTrue(collect.records.isEmpty, "no content-less record over the indexed body")
+        XCTAssertEqual(held.held, 1)
+        XCTAssertEqual(held.bodiesMissing, 1)
+
+        collect.reset()
+        _ = pass(collect.sink)
+        XCTAssertEqual(collect.records.map(\.id), ["3"])
+        XCTAssertEqual(collect.records.first?.read, true)
+        XCTAssertEqual(collect.records.first?.content, "body")
+    }
+
+    // int-20h904#ac3: a snapshot that would outgrow its limit is not written and the watermark stays.
+    func testASnapshotOverItsLimitIsNotWritten() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        let collect = Collect()
+        var pages = 0
+        let r = pass(collect.sink, pageRows: 2, snapshotLimit: 12, progress: { _, _ in
+            pages += 1
+            // rows arrive after the ready check counted 12
+            if pages == 1 {
+                self.edit("""
+                    INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted) VALUES
+                        (301, 1, 1, \(Self.t0 + 700), 1, 0, 0, 0), (302, 1, 1, \(Self.t0 + 700), 1, 0, 0, 0)
+                    """)
+            }
+        })
+        XCTAssertEqual(r.stopped, .tooManyRows)
+        XCTAssertNil(r.watermark)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshot.path))
+    }
+
+    // int-20h904#ac3: mailboxes of accounts the Accounts database does not name are remembered for the
+    // pass: that database is read once, however many pages hold such rows.
+    func testTheAccountsDatabaseIsReadOncePerPass() throws {
+        try MailDiskFixture.makeFixture(home)
+        try MailDiskFixture.makeAccounts(home)
+        edit("""
+            INSERT INTO messages (ROWID, subject, sender, date_sent, mailbox, read, flagged, deleted) VALUES
+                (401, 1, 1, \(Self.t0 + 700), 6, 0, 0, 0), (402, 1, 1, \(Self.t0 + 700), 6, 0, 0, 0),
+                (403, 1, 1, \(Self.t0 + 700), 6, 0, 0, 0), (404, 1, 1, \(Self.t0 + 700), 6, 0, 0, 0)
+            """)
+        var reads = 0
+        MailDiskCrawl.onAccountsRead = { reads += 1 }
+        defer { MailDiskCrawl.onAccountsRead = nil }
+        let collect = Collect()
+        let r = pass(collect.sink, pageRows: 1)
+        XCTAssertNil(r.stopped)
+        XCTAssertEqual(r.unresolved, 5)
+        XCTAssertEqual(reads, 1)
     }
 
     // ── fallbacks ──
@@ -488,7 +624,7 @@ final class MailDiskCrawlTests: XCTestCase {
     func testStopTokensAreStable() {
         XCTAssertEqual(Set(MailDiskCrawlStop.allCases.map(\.token)),
                        ["no_access", "not_found", "unknown_schema", "open_failed", "account_names_unavailable",
-                        "too_many_rows", "query_error", "write_failed", "cancelled"])
+                        "too_many_rows", "suspicious_removal", "query_error", "write_failed", "cancelled"])
         for error in MailDiskReadError.allCases {
             XCTAssertEqual(MailDiskCrawlStop(error).token, error.token)
         }
