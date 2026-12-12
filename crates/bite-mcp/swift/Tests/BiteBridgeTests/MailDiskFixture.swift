@@ -31,7 +31,10 @@ enum MailDiskFixture {
     /// The tables and columns of the real layout, as measured; the indexes
     /// are an assumption (Mail's own are not known): one on
     /// messages(mailbox, date_sent), one on messages(mailbox, read) and
-    /// one on recipients(message).
+    /// one on recipients(message). A fixture's own trigger gives every row
+    /// inserted without a `global_message_id` a stored Message-ID,
+    /// `messageID(_:)` of its uid (its row id when it has none), which is
+    /// what `putEmlx` writes into a file by default.
     static let schema = """
         CREATE TABLE messages (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER, global_message_id INTEGER,
             remote_id INTEGER, document_id TEXT, sender INTEGER, subject_prefix TEXT, subject INTEGER, summary INTEGER,
@@ -52,7 +55,16 @@ enum MailDiskFixture {
         CREATE INDEX messages_mailbox_date_sent ON messages(mailbox, date_sent);
         CREATE INDEX messages_mailbox_read ON messages(mailbox, read);
         CREATE INDEX recipients_message ON recipients(message);
+        CREATE TRIGGER global_of_row AFTER INSERT ON messages WHEN NEW.global_message_id IS NULL
+        BEGIN
+            INSERT OR REPLACE INTO message_global_data (ROWID, message_id, message_id_header)
+                VALUES (NEW.ROWID, NEW.ROWID, '<fixture-' || COALESCE(NEW.remote_id, NEW.ROWID) || '@bite.test>');
+            UPDATE messages SET global_message_id = NEW.ROWID WHERE ROWID = NEW.ROWID;
+        END;
         """
+
+    /// The Message-ID the fixture stores for the row whose uid (or row id) is `number`.
+    static func messageID(_ number: Int64) -> String { "<fixture-\(number)@bite.test>" }
 
     static func openRW(_ url: URL) -> OpaquePointer? {
         var db: OpaquePointer?
@@ -141,21 +153,26 @@ enum MailDiskFixture {
         return dir
     }
 
-    static func emlxBytes(subject: String, from: String, body: String) -> Data {
-        let message = "Subject: \(subject)\r\nFrom: \(from)\r\nTo: x@example.com\r\n"
+    static func emlxBytes(subject: String, from: String, body: String, messageID: String? = nil, date: String? = nil) -> Data {
+        let message = (messageID.map { "Message-ID: \($0)\r\n" } ?? "") + (date.map { "Date: \($0)\r\n" } ?? "")
+            + "Subject: \(subject)\r\nFrom: \(from)\r\nTo: x@example.com\r\n"
             + "Content-Type: text/plain; charset=utf-8\r\n\r\n\(body)\r\n"
         let plist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n"
         return Data("\(message.utf8.count)\n\(message)\(plist)".utf8)
     }
 
-    /// Writes `<rowid>.emlx` (or `<rowid>.partial.emlx`) for the message.
+    /// Writes `<rowid>.emlx` (or `<rowid>.partial.emlx`) for the message,
+    /// carrying the Message-ID the fixture stores for that number unless
+    /// another (or none, "") is given.
     @discardableResult
     static func putEmlx(_ home: URL, mailboxURL: String, rowid: Int64, body: String, subject: String = "s",
-                        from: String = "a@example.com", partial: Bool = false) throws -> URL {
+                        from: String = "a@example.com", partial: Bool = false, messageID: String? = nil,
+                        date: String? = nil) throws -> URL {
         let dir = try messagesFolder(home, mailboxURL: mailboxURL, rowid: rowid)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent(partial ? "\(rowid).partial.emlx" : "\(rowid).emlx")
-        try emlxBytes(subject: subject, from: from, body: body).write(to: url)
+        let id = messageID ?? Self.messageID(rowid)
+        try emlxBytes(subject: subject, from: from, body: body, messageID: id.isEmpty ? nil : id, date: date).write(to: url)
         return url
     }
 

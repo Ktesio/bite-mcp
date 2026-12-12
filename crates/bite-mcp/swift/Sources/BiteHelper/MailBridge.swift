@@ -115,7 +115,9 @@ extension MailDiskRPC {
     }
 
     /// `mail.disk_message_get`: the Apple Events `mail.message_get` shape from
-    /// the message's `.emlx` file, plus `size` on each attachment and
+    /// the message's `.emlx` file (one whose headers prove it is the row's
+    /// message, `MailEmlxLocate.fetch`; no such file is the `missing`
+    /// fallback), plus `size` on each attachment and
     /// `"source": "disk"`. A `.partial.emlx` is served when it holds the
     /// text (`MailEmlxLocate.message(_:partial:)`), with `partial: true` in
     /// the message; otherwise it is the `partial` fallback. `id` is the

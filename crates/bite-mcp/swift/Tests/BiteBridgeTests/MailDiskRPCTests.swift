@@ -331,7 +331,10 @@ final class MailDiskRPCTests: XCTestCase {
         "Content-Transfer-Encoding: base64", "", "aGVsbG8=", "--b1--", "",
     ].joined(separator: "\r\n")
 
+    /// Every file here is row 1's, so it carries the Message-ID the fixture
+    /// stores for row 1: a file is served only when it proves to be the row's message.
     private static func emlx(_ message: String = message) -> Data {
+        let message = "Message-ID: \(MailDiskFixture.messageID(1))\r\n" + message
         let plist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n"
         return Data("\(message.utf8.count)\n\(message)\(plist)".utf8)
     }

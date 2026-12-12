@@ -87,6 +87,15 @@ public struct MailEmlxMessage: Equatable {
     public let bodyEmptied: Bool
 }
 
+/// A message file's own word on which message it is (`MailEmlx.identity`):
+/// the raw `Message-ID`, the parsed `Date` and the first `From` address,
+/// each nil when the header is absent or unreadable.
+public struct MailEmlxHeaderIdentity: Equatable {
+    public let messageID: String?
+    public let date: Date?
+    public let fromAddress: String?
+}
+
 public enum MailEmlx {
     /// Largest message N may declare: 64 MiB (a message with a 25-50 MB
     /// attachment in base64 fits; anything larger goes to Apple Events).
@@ -128,6 +137,20 @@ public enum MailEmlx {
         let walker = Walker(buf: buf, partial: partial)
         try walker.walk(0..<buf.count, depth: 0)
         return try walker.result()
+    }
+
+    /// What the message's own top headers say of which message it is
+    /// (`Message-ID`, `Date`, the `From` address), for
+    /// `MailEmlxIdentity.matches`: the length line and the top header
+    /// section only, under the same bounds as `parse` (`maxMessageBytes`,
+    /// `maxHeaderBytes`, `maxHeaderLines`); no part is walked. Throws what
+    /// `parse` would for those two stages.
+    public static func identity(_ data: Data) throws -> MailEmlxHeaderIdentity {
+        let buf = try messageBytes(data)
+        let (top, _) = try parseHeaders(buf, 0..<buf.count)
+        return MailEmlxHeaderIdentity(messageID: top.raw("message-id"),
+                                      date: top.raw("date").flatMap { parseDate($0) },
+                                      fromAddress: top.raw("from").flatMap { parseAddresses($0).first?.address })
     }
 
     // MARK: the length line

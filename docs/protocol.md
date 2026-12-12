@@ -630,11 +630,26 @@ top-level one). `max_scan` and `force_live` do not apply to it.
 returns), a decimal string; any other id, or a `mailbox` or `account` that is
 not the message's own, is a fallback (`unsupported`), never another message.
 The helper finds the message's `.emlx` file (the mailbox's folder under
-`~/Library/Mail/V<n>`, then the `Data` subfolders its file number implies,
-and nowhere else), reads it and parses it. Mail names the file by the
-message's `remote_id` (the IMAP uid) where it has one, and by the row id
-where it has none outside IMAP; an IMAP message with no uid, or a uid whose
-file is in two store folders, is `missing`. The reply is the Apple Events
+`~/Library/Mail/V<n>`, then the `Data` subfolders a file number implies,
+and nowhere else), reads it and parses it. Mail names a message's file
+sometimes by its `remote_id` (the IMAP uid) and sometimes by its row id,
+both within one mailbox, so both are tried (the uid first, when it is above
+0), under each store folder of the mailbox. A file found by either number
+can be another message's, so a file is served only when its own top headers
+prove it is the row's message (asm-w472g6): when Mail's database holds the
+message's stored Message-ID (`message_global_data.message_id_header`, joined
+on `messages.global_message_id`; optional, looked for at run time, never a
+required column) and the file has a `Message-ID` too, the two decide
+(compared without angle brackets or surrounding blanks, case-insensitively);
+otherwise the file's `Date` must be within one second of `date_sent` and its
+`From` address must be the sender's address (case-insensitively), all of
+them present. Among files that match, a full `.emlx` is preferred to a
+partial one; copies in two store folders that both match are the same
+message. No file that matches is `missing`; when a candidate could not be
+checked (refused, a link, too large, a header the parser refuses) and none
+matched, the first such candidate's token is the reason instead. Reading
+every candidate stays inside the one file deadline of the read. The crawl's
+bodies go through the same check. The reply is the Apple Events
 `mail.message_get` shape (`message` with `id`, `mailbox`, `subject`, `from`,
 `date`, `read`, `flagged`, `to`, `content`, `date_received`, `attachments`)
 plus `source: "disk"`; `attachments` entries also carry `size` (the decoded
@@ -673,7 +688,9 @@ its size and never costs its decoded bytes in memory.
 `bite-crawl --mail-disk-probe --emlx [--emlx-count N]` (N from 1 to 20,
 default 5; a bad value is ignored) prints one JSON object and exits 0
 whatever happens: `state`, `count`, `elapsed_ms`, `stopped` and `messages`,
-one entry per newest message with `found`, `kind` (`emlx`, `partial`,
+one entry per newest message with `found` (a candidate file exists under
+either number; whether it is the message's takes its bytes, which the probe
+never reads), `kind` (`emlx`, `partial`,
 `missing`), `shape` (the path with each folder reduced to a class such as
 `uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed`), `size` (a class such as `<100KB`) and `reason`
 (null when the file can be tried; a partial file too, which is served only if
