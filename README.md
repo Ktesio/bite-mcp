@@ -28,17 +28,17 @@ VS Code, Gemini CLI (whichever it detects).
 
 ## What you get
 
-45 MCP tools + mirrored CLI verbs:
+46 MCP tools + mirrored CLI verbs:
 
 | App | Engine | Tools |
 |-----|--------|-------|
 | Calendar | EventKit (native) | list, search, get, create, update, delete, availability/free-busy |
 | Reminders | EventKit (native) | lists, search, create (alarms), update/complete, delete |
-| Mail | Mail's own database (read-only, fast, when the agent app has Full Disk Access) and ScriptingBridge | accounts, mailboxes, search (both); get, send, reply, forward, move, mark, delete, attachment save (ScriptingBridge) |
+| Mail | Mail's own database (read-only, fast, when the agent app has Full Disk Access) and ScriptingBridge | accounts, mailboxes, search, get (both); send, reply, forward, move, mark, delete, attachment save (ScriptingBridge) |
 | Notes | ScriptingBridge | folders, search, get (markdown+HTML), create, update (append), delete |
 | Contacts | Contacts.framework (native) | search, get, create, update, delete, groups |
 | Messages | ScriptingBridge + chat.db | send, recent chats, history |
-| Index | LanceDB + `bite-crawl` worker (Mail, Calendar, Reminders, Contacts, Notes and Messages) | index_rebuild, index_status, index_crawl_cancel, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
+| Index | LanceDB + `bite-crawl` worker (Mail, Calendar, Reminders, Contacts, Notes and Messages) | index_rebuild, index_status, index_crawl_cancel, index_forget, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
 
 `bite index status` (the `index_status` tool) says what the index is doing
 now and what is missing: the live crawl apart from the last one, each

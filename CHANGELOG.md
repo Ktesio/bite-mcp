@@ -35,8 +35,9 @@ it can ship.
   or a `mailbox` or `account` that does not match the message falls back to
   Apple Events with `disk_fallback` naming the reason (`partial`, `missing`,
   `unreadable`, `malformed`, `too_large`, `truncated`, `unsupported`, or
-  one of the earlier ones). The file is read with hard limits on size, depth
-  and parts, never written, and never followed out of Mail's folder.
+  one of the earlier ones) and `source: "apple_events"`. The file is read
+  with hard limits on size, depth and parts, never written, and never
+  followed out of Mail's folder.
   Saving an attachment still goes through Apple Events; check an attachment's
   `index` against its `name` before saving one from a disk answer. `bite-crawl
   --mail-disk-probe --emlx` prints, for the newest few messages, whether
@@ -52,8 +53,23 @@ it can ship.
   errors that did not before; `mail_accounts` and `mail_mailboxes_list`
   answered by Apple Events say `source: "apple_events"`. The agent app that
   runs `bite mcp` needs Full Disk Access for the disk path; without it
-  everything keeps working through Apple Events. Message bodies, the index
-  and every write stay on Apple Events for now (#127).
+  everything keeps working through Apple Events. The index and every write
+  stay on Apple Events; message bodies are read from disk since #128, above
+  (#127).
+
+- `bite doctor` says whether Mail's own database can be read on disk, in a
+  `mail disk reads` line: ✓ when it can, ○ otherwise (no Full Disk Access,
+  no Mail folder, or a layout bite does not know), never a failure, so the
+  exit code does not change. It gives this terminal's view and the
+  indexer's, which the crawl worker records at the start of every pass;
+  `bite doctor --json` carries both as `mail_disk: {terminal, indexer}`,
+  and `bite index status` the indexer's as `mail_disk`, with a hint for no
+  access or an unknown layout only when nothing else needs a person.
+  `bite doctor --fix` opens the Full Disk Access pane when the indexer has
+  no access. `bite doctor --mail-disk` prints the database's shape to
+  attach to an issue: table and column names, row counts and timings,
+  never a message, address, subject, path or account (`bite-crawl
+  --mail-disk-probe --schema` underneath) (#124).
 
 ### Fixed
 

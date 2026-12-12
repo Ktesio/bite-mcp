@@ -539,12 +539,16 @@ A layout is data: named required tables, each with required columns
 the database has is the answer; extra tables and columns never fail a
 match, and a table's rowid counts as its `ROWID` column whether or not it
 is declared (`tables` lists only declared columns). The one layout today,
-`envelope-v1`, requires `messages` (`ROWID`, `subject`, `sender`,
-`date_received`, `mailbox`, `read`), `mailboxes` (`ROWID`, `url`),
-`subjects` (`ROWID`, `subject`) and `addresses` (`ROWID`, `address`). It
-is a community-documented guess at the Envelope Index, not seen on macOS 27,
-until the output of a real probe run in a Terminal with Full Disk Access
-confirms it; a layout learned from that output is a change to the list.
+`envelope-v1` (`MailDiskLayout.known`), requires what the disk reader
+reads: `messages` (`ROWID`, `subject`, `subject_prefix`, `sender`,
+`date_sent`, `date_received`, `mailbox`, `read`, `flagged`, `deleted`),
+`mailboxes` (`ROWID`, `url`, `unread_count`), `subjects` (`ROWID`,
+`subject`), `addresses` (`ROWID`, `address`, `comment`) and `recipients`
+(`message`, `address`, `type`). It started from community notes on the
+Envelope Index, and its names were confirmed by a read-only probe
+(`--schema`, names only) run in a Terminal with Full Disk Access on a
+macOS 27 Mac (dec-zd5q5a); a layout learned from another probe's output is
+a change to the list.
 
 The token reaches people in three places, as a token and nothing more
 (int-bc6pqk#ac3; [permissions.md](permissions.md#mail-reads-from-disk)):
@@ -606,14 +610,14 @@ fresh one.
 
 On a fallback the tool runs the path it always did and the final object
 gains `disk_fallback` (the token). Its `source` stays what that path says
-(`index`, `live`, `not_ready`); `mail_accounts` and `mail_mailboxes_list`
-answered by Apple Events say `source: "apple_events"` (not when deferred or
-an error). The tokens name no path, account or address. The disk reader
-returns the newest-first page and, unless `skip_count`, an exact `count`;
-its `scanned` is the rows returned, `order` is `newest_first`, an id is the
-message's row id in Mail's database, and a name filter matches the first
-mailbox of that name (the default INBOX is a top-level one). `max_scan` and
-`force_live` do not apply to it.
+(`index`, `live`, `not_ready`); `mail_accounts`, `mail_mailboxes_list` and
+`mail_message_get` answered by Apple Events say `source: "apple_events"`
+(not when deferred or an error). The tokens name no path, account or
+address. The disk reader returns the newest-first page and, unless
+`skip_count`, an exact `count`; its `scanned` is the rows returned, `order`
+is `newest_first`, an id is the message's row id in Mail's database, and a
+name filter matches the first mailbox of that name (the default INBOX is a
+top-level one). `max_scan` and `force_live` do not apply to it.
 
 ### `mail_message_get` answered from the message's file
 
@@ -627,10 +631,11 @@ The helper finds the message's `.emlx` file (the mailbox's folder under
 bounded search), reads it and parses it. The reply is the Apple Events
 `mail.message_get` shape (`message` with `id`, `mailbox`, `subject`, `from`,
 `date`, `read`, `flagged`, `to`, `content`, `date_received`, `attachments`)
-plus `source: "disk"`; `attachments` entries also carry `size` (bytes,
-counted from the encoded part), `content` is the plain-text body (an HTML-only
-message goes through a small tag stripper), and `body_truncated: true` appears
-only when the body was cut at its limit.
+plus `source: "disk"`; `attachments` entries also carry `size` (the decoded
+size in bytes, worked out from the encoded part without decoding it),
+`content` is the plain-text body (an HTML-only message goes through a
+small tag stripper), and `body_truncated: true` appears only when the body
+was cut at its limit.
 
 Fallback tokens added by this call, on top of the table above: `partial`
 (only a `.partial.emlx` exists: the body is not fully downloaded), `missing`
