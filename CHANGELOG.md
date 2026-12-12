@@ -26,7 +26,7 @@ it can ship.
   the disk pass resumes by itself when it is ready again. Needs Full Disk
   Access for `bite` (`bite doctor --fix` opens the pane); without it nothing
   changes. A disk record leaves a `junk` flag unset, so a message the Apple
-  Events crawl had marked junk loses that mark (#129).
+  Events crawl had marked junk loses that mark (#130).
 - `mail_message_get` now reads the message from its own file on disk when it
   can: the headers, the plain-text body and the attachment names, with a
   `size` on each, in the shape it always had plus `source: "disk"`. It needs
