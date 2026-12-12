@@ -1990,7 +1990,8 @@ public enum MailCrawler {
         writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: nil)
         let terminal = runMailPass(
             jobID: jobID, mailboxFilter: mailboxFilter, forceFull: forceFull,
-            probe: MailDiskLog.shared.current(), snapshot: MailDiskCrawl.snapshotURL(),
+            probe: mailDiskDisabledByEnvironment() ? nil : MailDiskLog.shared.current(),
+            snapshot: MailDiskCrawl.snapshotURL(),
             disk: { request in
                 let staging = stagingDir()
                 sweepStaleTmp(at: staging)
@@ -2113,6 +2114,15 @@ public enum MailCrawler {
         logMailPass(label)
         writeState(jobID: jobID, state: "running", processed: 0, found: 0, window: label)
         return appleEvents()
+    }
+
+    /// `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) in the worker's
+    /// environment keeps the Mail pass on Apple Events, as the tools do.
+    static func mailDiskDisabledByEnvironment(
+        _ env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let v = env["BITE_MAIL_DISK"]?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
+        return ["0", "off", "false", "no"].contains(v)
     }
 
     /// One disk pass and its terminal write; see `runMailPass`.

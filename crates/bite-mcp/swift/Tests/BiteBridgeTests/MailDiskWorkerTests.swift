@@ -681,4 +681,15 @@ final class MailDiskWorkerTests: XCTestCase {
         XCTAssertEqual(s["state"] as? String, "failed")
         XCTAssertEqual(s["window"] as? String, "mail pass: disk (write_failed)")
     }
+
+    // int-20h904#ac5: an off switch in the environment keeps the pass on Apple Events.
+    func testTheEnvironmentSwitchReadsOffValuesOnly() {
+        for off in ["0", "off", "OFF", "false", "No", " 0 "] {
+            XCTAssertTrue(MailCrawler.mailDiskDisabledByEnvironment(["BITE_MAIL_DISK": off]), off)
+        }
+        for on in ["", "1", "on", "true", "yes", "disk"] {
+            XCTAssertFalse(MailCrawler.mailDiskDisabledByEnvironment(["BITE_MAIL_DISK": on]), on)
+        }
+        XCTAssertFalse(MailCrawler.mailDiskDisabledByEnvironment([:]))
+    }
 }

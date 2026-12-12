@@ -68,6 +68,21 @@ pub fn method_for(tool: &str) -> Option<&'static str> {
     }
 }
 
+/// `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) turns the disk path off for
+/// the Mail tools: nothing asks the helper's disk methods, so the reply is
+/// the one the tool gave before they existed (no `disk_fallback`). For
+/// comparing the two paths side by side and for support.
+pub fn disabled_by_env() -> bool {
+    parse_switch(std::env::var("BITE_MAIL_DISK").ok().as_deref())
+}
+
+fn parse_switch(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// Ask the disk method of `tool`. `call` makes the bridge call (method,
 /// params) with the disk timeout; an error from it is a fallback. None when
 /// the tool has no disk method.
@@ -77,6 +92,9 @@ pub fn ask(
     call: &dyn Fn(&str, Value) -> Result<Value, BridgeError>,
 ) -> Option<Outcome> {
     let method = method_for(tool)?;
+    if disabled_by_env() {
+        return None;
+    }
     let reply = match call(method, args.clone()) {
         Ok(reply) => reply,
         Err(_) => return Some(Outcome::Fallback(HELPER_ERROR.into())),
@@ -183,6 +201,17 @@ pub fn ask_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_env_switch_reads_off_values_only() {
+        for off in ["0", "off", "OFF", "false", "No", " 0 "] {
+            assert!(parse_switch(Some(off)), "{off:?} turns the disk path off");
+        }
+        for on in ["", "1", "on", "true", "yes", "disk"] {
+            assert!(!parse_switch(Some(on)), "{on:?} leaves it on");
+        }
+        assert!(!parse_switch(None));
+    }
 
     /// Every fallback token the Swift sources can emit: the cases of the
     /// three error enums (their raw value, else the case name) and the

@@ -32,6 +32,61 @@ public enum MailDiskReadError: String, Error, CaseIterable {
     public var token: String { rawValue }
 }
 
+/// What a reader did, counted (int-x6p2nj#ac4): the statements it ran on the
+/// Mail and Accounts connections it opened, the rows the engine examined
+/// (`sqlite3_stmt_status` VM steps and full-scan steps, summed) and the
+/// message files it read. A counter only: it changes no query and no result.
+/// Set through `MailDiskReadSource.stats`; nil (the default) counts nothing.
+public final class MailDiskStats {
+    private let lock = NSLock()
+    private var counts = (statements: 0, vmSteps: 0, fullScanSteps: 0, files: 0)
+
+    public init() {}
+
+    public struct Snapshot: Equatable {
+        public let statements: Int
+        /// Sum of SQLITE_STMTSTATUS_VM_STEP over the statements: virtual machine
+        /// operations (about six per row of an index range), not rows.
+        public let vmSteps: Int
+        /// Sum of SQLITE_STMTSTATUS_FULLSCAN_STEP over the statements.
+        public let fullScanSteps: Int
+        public let filesRead: Int
+    }
+
+    public var snapshot: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return Snapshot(statements: counts.statements, vmSteps: counts.vmSteps,
+                        fullScanSteps: counts.fullScanSteps, filesRead: counts.files)
+    }
+
+    public func reset() { lock.lock(); counts = (0, 0, 0, 0); lock.unlock() }
+
+    func noteFileRead() { lock.lock(); counts.files += 1; lock.unlock() }
+
+    func record(_ stmt: OpaquePointer?) {
+        guard let stmt else { return }
+        // the transaction brackets are not queries
+        if let sql = sqlite3_sql(stmt) {
+            let head = String(cString: sql).prefix(8).uppercased()
+            if head.hasPrefix("BEGIN") || head.hasPrefix("COMMIT") || head.hasPrefix("ROLLBACK") { return }
+        }
+        lock.lock()
+        counts.statements += 1
+        counts.vmSteps += Int(sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0))
+        counts.fullScanSteps += Int(sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FULLSCAN_STEP, 0))
+        lock.unlock()
+    }
+
+    /// Counts every statement of `db` as it completes. The counter must
+    /// outlive the connection (the source holds it).
+    func attach(_ db: OpaquePointer) {
+        sqlite3_trace_v2(db, UInt32(SQLITE_TRACE_PROFILE), { _, ctx, p, _ in
+            if let ctx { Unmanaged<MailDiskStats>.fromOpaque(ctx).takeUnretainedValue().record(OpaquePointer(p)) }
+            return 0
+        }, Unmanaged.passUnretained(self).toOpaque())
+    }
+}
+
 /// Where the reader looks and how it is bounded; a test points `home` at a
 /// fixture folder so the real `~/Library/Mail` is never touched.
 public struct MailDiskReadSource {
@@ -41,11 +96,15 @@ public struct MailDiskReadSource {
     public var mailRunning: () -> Bool
     public var deadlineMs: Int
     public var clock: () -> UInt64
+    /// Counts what the reader runs; nil counts nothing.
+    public var stats: MailDiskStats?
 
     public init(home: String = MailDisk.home(), accountsDatabase: String? = nil,
                 mailRunning: @escaping () -> Bool = { MailDisk.isMailRunning() },
                 deadlineMs: Int = MailDisk.deadlineMs,
-                clock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+                clock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+                stats: MailDiskStats? = nil) {
+        self.stats = stats
         self.home = home
         self.accountsDatabase = accountsDatabase
         self.mailRunning = mailRunning
@@ -214,6 +273,7 @@ public struct MailDiskReader {
             case .success(let o): opened = o
             }
             defer { sqlite3_close_v2(opened.db) }
+            source.stats?.attach(opened.db)
             let examined = MailDisk.examine(opened.db, schema: false, layouts: MailDiskLayout.known, budget: budget)
             guard examined.state == .ready else {
                 if opened.immutable { immutableAllowed = false; continue }
@@ -270,6 +330,7 @@ public struct MailDiskReader {
                                                            immutableAllowed: false)
         else { throw MailDiskReadError.accountNamesUnavailable }
         defer { sqlite3_close_v2(opened.db) }
+        source.stats?.attach(opened.db)
         var out: [String: AccountRow] = [:]
         let byUpper = Dictionary(uuids.map { ($0.uppercased(), $0) }, uniquingKeysWith: { a, _ in a })
         let wanted = Array(byUpper.keys)

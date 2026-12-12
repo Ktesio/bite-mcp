@@ -725,6 +725,7 @@ extension MailDiskReader {
         case .none: throw MailEmlxReadError.unreadable
         case .some(.failure(let error)): throw error
         case .some(.success(let (data, via))):
+            source.stats?.noteFileRead()
             return MailEmlxFile(data: data, via: via, mailbox: Self.split(url: url)?.name ?? "",
                                 accountID: Self.split(url: url)?.account ?? "",
                                 read: row.read, flagged: row.flagged, dateReceived: row.dateReceived)
