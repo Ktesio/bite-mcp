@@ -56,7 +56,7 @@ public struct MailDiskLayout: Equatable {
     /// message, address and type; an address's display name.
     public static let known: [MailDiskLayout] = [
         MailDiskLayout(name: "envelope-v1", required: [
-            "messages": ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted"],
+            "messages": ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted", "remote_id"],
             "mailboxes": ["ROWID", "url", "unread_count"],
             "subjects": ["ROWID", "subject"],
             "addresses": ["ROWID", "address", "comment"],

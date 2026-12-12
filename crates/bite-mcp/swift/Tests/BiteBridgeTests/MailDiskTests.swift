@@ -139,7 +139,7 @@ final class MailDiskTests: XCTestCase {
     // ── the recognizer (int-bc6pqk#ac1) ──
 
     private static let envelope: [String: [String]] = [
-        "messages": ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted"],
+        "messages": ["ROWID", "subject", "subject_prefix", "sender", "date_sent", "date_received", "mailbox", "read", "flagged", "deleted", "remote_id"],
         "mailboxes": ["ROWID", "url", "unread_count"],
         "subjects": ["ROWID", "subject"],
         "addresses": ["ROWID", "address", "comment"],
@@ -275,7 +275,7 @@ final class MailDiskTests: XCTestCase {
         XCTAssertEqual(sqlite3_open_v2(dbURL().path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
         exec(db, """
             CREATE TABLE messages (subject INTEGER, subject_prefix TEXT, sender INTEGER, date_sent INTEGER, date_received INTEGER,
-                                   mailbox INTEGER, read INTEGER, flagged INTEGER, deleted INTEGER);
+                                   mailbox INTEGER, read INTEGER, flagged INTEGER, deleted INTEGER, remote_id INTEGER);
             CREATE TABLE mailboxes (url TEXT, unread_count INTEGER);
             CREATE TABLE subjects (subject TEXT);
             CREATE TABLE addresses (address TEXT, comment TEXT);

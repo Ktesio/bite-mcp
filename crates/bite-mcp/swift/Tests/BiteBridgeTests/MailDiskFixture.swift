@@ -87,6 +87,8 @@ enum MailDiskFixture {
                 (1, 'Quarterly Report'), (2, 'Lunch 100% off'), (3, 'quarterly REPORT'), (4, 'Deleted one'),
                 (5, 'Sent thing'), (6, 'Personal note'), (7, 'a_c literal'), (8, 'abc thing'), (9, '1000 reasons'), (10, 'Nested'), (11, 'Orphan'), (12, 'Grüße von Müller'), (13, 'No date'),
                 (14, hex(zeroblob(1500)));
+            CREATE TRIGGER uid_of_row AFTER INSERT ON messages WHEN NEW.remote_id IS NULL
+            BEGIN UPDATE messages SET remote_id = NEW.ROWID WHERE ROWID = NEW.ROWID; END;
             INSERT INTO messages (ROWID, subject, subject_prefix, sender, date_sent, date_received, mailbox, read, flagged, deleted) VALUES
                 (1, 1, NULL, 1, \(t + 100), \(t + 101), 1, 0, 0, 0),
                 (2, 2, NULL, 2, \(t + 200), \(t + 201), 1, 1, 1, 0),

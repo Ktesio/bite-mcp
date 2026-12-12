@@ -1998,7 +1998,7 @@ public enum MailCrawler {
                 // the probe said ready moments ago; the pass's own opens
                 // still stop with a typed reason if that changed since
                 return MailDiskCrawl.run(probe: { .ready },
-                                         body: storeBody ? nil : { _, _ in .failure(.missing) },
+                                         body: storeBody ? nil : { _, _, _ in .failure(.missing) },
                                          snapshot: request.snapshot,
                                          sink: .staging(staging, jobID: jobID, seq: seq),
                                          restageAll: request.restageAll,

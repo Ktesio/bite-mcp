@@ -33,7 +33,12 @@
 //                               most 20) instead, for the N newest messages
 //                               whether their .emlx file was found, how, its
 //                               path's shape and size class, never a name,
-//                               id, path or value
+//                               id, path or value; with --emlx-census
+//                               [--emlx-count N] instead, the shape of
+//                               Mail's folders (names masked to classes),
+//                               the file-name classes in them and where
+//                               the N newest messages' ids appear, one
+//                               JSON object
 //
 // ALL Mail access happens in THIS process through the OSA transport
 // (NSAppleScript on a serialized executor — raw Apple Event sending returns
@@ -64,6 +69,7 @@ var askRequested = false
 var mailDiskProbe = false
 var mailDiskSchema = false
 var mailDiskEmlx = false
+var mailDiskCensus = false
 
 func fatalArg(_ msg: String) -> Never {
     FileHandle.standardError.write(Data("[worker] \(msg)\n".utf8))
@@ -160,6 +166,7 @@ while let arg = it.next() {
     case "--mail-disk-probe": mailDiskProbe = true
     case "--schema": mailDiskSchema = true
     case "--emlx": mailDiskEmlx = true
+    case "--emlx-census": mailDiskCensus = true
     // --emlx-count's value is read by MailEmlxLocate.probeCount below, never
     // consumed here: a missing or bad value is the default, never an exit 2
     default: break
@@ -170,7 +177,10 @@ if mailDiskProbe {
     // path, account or value in the output; exits 0 whatever the state.
     // With --emlx, where the newest messages' files are (int-p4r0ks): the
     // path's shape only, one JSON object, --schema not printed beside it.
-    if mailDiskEmlx {
+    if mailDiskCensus {
+        let count = MailEmlxLocate.probeCount(arguments: Array(CommandLine.arguments.dropFirst()))
+        print(MailDiskReader().emlxCensus(count: count).json())
+    } else if mailDiskEmlx {
         let count = MailEmlxLocate.probeCount(arguments: Array(CommandLine.arguments.dropFirst()))
         print(MailDiskReader().emlxProbe(count: count).json())
     } else {

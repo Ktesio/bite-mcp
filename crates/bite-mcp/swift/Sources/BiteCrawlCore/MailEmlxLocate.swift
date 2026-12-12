@@ -1,40 +1,26 @@
 // Finding and reading one message's `.emlx` file under Mail's folder
-// (int-p4r0ks ac2, ac4), from the message's row id: its mailbox url comes from
-// the Envelope Index through `MailDiskReader`'s read-only connection, the
-// folders from the url, the file from the row id. The bytes go to
+// (int-p4r0ks ac2, ac4): the message's row id gives its mailbox url and its
+// file number from the Envelope Index, through `MailDiskReader`'s read-only
+// connection; the folders come from the url and the number. The bytes go to
 // `MailEmlx.parse`; nothing here parses a message or builds a reply.
 //
-// The file layout is public knowledge, unverified on a real Mac
-// (asm-kmhj1p), and lives in one injectable value, `MailEmlxLayout`:
+// The file number is `messages.remote_id` (the IMAP uid) where the row has
+// one, else the row id, which is used only outside IMAP (`fileNumber`,
+// dec-vhd3hr). The layout lives in one injectable value, `MailEmlxLayout`;
+// the folders and the IMAP naming were measured on a real Mac, the naming of
+// other accounts' files was not:
 //  - a mailbox `imap://<ACCOUNT>/<a>/<b>` is the folder `<ACCOUNT>/<a>.mbox/<b>.mbox`
 //    under the resolved `V<n>`, each url component percent-decoded;
-//  - inside it a store folder (a GUID) holds `Data/<d…>/Messages/<ROWID>.emlx`,
-//    the digit folders being floor(ROWID / 1000) written least significant
+//  - inside it a store folder (a GUID) holds `Data/<d…>/Messages/<n>.emlx`,
+//    the digit folders being floor(n / 1000) written least significant
 //    digit first, none below 1000 (49371 is `Data/9/4/Messages`);
-//  - a body not fully downloaded is `<ROWID>.partial.emlx`.
-// The computed path is tried first, under the mailbox's store folders (GUID
-// names first, so a store is not missed behind thousands of other entries);
-// when it misses, or finds only a partial file, a bounded breadth-first
-// search of the mailbox folder (nested `.mbox` folders left out) looks for
-// either name: a full file anywhere wins over a partial one. The probe option
-// (`bite-crawl --mail-disk-probe --emlx`) reports which one found a file and
-// the path's shape, so the layout can be corrected from what it prints.
-//
-// Safety (ac4): never a write, never a link followed. Every folder from the
-// resolved `V<n>` down is checked with lstat and must be a real directory; a
-// link on the computed path or as the file is refused at once (`malformed`).
-// A link met while listing (a store folder, a folder the search would enter)
-// is never entered, and when no file is found after it the answer is
-// `malformed`, not `missing`: `missing` means nothing was there. A url
-// component that decodes to an empty name, `.`, `..`, or one holding `/` or
-// NUL is refused before any file call, and every name walked is checked
-// again. The file must be a regular file by lstat, resolve inside the
-// resolved `V<n>`, open with O_RDONLY | O_NOFOLLOW | O_NONBLOCK (never
-// O_CREAT, never mmap), be the same inode by fstat, have the path the kernel
-// reports for the open descriptor (F_GETPATH) inside the resolved `V<n>` (a
-// parent swapped for a link after the check, which O_NOFOLLOW does not
-// cover, is refused), be no larger than `maxFileBytes` before a byte is read,
-// and read back exactly its size with size and mtime unchanged afterwards.
+//  - a body not fully downloaded is `<n>.partial.emlx`.
+// Only that path is read, under the mailbox's store folders (GUID names
+// first, so a store is not missed behind thousands of other entries): there
+// is no search, so an attachment or a stale copy is never taken for the
+// message's file. The probe option (`bite-crawl --mail-disk-probe --emlx`)
+// reports what was found, the row's path by shape.
+
 import Foundation
 import SQLite3
 
@@ -45,7 +31,7 @@ import SQLite3
 /// and the database reader's (`no_access`, `not_found`, `unknown_schema`,
 /// `open_failed`, `query_error`, `account_names_unavailable`).
 public enum MailEmlxReadError: String, Error, CaseIterable {
-    /// Only a `<ROWID>.partial.emlx` exists: the body is not fully downloaded.
+    /// Only a `<n>.partial.emlx` exists: the body is not fully downloaded.
     case partial
     /// No file for the message: no such row, no mailbox for it, no mailbox
     /// folder, or neither file name under it (not downloaded yet).
@@ -107,33 +93,10 @@ public struct MailEmlxLayout {
         fileNames: { ("\($0).emlx", "\($0).partial.emlx") })
 }
 
-/// How far the fallback search may go.
-public struct MailEmlxSearchBounds: Equatable {
-    /// Folders listed, the mailbox folder included.
-    public var maxDirs: Int
-    /// Entries read from one folder; the rest of it is not looked at.
-    public var maxEntriesPerDir: Int
-    /// Folders below the mailbox folder (a file in `GUID/Data/9/4/Messages` is at 6).
-    public var maxDepth: Int
-    /// Milliseconds the search may take.
-    public var ms: Int
-
-    public init(maxDirs: Int, maxEntriesPerDir: Int, maxDepth: Int, ms: Int) {
-        self.maxDirs = maxDirs
-        self.maxEntriesPerDir = maxEntriesPerDir
-        self.maxDepth = maxDepth
-        self.ms = ms
-    }
-
-    public static let standard = MailEmlxSearchBounds(
-        maxDirs: MailEmlxLocate.searchMaxDirs, maxEntriesPerDir: MailEmlxLocate.searchMaxEntriesPerDir,
-        maxDepth: MailEmlxLocate.searchMaxDepth, ms: MailEmlxLocate.searchMs)
-}
-
 /// A file found for a message (lstat said a regular file).
 public struct MailEmlxLocation: Equatable {
     public enum Kind: String { case emlx, partial }
-    public enum Via: String { case computed, search }
+    public enum Via: String { case computed }
 
     /// Absolute, under the resolved `V<n>`. Never printed or returned to a client.
     public let path: String
@@ -172,12 +135,10 @@ public enum MailEmlxLocate {
     /// Store folders of one mailbox the computed path is tried under.
     public static let maxStoreFolders = 16
     /// Entries of a mailbox folder read while looking for its store folders
-    /// (any kind; folders also count against `maxEntriesPerDir`).
+    /// (any kind; folders also count against `storeMaxFolders`).
     public static let storeScanMaxEntries = 100_000
-    public static let searchMaxDirs = 1024
-    public static let searchMaxEntriesPerDir = 10_000
-    public static let searchMaxDepth = 8
-    public static let searchMs = 2000
+    /// Folders of a mailbox folder looked at for its store folders.
+    public static let storeMaxFolders = 10_000
     /// The whole file stage of one read (locate, search, read).
     public static let fileDeadlineMs = 3000
     /// Messages the probe looks at when none is asked, and at most.
@@ -198,7 +159,16 @@ public enum MailEmlxLocate {
 
     // ── the layout ──
 
-    /// floor(rowid / 1000) as folders, least significant digit first; none
+    /// The number Mail names a message's file by (dec-vhd3hr): `remoteID`
+    /// when the row has one, else the row id. An IMAP message with no uid has
+    /// no file name of its own (a row id there could be another message's
+    /// uid), so it is 0, which `locate` finds nothing for.
+    static func fileNumber(rowid: Int64, remoteID: Int64, mailboxURL: String?) -> Int64 {
+        if remoteID > 0 { return remoteID }
+        return mailboxURL?.lowercased().hasPrefix("imap:") == true ? 0 : rowid
+    }
+
+    /// floor(file number / 1000) as folders, least significant digit first; none
     /// below 1000.
     public static func digitFolders(rowid: Int64) -> [String] {
         var n = rowid / 1000
@@ -365,15 +335,14 @@ public enum MailEmlxLocate {
         return (Array((guids.sorted() + others.sorted()).prefix(maxStoreFolders)), linkSeen)
     }
 
-    /// The message's file under the resolved `root` (`V<n>`): the computed
-    /// path under each store folder first, then (on a miss or a partial
-    /// file only) the bounded search. A full file anywhere wins over a
-    /// partial one; a partial one is returned as found (`kind` partial) for
-    /// the caller to refuse. Nothing found after a link was met is
-    /// `malformed`; nothing found at all is `missing`.
-    static func locate(rowid: Int64, mailboxURL: String, root: String, layout: MailEmlxLayout = .standard,
-                       bounds: MailEmlxSearchBounds = .standard,
-                       budget: MailDiskBudget) -> Result<MailEmlxLocation, MailEmlxReadError> {
+    /// The message's file under the resolved `root` (`V<n>`), at the computed
+    /// path under each store folder and nowhere else: a file off that path,
+    /// an attachment or another copy's, is never taken for the message's. A
+    /// partial file is returned as found (`kind` partial) for the caller to
+    /// refuse. The name in two store folders is `missing`. Nothing found
+    /// after a link was met is `malformed`; nothing found at all is `missing`.
+    static func locate(rowid: Int64, mailboxURL: String, root: String,
+                       layout: MailEmlxLayout = .standard) -> Result<MailEmlxLocation, MailEmlxReadError> {
         guard rowid > 0 else { return .failure(.missing) }
         let mailbox: [String]
         do { mailbox = try layout.mailboxFolders(mailboxURL) } catch {
@@ -391,10 +360,12 @@ public enum MailEmlxLocate {
 
         // the computed path, under the store folders (real directories that
         // are not nested mailboxes, GUID names first)
-        guard let scan = storeFolders(mboxPath, cap: bounds.maxEntriesPerDir) else {
+        guard let scan = storeFolders(mboxPath, cap: storeMaxFolders) else {
             return .failure(refused(errno) ? .unreadable : .missing)
         }
         var partial: MailEmlxLocation?
+        var full: MailEmlxLocation?
+        var holding = 0
         for store in scan.stores {
             let rel = mailbox + [store] + layout.messageFolders(rowid)
             let dir: String
@@ -405,76 +376,32 @@ public enum MailEmlxLocate {
             }
             switch entry(dir, names.full) {
             case .regular(let info):
-                return location(dir, rel, names.full, info, kind: .emlx, via: .computed, root: root)
+                switch location(dir, rel, names.full, info, kind: .emlx, via: .computed, root: root) {
+                case .success(let found): full = found
+                case .failure(let error): return .failure(error)
+                }
+                holding += 1
+                continue
             case .refusedAs(let error): return .failure(error)
             case .absent: break
             }
-            if partial == nil {
-                switch entry(dir, names.partial) {
-                case .regular(let info):
-                    switch location(dir, rel, names.partial, info, kind: .partial, via: .computed, root: root) {
-                    case .success(let found): partial = found
-                    case .failure(let error): return .failure(error)
-                    }
-                case .refusedAs(let error): return .failure(error)
-                case .absent: break
+            switch entry(dir, names.partial) {
+            case .regular(let info):
+                switch location(dir, rel, names.partial, info, kind: .partial, via: .computed, root: root) {
+                case .success(let found): partial = found
+                case .failure(let error): return .failure(error)
                 }
+                holding += 1
+            case .refusedAs(let error): return .failure(error)
+            case .absent: break
             }
         }
-        // a partial file at the computed path does not end the look: a full
-        // one elsewhere wins
-        let searched = search(names: names, mboxPath: mboxPath, mailbox: mailbox, root: root, bounds: bounds,
-                              budget: budget)
-        if case .success(let found) = searched, found.kind == .emlx { return searched }
+        // a uid is unique per mailbox and UIDVALIDITY only: with the name in
+        // two store folders nothing says which is this message's
+        if holding > 1 { return .failure(.missing) }
+        if let full { return .success(full) }
         if let partial { return .success(partial) }
-        if case .failure(.missing) = searched, scan.linkSeen { return .failure(.malformed) }
-        return searched
-    }
-
-    /// Breadth first from the mailbox folder, never into a link or a nested
-    /// `.mbox`, within `bounds` and the budget; either name in any folder. A
-    /// full file wins; then a partial one; then a refusal met on the way (a
-    /// link anywhere is `malformed`); then `missing`.
-    static func search(names: (full: String, partial: String), mboxPath: String, mailbox: [String], root: String,
-                       bounds: MailEmlxSearchBounds, budget: MailDiskBudget) -> Result<MailEmlxLocation, MailEmlxReadError> {
-        let deadline = MailDiskBudget(ms: min(bounds.ms, budget.remainingMs), clock: budget.clock)
-        var queue: [(path: String, rel: [String], depth: Int)] = [(mboxPath, mailbox, 0)]
-        var head = 0
-        var listed = 0
-        var partial: MailEmlxLocation?
-        var refusal: MailEmlxReadError?
-        while head < queue.count, listed < bounds.maxDirs, !deadline.expired {
-            let (dir, rel, depth) = queue[head]
-            head += 1
-            guard let entries = list(dir, cap: bounds.maxEntriesPerDir) else {
-                if refused(errno) { refusal = refusal ?? .unreadable }
-                continue
-            }
-            listed += 1
-            for item in entries {
-                if item.kind == .link { refusal = refusal ?? .malformed }
-                if item.name == names.full || item.name == names.partial {
-                    let full = item.name == names.full
-                    switch entry(dir, item.name) {
-                    case .regular(let info):
-                        switch location(dir, rel, item.name, info, kind: full ? .emlx : .partial, via: .search, root: root) {
-                        case .success(let found):
-                            if full { return .success(found) }
-                            partial = partial ?? found
-                        case .failure(let error): refusal = error
-                        }
-                    case .refusedAs(let error): refusal = error
-                    case .absent: break
-                    }
-                    continue
-                }
-                guard item.kind == .dir, !item.name.hasSuffix(".mbox"), safe(item.name), depth < bounds.maxDepth,
-                      queue.count - head + listed < bounds.maxDirs else { continue }
-                queue.append((dir + "/" + item.name, rel + [item.name], depth + 1))
-            }
-        }
-        if let partial { return .success(partial) }
-        return .failure(refusal ?? .missing)
+        return .failure(scan.linkSeen ? .malformed : .missing)
     }
 
     // ── read ──
@@ -539,9 +466,9 @@ public enum MailEmlxLocate {
     }
 
     /// Locate, refuse a partial file, read.
-    static func fetch(rowid: Int64, mailboxURL: String, root: String, layout: MailEmlxLayout,
-                      bounds: MailEmlxSearchBounds, budget: MailDiskBudget) -> Result<(Data, MailEmlxLocation.Via), MailEmlxReadError> {
-        switch locate(rowid: rowid, mailboxURL: mailboxURL, root: root, layout: layout, bounds: bounds, budget: budget) {
+    static func fetch(rowid: Int64, mailboxURL: String, root: String,
+                      layout: MailEmlxLayout) -> Result<(Data, MailEmlxLocation.Via), MailEmlxReadError> {
+        switch locate(rowid: rowid, mailboxURL: mailboxURL, root: root, layout: layout) {
         case .failure(let error): return .failure(error)
         case .success(let found):
             guard found.kind == .emlx else { return .failure(.partial) }
@@ -653,17 +580,19 @@ extension MailDiskReader {
     /// What the row of one message gives the locator and the reply.
     struct EmlxRow {
         let rowid: Int64
+        /// `MailEmlxLocate.fileNumber` of the row (dec-vhd3hr).
+        let fileNumber: Int64
         let url: String?
         let read: Bool
         let flagged: Bool
         let dateReceived: Date?
     }
 
-    private static let emlxSelect = "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received "
+    static let emlxSelect = "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received, m.remote_id "
         + "FROM messages m LEFT JOIN mailboxes b ON b.ROWID = m.mailbox "
 
     /// The rows of a statement whose parameters are all integers.
-    private func emlxRows(_ db: OpaquePointer, _ sql: String, _ values: [Int64]) throws -> [EmlxRow] {
+    func emlxRows(_ db: OpaquePointer, _ sql: String, _ values: [Int64]) throws -> [EmlxRow] {
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.queryError }
@@ -681,7 +610,9 @@ extension MailDiskReader {
                              as: UTF8.self)
             }
             let received = sqlite3_column_int64(stmt, 4)
-            out.append(EmlxRow(rowid: sqlite3_column_int64(stmt, 0), url: url,
+            let rowid = sqlite3_column_int64(stmt, 0)
+            let number = MailEmlxLocate.fileNumber(rowid: rowid, remoteID: sqlite3_column_int64(stmt, 5), mailboxURL: url)
+            out.append(EmlxRow(rowid: rowid, fileNumber: number, url: url,
                                read: sqlite3_column_int64(stmt, 2) != 0, flagged: sqlite3_column_int64(stmt, 3) != 0,
                                dateReceived: received > 0 ? Date(timeIntervalSince1970: TimeInterval(received)) : nil))
         }
@@ -689,7 +620,7 @@ extension MailDiskReader {
     }
 
     /// The resolved `V<n>` the database is in, or the reader's failure.
-    private func mailRoot() -> Result<String, MailEmlxReadError> {
+    func mailRoot() -> Result<String, MailEmlxReadError> {
         switch MailDisk.locate(home: source.home) {
         case .success(let found): return .success(found.folder)
         case .failure(.noAccess): return .failure(.noAccess)
@@ -701,8 +632,7 @@ extension MailDiskReader {
     /// mailbox name, read and flagged marks and date received. Throws
     /// `MailEmlxReadError`: `partial`, `missing`, `unreadable`, `malformed`,
     /// `too_large`, or the reader's own token. Read-only; no Apple Event.
-    public func emlx(rowid: Int64, layout: MailEmlxLayout = .standard,
-                     bounds: MailEmlxSearchBounds = .standard) throws -> MailEmlxFile {
+    public func emlx(rowid: Int64, layout: MailEmlxLayout = .standard) throws -> MailEmlxFile {
         let rows: [EmlxRow]
         do {
             rows = try withEnvelope { db, _ in try emlxRows(db, Self.emlxSelect + "WHERE m.ROWID = ?1", [rowid]) }
@@ -715,11 +645,8 @@ extension MailDiskReader {
         case .failure(let error): throw error
         case .success(let r): root = r
         }
-        let clock = source.clock
-        let fetched = MailDisk.within(ms: MailEmlxLocate.fileDeadlineMs) { () -> Result<(Data, MailEmlxLocation.Via), MailEmlxReadError> in
-            let budget = MailDiskBudget(ms: MailEmlxLocate.fileDeadlineMs, clock: clock)
-            return MailEmlxLocate.fetch(rowid: rowid, mailboxURL: url, root: root, layout: layout, bounds: bounds,
-                                        budget: budget)
+        let fetched = MailDisk.within(ms: MailEmlxLocate.fileDeadlineMs) {
+            MailEmlxLocate.fetch(rowid: row.fileNumber, mailboxURL: url, root: root, layout: layout)
         }
         switch fetched {
         case .none: throw MailEmlxReadError.unreadable
@@ -737,8 +664,8 @@ extension MailDiskReader {
     /// its path's shape and size class. Never a name, id, path or value;
     /// never reads a file's bytes. The file stage shares one
     /// `MailDisk.deadlineMs` budget.
-    public func emlxProbe(count: Int = MailEmlxLocate.probeDefaultCount, layout: MailEmlxLayout = .standard,
-                          bounds: MailEmlxSearchBounds = .standard) -> MailEmlxProbeReport {
+    public func emlxProbe(count: Int = MailEmlxLocate.probeDefaultCount,
+                          layout: MailEmlxLayout = .standard) -> MailEmlxProbeReport {
         let clock = source.clock
         let start = clock()
         func elapsed() -> Int {
@@ -770,8 +697,7 @@ extension MailDiskReader {
                     return MailEmlxProbeEntry(found: false, kind: "missing", shape: nil, via: nil, size: nil,
                                               reason: MailEmlxReadError.missing.token)
                 }
-                switch MailEmlxLocate.locate(rowid: row.rowid, mailboxURL: url, root: root, layout: layout,
-                                             bounds: bounds, budget: budget) {
+                switch MailEmlxLocate.locate(rowid: row.fileNumber, mailboxURL: url, root: root, layout: layout) {
                 case .failure(let error):
                     return MailEmlxProbeEntry(found: false, kind: "missing", shape: nil, via: nil, size: nil,
                                               reason: error.token)
@@ -779,7 +705,7 @@ extension MailDiskReader {
                     let reason: String? = found.kind == .partial ? MailEmlxReadError.partial.token
                         : found.size > Int64(MailEmlxLocate.maxFileBytes) ? MailEmlxReadError.tooLarge.token : nil
                     return MailEmlxProbeEntry(found: true, kind: found.kind.rawValue,
-                                              shape: MailEmlxLocate.shape(found.relative, names: layout.fileNames(row.rowid)),
+                                              shape: MailEmlxLocate.shape(found.relative, names: layout.fileNames(row.fileNumber)),
                                               via: found.via.rawValue, size: MailEmlxLocate.sizeClass(found.size),
                                               reason: reason)
                 }

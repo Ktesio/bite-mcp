@@ -13,6 +13,11 @@ it can ship.
 
 ### Added
 
+- Disk reads find a message's file by the number Mail names it with: the
+  IMAP uid (`remote_id`), or the row id for mail outside IMAP that has none.
+  `bite-crawl --mail-disk-probe --emlx-census` prints the shape of Mail's
+  folders, with every name replaced by its class, for when files are not
+  found (#132).
 - `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) in the environment turns the
   disk path off: the Mail tools and the crawl worker then read Mail through
   Apple Events as before, and tool replies carry no `disk_fallback`. It is for
