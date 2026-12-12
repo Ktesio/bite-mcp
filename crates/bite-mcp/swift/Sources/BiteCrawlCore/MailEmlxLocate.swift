@@ -772,7 +772,7 @@ extension MailDiskReader {
     }
 
     /// The row's select: its mailbox url, marks, dates, uid and sender
-    /// address, and with `storedID` the stored Message-ID (column 8).
+    /// address, and with `storedID` the stored Message-ID (column 9).
     static func emlxSelect(storedID: Bool) -> String {
         "SELECT m.ROWID, b.url, m.read, m.flagged, m.date_received, m.remote_id, m.date_sent, a.address, "
             + MailDiskReader.subjectExpr
