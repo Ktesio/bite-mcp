@@ -21,7 +21,9 @@ final class MailEmlxTests: XCTestCase {
         emlx(crlf(message), declared: declared, plist: plist)
     }
 
-    private func parse(_ message: String) throws -> MailEmlxMessage { try MailEmlx.parse(emlx(message)) }
+    private func parse(_ message: String, partial: Bool = false) throws -> MailEmlxMessage {
+        try MailEmlx.parse(emlx(message), partial: partial)
+    }
 
     private func failure(_ data: Data, file: StaticString = #filePath, line: UInt = #line) -> MailEmlxError? {
         do { _ = try MailEmlx.parse(data); XCTFail("expected a failure", file: file, line: line); return nil } catch {
@@ -330,7 +332,7 @@ final class MailEmlxTests: XCTestCase {
             + part("Content-Type: application/pdf; name=\"big.pdf\"\nContent-Disposition: attachment; filename=\"big.pdf\"\n"
                    + "Content-Transfer-Encoding: base64\nX-Apple-Content-Length: 4000", "")
             + part("Content-Type: application/zip; name=\"raw.zip\"\nX-Apple-Content-Length:  1234 ", "")
-            + part("Content-Type: image/png; name=\"kept.png\"\nContent-Transfer-Encoding: base64", "aGVsbG8=")))
+            + part("Content-Type: image/png; name=\"kept.png\"\nContent-Transfer-Encoding: base64", "aGVsbG8=")), partial: true)
         XCTAssertEqual(m.body, "The text is here")
         XCTAssertFalse(m.bodyEmptied)
         XCTAssertEqual(m.attachments, [
@@ -340,15 +342,33 @@ final class MailEmlxTests: XCTestCase {
         ])
     }
 
+    func testAFullFileIgnoresTheSendersAppleContentLength() throws {
+        let m = try parse(mixed(
+            part("Content-Type: text/plain\nX-Apple-Content-Length: 120", "")
+            + part("Content-Type: application/pdf; name=\"a.pdf\"\nX-Apple-Content-Length: 999999999999999999", "")))
+        XCTAssertFalse(m.bodyEmptied)
+        XCTAssertEqual(m.attachments.map(\.size), [0])
+    }
+
+    // an emptied html part is the message unless plain text stands beside it
+    func testAnEmptiedHTMLPartBesideAPlainFooterIsSaid() throws {
+        let m = try parse(mixed(
+            part("Content-Type: text/html\nX-Apple-Content-Length: 300", "")
+            + part("Content-Type: text/plain", "a list footer")), partial: true)
+        XCTAssertTrue(m.bodyEmptied)
+    }
+
     func testAHostileAppleContentLengthNeitherTrapsNorOverflows() throws {
         for (value, want) in [("abc", 0), ("-5", 0), ("12x", 0), ("", 0), ("0x10", 0),
                               (String(repeating: "9", count: 40), 0),
-                              (String(repeating: "9", count: MailEmlx.maxAppleLengthDigits), 749_999_999_999_999_999),
+                              (String(repeating: "9", count: MailEmlx.maxAppleLengthDigits), 0),
+                              (String(MailEmlx.maxAppleContentLength), 3_221_225_472),
+                              (String(MailEmlx.maxAppleContentLength + 1), 0),
                               ("1", 0), ("2", 1), ("3", 2), ("4", 3)] {
             let m = try parse(mixed(
                 part("Content-Type: text/plain", "text")
                 + part("Content-Type: application/pdf; name=\"a.pdf\"\nContent-Transfer-Encoding: base64\n"
-                       + "X-Apple-Content-Length: \(value)", "")))
+                       + "X-Apple-Content-Length: \(value)", "")), partial: true)
             XCTAssertEqual(m.attachments.map(\.size), [want], value)
             XCTAssertEqual(m.attachments.map(\.index), [0], value)
         }
@@ -360,20 +380,20 @@ final class MailEmlxTests: XCTestCase {
         // the plain part emptied: the html part's text is not the body Mail shows
         let plainGone = try parse(mixed(
             part("Content-Type: text/plain; charset=utf-8\nX-Apple-Content-Length: 120", "")
-            + part("Content-Type: text/html", "<p>html</p>"), type: "alternative"))
+            + part("Content-Type: text/html", "<p>html</p>"), type: "alternative"), partial: true)
         XCTAssertTrue(plainGone.bodyEmptied)
         // the html part emptied while plain text is there: the body is whole
         let htmlGone = try parse(mixed(
             part("Content-Type: text/plain", "plain text")
-            + part("Content-Type: text/html\nX-Apple-Content-Length: 300", ""), type: "alternative"))
+            + part("Content-Type: text/html\nX-Apple-Content-Length: 300", ""), type: "alternative"), partial: true)
         XCTAssertFalse(htmlGone.bodyEmptied)
         XCTAssertEqual(htmlGone.body, "plain text")
         // html only, emptied
-        let onlyHTML = try parse(head + "Content-Type: text/html\nX-Apple-Content-Length: 300\n\n")
+        let onlyHTML = try parse(head + "Content-Type: text/html\nX-Apple-Content-Length: 300\n\n", partial: true)
         XCTAssertTrue(onlyHTML.bodyEmptied)
         XCTAssertEqual(onlyHTML.body, "")
         // a header with a body under it is not an emptied part
-        let kept = try parse(head + "Content-Type: text/plain\nX-Apple-Content-Length: 5\n\nhello\n")
+        let kept = try parse(head + "Content-Type: text/plain\nX-Apple-Content-Length: 5\n\nhello\n", partial: true)
         XCTAssertFalse(kept.bodyEmptied)
         XCTAssertEqual(kept.body, "hello")
     }

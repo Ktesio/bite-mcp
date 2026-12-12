@@ -344,8 +344,8 @@ public enum MailEmlxLocate {
     /// The message's file under the resolved `root` (`V<n>`), at the computed
     /// path under each store folder and nowhere else: a file off that path,
     /// an attachment or another copy's, is never taken for the message's. A
-    /// partial file is returned as found (`kind` partial) for the caller to
-    /// refuse. The name in two store folders is `missing`. Nothing found
+    /// partial file is returned as found (`kind` partial); `message(_:partial:)`
+    /// decides whether it is served. The name in two store folders is `missing`. Nothing found
     /// after a link was met is `malformed`; nothing found at all is `missing`.
     static func locate(rowid: Int64, mailboxURL: String, root: String,
                        layout: MailEmlxLayout = .standard) -> Result<MailEmlxLocation, MailEmlxReadError> {
@@ -492,7 +492,7 @@ public enum MailEmlxLocate {
     /// not stop it: they are listed with a size from their header.
     public static func message(_ data: Data, partial: Bool) throws -> MailEmlxMessage {
         let parsed: MailEmlxMessage
-        do { parsed = try MailEmlx.parse(data) } catch let e as MailEmlxError {
+        do { parsed = try MailEmlx.parse(data, partial: partial) } catch let e as MailEmlxError {
             throw partial ? MailEmlxReadError.partial : MailEmlxReadError(e)
         }
         if partial, parsed.body.isEmpty || parsed.bodyEmptied { throw MailEmlxReadError.partial }

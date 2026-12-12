@@ -647,14 +647,16 @@ A message Mail has not fully downloaded has a `<n>.partial.emlx` instead
 (asm-r7d5kp). Mail usually keeps the message's text in it and empties out parts it
 has not fetched: the part's headers stay, with `X-Apple-Content-Length` (its
 encoded size), and its body is empty. Such a file is served when it holds
-the message's text: a non-empty body, and no text part that would have been
-the body emptied out (a text/plain part, or a text/html part when no
-text/plain part has text). The reply then adds `partial: true` to `message`;
-the key is absent for a full file. An attachment that was emptied out is
-still listed at its `index`, with a `size` worked out from the header (for
-base64, three bytes for every four counted). A partial file without the
-text is the `partial` fallback. The same rule decides a body in the crawl
-below.
+the message's text: a non-empty body, and no text/plain or text/html part
+emptied out (an emptied text/html part is let by when plain text stands
+beside it in the same multipart/alternative). The reply then adds `partial:
+true` to `message`; the key is absent for a full file. An attachment that was
+emptied out is still listed at its `index`, with an estimated `size` worked
+out from the header (for base64, three bytes for every four counted, so it
+can be a little high; a value over 4 GiB is ignored). Nothing in the reply
+marks which attachments were emptied out. A full file's
+`X-Apple-Content-Length` headers are ignored. A partial file without the text
+is the `partial` fallback. The same rule decides a body in the crawl below.
 
 Fallback tokens added by this call, on top of the table above: `partial`
 (only a `.partial.emlx` exists and it does not hold the message's text, or
@@ -674,8 +676,8 @@ whatever happens: `state`, `count`, `elapsed_ms`, `stopped` and `messages`,
 one entry per newest message with `found`, `kind` (`emlx`, `partial`,
 `missing`), `shape` (the path with each folder reduced to a class such as
 `uuid/mbox/guid/Data/digit/digit/Messages/ROWID.emlx`), `via` (`computed`), `size` (a class such as `<100KB`) and `reason`
-(null for a file that would be read: a partial file included, since the
-probe reads no bytes to tell whether it holds the text). No subject,
+(null when the file can be tried; a partial file too, which is served only if
+it holds the text, and the probe reads no bytes to tell). No subject,
 address, name, id or real path is ever printed.
 
 `bite-crawl --mail-disk-probe --emlx-census [--emlx-count N]` is for when

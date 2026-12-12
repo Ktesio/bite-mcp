@@ -42,8 +42,10 @@ it can ship.
   no running Mail. A partly downloaded file (`.partial.emlx`, which Mail
   writes for most new messages) is read when it holds the message's text,
   and the reply then says `partial: true`; an attachment Mail has not
-  fetched is still listed, with its size. A partial file without the text, a
-  missing one (a message not downloaded yet), an unreadable or malformed one, a message that is not in Mail's database,
+  downloaded is still listed, with an estimated size. A partial file without
+  the text, a
+  missing one (a message not downloaded yet), an unreadable or malformed
+  one, a message that is not in Mail's database,
   or a `mailbox` or `account` that does not match the message falls back to
   Apple Events with `disk_fallback` naming the reason (`partial`, `missing`,
   `unreadable`, `malformed`, `too_large`, `truncated`, `unsupported`, or

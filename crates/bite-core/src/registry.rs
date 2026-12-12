@@ -280,7 +280,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("skip_count", ParamKind::Bool, "skip the exact-total COUNT scan (a second full pass) — `count` returns null like full-text queries; results unchanged"),
         ]),
     t("mail_message_get", App::Mail, "mail.message_get",
-        "Full message: headers, body, attachment manifest (names, and sizes when read from disk). `id` is the message id a search returned. Asks Mail's own files first (the .emlx; Mail need not run): the reply then carries `source: \"disk\"`, plus `partial: true` in the message when it came from a partly downloaded file that holds the text. When the file is missing or unreadable, or partial without the text, Apple Events answer with `source: \"apple_events\"` and `disk_fallback` names the reason. On a disk answer, check an attachment's `index` against its `name` before mail_attachment_save. Pass the `mailbox` from the search result for a fast lookup.",
+        "Full message: headers, body, attachment manifest (names, and sizes when read from disk). `id` is the message id a search returned. Asks Mail's own files first (the .emlx; Mail need not run): the reply then carries `source: \"disk\"`, plus `partial: true` in the message when Mail has only partly downloaded it: the text is there, but some listed attachments may not be on this Mac (the reply does not say which) and their sizes are estimates. When the file is missing or unreadable, or partial without the text, Apple Events answer with `source: \"apple_events\"` and `disk_fallback` names the reason. On a disk answer, check an attachment's `index` against its `name` before mail_attachment_save. Pass the `mailbox` from the search result for a fast lookup.",
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
@@ -379,7 +379,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("confirm", ParamKind::Bool, "true to execute (preview without it)"),
         ]),
     t("mail_attachment_save", App::Mail, "mail.attachment_save",
-        "Save a message attachment to disk (by index from mail_get_message).",
+        "Save a message attachment to disk (by index from mail_message_get).",
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),

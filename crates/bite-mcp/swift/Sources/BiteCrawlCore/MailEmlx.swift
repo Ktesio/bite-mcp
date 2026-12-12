@@ -112,14 +112,20 @@ public enum MailEmlx {
     public static let maxBodyDecodedBytes = 4 * maxBodyChars
     /// Addresses in the To header.
     public static let maxRecipients = 1_000
+    /// The largest `X-Apple-Content-Length` believed (4 GiB): the header is
+    /// in a message someone else wrote.
+    public static let maxAppleContentLength = 1 << 32
     /// Characters of an attachment name.
     public static let maxNameChars = 255
     /// Segments of one RFC 2231 continued parameter.
     public static let maxParamSegments = 64
 
-    public static func parse(_ data: Data) throws -> MailEmlxMessage {
+    /// `partial`: the bytes are a `.partial.emlx`, the one kind of file whose
+    /// parts Mail empties out. In a full file an `X-Apple-Content-Length`
+    /// header is only what the sender wrote, and is ignored.
+    public static func parse(_ data: Data, partial: Bool = false) throws -> MailEmlxMessage {
         let buf = try messageBytes(data)
-        let walker = Walker(buf: buf)
+        let walker = Walker(buf: buf, partial: partial)
         try walker.walk(0..<buf.count, depth: 0)
         return try walker.result()
     }
@@ -304,8 +310,9 @@ public enum MailEmlx {
         guard let raw else { return nil }
         let v = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         guard !v.isEmpty, v.utf8.count <= maxAppleLengthDigits,
-              v.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
-        return Int(v)
+              v.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+              let n = Int(v), n <= maxAppleContentLength else { return nil }
+        return n
     }
 
     /// The decoded size of an emptied part from its encoded byte count `n`:
@@ -840,7 +847,12 @@ public enum MailEmlx {
         var emptiedPlain = false
         var emptiedHTML = false
 
-        init(buf: [UInt8]) { self.buf = buf }
+        let partial: Bool
+
+        init(buf: [UInt8], partial: Bool) {
+            self.buf = buf
+            self.partial = partial
+        }
 
         func walk(_ range: Range<Int>, depth: Int) throws {
             parts += 1
@@ -859,8 +871,15 @@ public enum MailEmlx {
                 if depth + 1 > MailEmlx.maxDepth { throw MailEmlxError.tooLarge }
                 guard let boundary = ctParams["boundary"], !boundary.isEmpty,
                       boundary.utf8.count <= MailEmlx.maxBoundaryBytes else { throw MailEmlxError.malformed }
+                let before = (emptiedHTML: emptiedHTML, plain: plain.count)
                 for child in try split(body, boundary: Array(boundary.utf8)) {
                     try walk(child, depth: depth + 1)
+                }
+                // the plain alternative is the same text, so an emptied html
+                // one costs nothing; anywhere else it may be the message
+                if subtype == "alternative",
+                   plain[before.plain...].contains(where: { !$0.allSatisfy(\.isWhitespace) }) {
+                    emptiedHTML = before.emptiedHTML
                 }
                 return
             }
@@ -879,7 +898,7 @@ public enum MailEmlx {
 
             // emptied out by Mail (a .partial.emlx): no body, the encoded length in a header
             let appleLength = MailEmlx.appleContentLength(h.raw("x-apple-content-length"))
-            let emptied = h.raw("x-apple-content-length") != nil && MailEmlx.isBlank(buf, body)
+            let emptied = partial && h.raw("x-apple-content-length") != nil && MailEmlx.isBlank(buf, body)
             if isBody {
                 if emptied {
                     if subtype == "html" { emptiedHTML = true } else { emptiedPlain = true }
@@ -1000,8 +1019,7 @@ public enum MailEmlx {
                 text = String(text.prefix(MailEmlx.maxBodyChars))
                 cut = true
             }
-            // the html part would have been the body only with no plain text
-            let emptied = emptiedPlain || (plainText.isEmpty && emptiedHTML)
+            let emptied = emptiedPlain || emptiedHTML
             return MailEmlxMessage(subject: top.text("subject") ?? "", from: from, to: recipients,
                                    date: top.raw("date").flatMap { MailEmlx.parseDate($0) },
                                    dateReceived: received, body: text, bodyTruncated: cut,
