@@ -1980,8 +1980,9 @@ public enum MailCrawler {
     /// crawl (`runJob`). The disk pass stages through the same staging dir,
     /// job id and `seq` as the mirrors after it, needs no access to Mail and
     /// sends no Apple Event; with `--no-body` it reads no `.emlx` file (a
-    /// new row is staged title-only and its body read by a later pass, a
-    /// changed row whose body is indexed is held, so no body is wiped).
+    /// new or changed row is staged title-only, and a later pass with
+    /// bodies reads its body only when the row changes again or on a
+    /// `--full`).
     public static func runCrawlWorker(jobID: String, windowDays: Int, storeBody: Bool,
                                       mailboxFilter: String?, forceFull: Bool,
                                       progress: @escaping (String, Int, Int) -> Void)
@@ -1998,11 +1999,11 @@ public enum MailCrawler {
                 // the probe said ready moments ago; the pass's own opens
                 // still stop with a typed reason if that changed since
                 return MailDiskCrawl.run(probe: { .ready },
-                                         body: storeBody ? nil : { _, _, _ in .failure(.missing) },
                                          snapshot: request.snapshot,
                                          sink: .staging(staging, jobID: jobID, seq: seq),
                                          restageAll: request.restageAll,
                                          acceptRemovals: request.acceptRemovals,
+                                         storeBody: storeBody,
                                          isCancelled: { CrawlState.shared.isCancelled },
                                          progress: { rows, staged in progress("running", rows, staged) })
             },

@@ -122,6 +122,60 @@ enum MailDiskFixture {
         return url
     }
 
+    // ── Gmail: label mailboxes ──
+
+    static let uuidG = "CCCCCCCC-0000-4000-8000-00000000000C"
+    static let gmailAllMail = "imap://\(uuidG)/%5BGmail%5D/All%20Mail"
+
+    /// Mail's `labels` table, as Apple's Envelope Index has it: a message of
+    /// a label mailbox (Gmail's INBOX and user labels) stays in the source
+    /// mailbox (All Mail) and its membership of the label is a row here. The
+    /// index on mailbox_id is an assumption, like the fixture's others.
+    static let labelsSchema = """
+        CREATE TABLE labels (message_id INTEGER NOT NULL, mailbox_id INTEGER NOT NULL,
+            PRIMARY KEY (message_id, mailbox_id)) WITHOUT ROWID;
+        CREATE INDEX labels_mailbox_id_index ON labels(mailbox_id);
+        """
+
+    /// Adds a Gmail account (`uuidG`, "Gmail" in `gmailAccounts`) to the small
+    /// fixture: All Mail (20) holds its messages, INBOX (21), Work (22) and a
+    /// nested label also called INBOX (24, `Lists/INBOX`) are label
+    /// mailboxes whose `source` is All Mail, and Sent Mail (23) is empty.
+    /// - 30: All Mail, t+600, unread, labelled INBOX
+    /// - 31: All Mail, t+610, labelled INBOX, Work and Lists/INBOX
+    /// - 32: All Mail, t+620, labelled Work
+    /// - 33: All Mail, t+630, no label (archived)
+    /// - 34: All Mail, t+640, deleted, labelled INBOX
+    /// - 35: physically in INBOX, t+605
+    static func addGmail(_ home: URL) {
+        let db = openRW(dbURL(home))
+        defer { sqlite3_close_v2(db) }
+        let t = t0
+        exec(db, labelsSchema)
+        exec(db, """
+            INSERT INTO mailboxes (ROWID, url, unread_count, source) VALUES
+                (20, '\(gmailAllMail)', 1, NULL),
+                (21, 'imap://\(uuidG)/INBOX', 1, 20),
+                (22, 'imap://\(uuidG)/Work', 0, 20),
+                (23, 'imap://\(uuidG)/%5BGmail%5D/Sent%20Mail', 0, NULL),
+                (24, 'imap://\(uuidG)/Lists/INBOX', 0, 20);
+            INSERT INTO messages (ROWID, subject, subject_prefix, sender, date_sent, date_received, mailbox, read, flagged, deleted) VALUES
+                (30, 1, NULL, 1, \(t + 600), \(t + 601), 20, 0, 0, 0),
+                (31, 6, NULL, 4, \(t + 610), \(t + 611), 20, 1, 1, 0),
+                (32, 8, NULL, 3, \(t + 620), \(t + 621), 20, 1, 0, 0),
+                (33, 9, NULL, 3, \(t + 630), \(t + 631), 20, 1, 0, 0),
+                (34, 4, NULL, 1, \(t + 640), \(t + 641), 20, 0, 0, 1),
+                (35, 5, NULL, 5, \(t + 605), \(t + 606), 21, 1, 0, 0);
+            INSERT INTO labels (message_id, mailbox_id) VALUES
+                (30, 21), (31, 21), (31, 22), (31, 24), (32, 22), (34, 21);
+            INSERT INTO recipients (message, address, type, position) VALUES (30, 2, 0, 0);
+            """)
+    }
+
+    /// The accounts of `makeAccounts` plus the Gmail one.
+    static let gmailAccounts = [(uuidA, "Work", "work@example.com"), (uuidB, "Personal", "me@example.org"),
+                                (uuidG, "Gmail", "me@gmail.example")]
+
     /// An empty database of the real layout (no rows), for fixtures that
     /// fill their own.
     @discardableResult

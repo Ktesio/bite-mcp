@@ -257,6 +257,26 @@ pub fn ingest_staged(
     staging: &Path,
     purge_scopes: &[PurgeScope],
 ) -> Result<(usize, usize, usize, usize, usize, usize), store::IndexError> {
+    ingest_staged_with(index, staging, purge_scopes, IngestOptions::default())
+}
+
+/// What an ingest changes in the records it writes, beside the purge scopes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestOptions {
+    /// Write every Mail record (`app` "mail") without its `content`: the
+    /// one guarantee behind `bite index rebuild --no-body`, whatever wrote
+    /// the batch (a crawl already running when bodies were turned off, a
+    /// batch staged before, an older worker).
+    pub mail_without_content: bool,
+}
+
+/// [`ingest_staged`] with [`IngestOptions`].
+pub fn ingest_staged_with(
+    index: &EntityIndex,
+    staging: &Path,
+    purge_scopes: &[PurgeScope],
+    options: IngestOptions,
+) -> Result<(usize, usize, usize, usize, usize, usize), store::IndexError> {
     let mut files: Vec<_> = std::fs::read_dir(staging)
         .map(|it| {
             it.filter_map(|e| e.ok())
@@ -354,6 +374,9 @@ pub fn ingest_staged(
             if survivors.contains(&pos) {
                 if r.account.is_none() {
                     r.account = Some(String::new());
+                }
+                if options.mail_without_content && r.app == "mail" {
+                    r.content = None;
                 }
                 if removed {
                     // A removal deletes whatever the scope: it cannot bring
@@ -1021,6 +1044,55 @@ mod tests {
         .into_iter()
         .map(|h| h.id)
         .collect()
+    }
+
+    /// tsk-p16wt0: with `mail_without_content` (the `mail-no-body` marker) a
+    /// staged Mail record is written without its body, whatever staged it;
+    /// another app's content is left, and without the option a body goes in.
+    #[test]
+    fn mail_bodies_are_dropped_at_ingest_when_asked() {
+        let staging = temp_staging("nobody");
+        let idx = EntityIndex::open(&staging.join("index.lance")).unwrap();
+        let mut event = mail_record("e1", Some("Work"), "standup");
+        event.app = "calendar".into();
+        event.content = Some("an agenda with quillwort".into());
+        write_batch(
+            &staging,
+            "crawl-1-0.jsonl",
+            &[body_record("1", "first", "a zephyrquill inside"), event],
+        );
+        let options = IngestOptions {
+            mail_without_content: true,
+        };
+        let (batches, rows, ..) = ingest_staged_with(&idx, &staging, &[], options).unwrap();
+        assert_eq!((batches, rows), (1, 2));
+        assert!(
+            text_hits(&idx, "zephyrquill").is_empty(),
+            "the Mail body never entered the store"
+        );
+        assert_eq!(
+            text_hits(&idx, "first"),
+            vec!["1".to_string()],
+            "its title did"
+        );
+        assert_eq!(text_hits(&idx, "quillwort"), vec!["e1".to_string()]);
+
+        // the same record without the option: the body is stored
+        write_batch(
+            &staging,
+            "crawl-2-0.jsonl",
+            &[body_record("1", "first", "a zephyrquill inside")],
+        );
+        ingest_staged(&idx, &staging, &[]).unwrap();
+        assert_eq!(text_hits(&idx, "zephyrquill"), vec!["1".to_string()]);
+        // and a later ingest with it replaces the row without its body
+        write_batch(
+            &staging,
+            "crawl-3-0.jsonl",
+            &[body_record("1", "first", "a zephyrquill inside")],
+        );
+        ingest_staged_with(&idx, &staging, &[], options).unwrap();
+        assert!(text_hits(&idx, "zephyrquill").is_empty());
     }
 
     // int-20h904#ac4

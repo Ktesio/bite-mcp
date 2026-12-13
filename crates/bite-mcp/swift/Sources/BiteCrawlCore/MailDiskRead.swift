@@ -16,6 +16,12 @@
 // ZACCOUNT, ZIDENTIFIER = that UUID), opened the same read-only way. When it
 // cannot be read, or holds no row for a UUID that is needed, the reader
 // fails with `accountNamesUnavailable` and invents nothing.
+//
+// Gmail's label mailboxes (INBOX and user labels) keep their messages in
+// the source mailbox (All Mail); membership is a row of the optional
+// `labels` table (`hasLabels`). A search of a named mailbox includes the
+// messages labelled into it, each once and reported under that mailbox; a
+// search of every mailbox lists each message once, under its own.
 import Foundation
 import SQLite3
 
@@ -147,6 +153,22 @@ public struct MailDiskMessage: Equatable {
     public let flagged: Bool
     /// To-recipient addresses; empty when none.
     public let to: [String]
+    /// The name of the account the mailbox belongs to (the Accounts
+    /// database's); "" when it is not known.
+    public let account: String
+
+    public init(id: String, mailbox: String, subject: String, from: String, date: Date?, read: Bool,
+                flagged: Bool, to: [String], account: String = "") {
+        self.id = id
+        self.mailbox = mailbox
+        self.subject = subject
+        self.from = from
+        self.date = date
+        self.read = read
+        self.flagged = flagged
+        self.to = to
+        self.account = account
+    }
 }
 
 public struct MailDiskSearchQuery {
@@ -186,8 +208,19 @@ public struct MailDiskSearchQuery {
 public struct MailDiskSearchResult: Equatable {
     /// Newest first.
     public let messages: [MailDiskMessage]
-    /// Every message that matches (not just the page); nil when `skipCount`.
+    /// Every message that matches (not just the page); nil when `skipCount`,
+    /// or when the count ran out of the time budget after the page was read
+    /// (`countStopped`).
     public let count: Int?
+    /// The page was read but its count was given up at the deadline: more
+    /// may match than the page holds.
+    public let countStopped: Bool
+
+    public init(messages: [MailDiskMessage], count: Int?, countStopped: Bool = false) {
+        self.messages = messages
+        self.count = count
+        self.countStopped = countStopped
+    }
 }
 
 public struct MailDiskReader {
@@ -245,6 +278,30 @@ public struct MailDiskReader {
     public func search(_ query: MailDiskSearchQuery) throws -> MailDiskSearchResult {
         try withEnvelope { db, budget in
             try runSearch(db, budget, query)
+        }
+    }
+
+    /// The label mailboxes (Gmail's INBOX and user labels) the message with
+    /// this row id is labelled into, by their name and account id, in
+    /// mailbox ROWID order; empty when the database has no `labels` table
+    /// or the message no label (see `hasLabels`).
+    public func labelMailboxes(rowid: Int64) throws -> [(name: String, accountID: String)] {
+        try withEnvelope { db, _ in
+            guard try Self.hasLabels(db) else { return [] }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT b.url FROM labels l JOIN mailboxes b ON b.ROWID = l.mailbox_id "
+                + "WHERE l.message_id = ? ORDER BY b.ROWID"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.queryError }
+            try bind(stmt, [.int(rowid)])
+            var out: [(name: String, accountID: String)] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw MailDiskReadError.queryError }
+                if let url = text(stmt, 0), let parts = Self.split(url: url) { out.append((parts.name, parts.account)) }
+            }
+            return out
         }
     }
 
@@ -423,11 +480,26 @@ public struct MailDiskReader {
         var binds: [Bind]
     }
 
-    func build(_ q: MailDiskSearchQuery, mailboxIds: [Int64], withJoins: Bool) -> Built {
+    /// With `labelled`, the messages labelled into `mailboxIds` (the
+    /// `labels` table, see `hasLabels`) that are not physically in one of
+    /// `physical` (default `mailboxIds`): `labels l` leads, its mailbox_id
+    /// bounds the read, and each message joins by its row id. A message is
+    /// then counted once beside the physical rows of the same mailboxes.
+    func build(_ q: MailDiskSearchQuery, mailboxIds: [Int64], withJoins: Bool, labelled: Bool = false,
+               physical: [Int64]? = nil) -> Built {
         var clauses = ["m.deleted = 0"]
         var binds: [Bind] = []
-        clauses.append("m.mailbox IN (" + Array(repeating: "?", count: mailboxIds.count).joined(separator: ",") + ")")
-        binds += mailboxIds.map { .int($0) }
+        func list(_ n: Int) -> String { "(" + Array(repeating: "?", count: n).joined(separator: ",") + ")" }
+        if labelled {
+            let excluded = physical ?? mailboxIds
+            clauses.append("l.mailbox_id IN " + list(mailboxIds.count))
+            binds += mailboxIds.map { .int($0) }
+            clauses.append("m.mailbox NOT IN " + list(excluded.count))
+            binds += excluded.map { .int($0) }
+        } else {
+            clauses.append("m.mailbox IN " + list(mailboxIds.count))
+            binds += mailboxIds.map { .int($0) }
+        }
         if let unread = q.unread { clauses.append("m.read = ?"); binds.append(.int(unread ? 0 : 1)) }
         if let flagged = q.flagged { clauses.append("m.flagged = ?"); binds.append(.int(flagged ? 1 : 0)) }
         if let since = q.since {
@@ -458,7 +530,8 @@ public struct MailDiskReader {
                 """)
             binds.append(.text(Self.likePattern(to)))
         }
-        var from = "messages m"
+        // CROSS JOIN keeps `labels` the outer loop (SQLite never reorders it)
+        var from = labelled ? "labels l CROSS JOIN messages m ON m.ROWID = l.message_id" : "messages m"
         if needsSubject { from += " LEFT JOIN subjects s ON s.ROWID = m.subject" }
         if needsSender { from += " LEFT JOIN addresses a ON a.ROWID = m.sender" }
         return Built(from: from, whereSQL: clauses.joined(separator: " AND "), binds: binds)
@@ -499,79 +572,187 @@ public struct MailDiskReader {
             + "ORDER BY m.date_sent DESC, m.ROWID DESC LIMIT ? OFFSET ?"
     }
 
-    /// The one mailbox a query names, as Apple Events' `findMailbox` picks
-    /// it: the first match in account order (mailbox ROWID order stands for
-    /// account order). With no `mailbox` the default is a top-level INBOX; a
-    /// named mailbox matches by its last decoded path component, a top-level
-    /// one before a nested one. A named `account` scopes the match to that
-    /// account. Never a union of accounts. An empty list when none matches.
+    /// The mailboxes a query covers (asm-pc2kwm), in ROWID order. With no
+    /// `mailbox`, every mailbox of every account; a named mailbox is every
+    /// mailbox of that name (its last decoded path component, without case,
+    /// at any depth) in every account. A named `account` keeps that
+    /// account's only. A mailbox whose account the Accounts database does not
+    /// name (an orphan) is left out, so it never turns a search into a
+    /// failure; only when `account` is given and nothing else matched is the
+    /// answer `accountNamesUnavailable`, since the account asked for may be
+    /// that one. When mailboxes exist and no account at all resolves, the
+    /// names are unavailable too (nothing is invented, as in the crawl). An
+    /// empty list when none matches. The Apple Events path still searches
+    /// one mailbox.
     func targetMailboxes(_ db: OpaquePointer, _ budget: MailDiskBudget, _ q: MailDiskSearchQuery) throws -> [Int64] {
+        try targets(db, budget, q).ids
+    }
+
+    /// `targetMailboxes` and the account name of every mailbox that resolves.
+    func targets(_ db: OpaquePointer, _ budget: MailDiskBudget, _ q: MailDiskSearchQuery) throws
+        -> (ids: [Int64], accountByBox: [Int64: String]) {
         let boxes = try mailboxRows(db)
-        let wanted = q.mailbox ?? "INBOX"
-        var candidates = boxes.filter { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
-        if q.mailbox == nil { candidates = candidates.filter { $0.depth == 1 } }
-        candidates = candidates.filter { $0.depth == 1 } + candidates.filter { $0.depth != 1 }
-        guard let account = q.account else { return candidates.first.map { [$0.rowid] } ?? [] }
-        let names = try accountNames(Set(candidates.map { $0.account }), budget: budget)
-        if let hit = candidates.first(where: {
-            names[$0.account]?.name.caseInsensitiveCompare(account) == .orderedSame
-        }) { return [hit.rowid] }
+        guard !boxes.isEmpty else { return ([], [:]) }
+        let names = try accountNames(Set(boxes.map { $0.account }), budget: budget)
+        if names.isEmpty { throw MailDiskReadError.accountNamesUnavailable }
+        var accountByBox: [Int64: String] = [:]
+        for box in boxes { if let name = names[box.account]?.name { accountByBox[box.rowid] = name } }
+        var candidates = boxes
+        if let wanted = q.mailbox {
+            candidates = candidates.filter { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
+        }
+        let resolved = candidates.filter { names[$0.account] != nil }
+        guard let account = q.account else { return (resolved.map(\.rowid), accountByBox) }
+        let hits = resolved.filter { names[$0.account]?.name.caseInsensitiveCompare(account) == .orderedSame }
         // the account asked for may be one that does not resolve
-        if candidates.contains(where: { names[$0.account] == nil }) { throw MailDiskReadError.accountNamesUnavailable }
-        return []
+        if hits.isEmpty && resolved.count < candidates.count { throw MailDiskReadError.accountNamesUnavailable }
+        return (hits.map(\.rowid), accountByBox)
+    }
+
+    /// Whether the database has Mail's `labels` table (`message_id`,
+    /// `mailbox_id`): a message of a label mailbox (Gmail's INBOX and user
+    /// labels) stays in its source mailbox (All Mail), and its membership of
+    /// the label is a row there (labels.message_id = messages.ROWID,
+    /// labels.mailbox_id = mailboxes.ROWID). Optional and asked at run time,
+    /// never a required column of a layout: without it no message is
+    /// labelled. One statement; nothing is read but names.
+    static func hasLabels(_ db: OpaquePointer) throws -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "SELECT COUNT(*) FROM pragma_table_info('labels') WHERE name IN ('message_id', 'mailbox_id')"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else { throw MailDiskReadError.queryError }
+        return sqlite3_column_int64(stmt, 0) == 2
+    }
+
+    /// One statement of a page: what it selects and the mailbox its rows
+    /// are reported under (nil: each row's own).
+    struct PageSource {
+        let built: Built
+        let reportAs: Int64?
+    }
+
+    /// The statements a page is read from. Each target mailbox's own rows,
+    /// through its (mailbox, date_sent) index range; and, for a named
+    /// mailbox only, the rows labelled into it (`hasLabels`) that are not
+    /// physically in a target, reported under the label mailbox asked for.
+    /// A search with no `mailbox` stays one row per message under its
+    /// physical mailbox: All Mail holds every Gmail message already.
+    func pageSources(_ q: MailDiskSearchQuery, ids: [Int64], labels: Bool) -> [PageSource] {
+        var sources = ids.map { PageSource(built: build(q, mailboxIds: [$0], withJoins: true), reportAs: nil) }
+        if labels {
+            sources += ids.map {
+                PageSource(built: build(q, mailboxIds: [$0], withJoins: true, labelled: true, physical: ids), reportAs: $0)
+            }
+        }
+        return sources
     }
 
     func runSearch(_ db: OpaquePointer, _ budget: MailDiskBudget, _ q: MailDiskSearchQuery) throws -> MailDiskSearchResult {
         let boxes = try mailboxRows(db)
-        let ids = try targetMailboxes(db, budget, q)
+        let (ids, accountByBox) = try targets(db, budget, q)
         let nameById = Dictionary(boxes.map { ($0.rowid, $0.name) }, uniquingKeysWith: { a, _ in a })
         guard !ids.isEmpty else { return MailDiskSearchResult(messages: [], count: q.skipCount ? nil : 0) }
         let limit = max(0, min(q.limit, Self.maxLimit))
         let skip = max(0, q.skip)
+        let labels = q.mailbox != nil ? try Self.hasLabels(db) : false
+        let sources = pageSources(q, ids: ids, labels: labels)
 
-        let page = build(q, mailboxIds: ids, withJoins: true)
         var rows: [MailDiskMessage] = []
         if limit > 0 {
-            var stmt: OpaquePointer?
-            defer { sqlite3_finalize(stmt) }
-            guard sqlite3_prepare_v2(db, pageSQL(page), -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.queryError }
-            try bind(stmt, page.binds + [.int(Int64(limit)), .int(Int64(skip))])
-            while true {
-                let rc = sqlite3_step(stmt)
-                if rc == SQLITE_DONE { break }
-                guard rc == SQLITE_ROW else { throw MailDiskReadError.queryError }
-                let address = text(stmt, 3) ?? ""
-                let comment = text(stmt, 4) ?? ""
-                rows.append(MailDiskMessage(
-                    id: String(sqlite3_column_int64(stmt, 0)),
-                    mailbox: nameById[sqlite3_column_int64(stmt, 1)] ?? "",
-                    subject: String((text(stmt, 2) ?? "").prefix(Self.maxText)),
-                    from: String((comment.isEmpty ? address : "\(comment) <\(address)>").prefix(Self.maxText)),
-                    date: sqlite3_column_int64(stmt, 5) > 0
-                        ? Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 5))) : nil,
-                    read: sqlite3_column_int64(stmt, 6) != 0,
-                    flagged: sqlite3_column_int64(stmt, 7) != 0,
-                    to: []))
+            if sources.count == 1 {
+                rows = try pageRows(db, sources[0], limit: limit, skip: skip, names: nameById,
+                                    accounts: accountByBox).map(\.message)
+            } else {
+                // Several statements: each one's newest `skip + limit`, merged here,
+                // each message once (a message labelled into two of the mailboxes
+                // comes back from both). One statement over all of them would sort
+                // every message of every mailbox to find the page (asm-pc2kwm); this
+                // reads at most `skip + limit` rows of each.
+                var merged: [PageRow] = []
+                for source in sources {
+                    merged += try pageRows(db, source, limit: skip + limit, skip: 0, names: nameById,
+                                           accounts: accountByBox)
+                }
+                merged.sort { ($0.dateSent, $0.rowid) > ($1.dateSent, $1.rowid) }
+                var seen = Set<Int64>()
+                rows = merged.filter { seen.insert($0.rowid).inserted }.dropFirst(skip).prefix(limit).map(\.message)
             }
         }
         let recipients = try toRecipients(db, rows.compactMap { Int64($0.id) })
         let messages = rows.map { m in
             MailDiskMessage(id: m.id, mailbox: m.mailbox, subject: m.subject, from: m.from, date: m.date,
-                            read: m.read, flagged: m.flagged, to: recipients[Int64(m.id) ?? 0] ?? [])
+                            read: m.read, flagged: m.flagged, to: recipients[Int64(m.id) ?? 0] ?? [],
+                            account: m.account)
         }
 
-        var count: Int?
-        if !q.skipCount {
-            let counted = build(q, mailboxIds: ids, withJoins: false)
+        guard !q.skipCount else { return MailDiskSearchResult(messages: messages, count: nil) }
+        // The physical rows, and the labelled rows not physically in a target:
+        // no message is in both, and COUNT(DISTINCT) counts one labelled into
+        // two of them once.
+        var counts = [("COUNT(*)", build(q, mailboxIds: ids, withJoins: false))]
+        if labels { counts.append(("COUNT(DISTINCT m.ROWID)", build(q, mailboxIds: ids, withJoins: false, labelled: true))) }
+        var total = 0
+        for (what, counted) in counts {
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
-            let sql = "SELECT COUNT(*) FROM \(counted.from) WHERE \(counted.whereSQL)"
+            let sql = "SELECT \(what) FROM \(counted.from) WHERE \(counted.whereSQL)"
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.queryError }
             try bind(stmt, counted.binds)
-            guard sqlite3_step(stmt) == SQLITE_ROW else { throw MailDiskReadError.queryError }
-            count = Int(sqlite3_column_int64(stmt, 0))
+            guard sqlite3_step(stmt) == SQLITE_ROW else {
+                // the page is read: a count given up at the deadline leaves the
+                // total unknown, not the search failed
+                if budget.expired { return MailDiskSearchResult(messages: messages, count: nil, countStopped: true) }
+                throw MailDiskReadError.queryError
+            }
+            total += Int(sqlite3_column_int64(stmt, 0))
         }
-        return MailDiskSearchResult(messages: messages, count: count)
+        return MailDiskSearchResult(messages: messages, count: total)
+    }
+
+    /// One row of a page with the keys it is ordered by: `date_sent` (NULL
+    /// below every number, as SQLite orders it) and the row id.
+    struct PageRow {
+        let message: MailDiskMessage
+        let dateSent: Int64
+        let rowid: Int64
+    }
+
+    /// The page `source` selects, newest first, without recipients; each
+    /// row under its own mailbox, or the one `source` reports it as, with
+    /// that mailbox's account name.
+    func pageRows(_ db: OpaquePointer, _ source: PageSource, limit: Int, skip: Int,
+                  names nameById: [Int64: String], accounts accountByBox: [Int64: String]) throws -> [PageRow] {
+        let built = source.built
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, pageSQL(built), -1, &stmt, nil) == SQLITE_OK else { throw MailDiskReadError.queryError }
+        try bind(stmt, built.binds + [.int(Int64(limit)), .int(Int64(skip))])
+        var rows: [PageRow] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw MailDiskReadError.queryError }
+            let address = text(stmt, 3) ?? ""
+            let comment = text(stmt, 4) ?? ""
+            let rowid = sqlite3_column_int64(stmt, 0)
+            let sent = sqlite3_column_int64(stmt, 5)
+            let box = source.reportAs ?? sqlite3_column_int64(stmt, 1)
+            rows.append(PageRow(
+                message: MailDiskMessage(
+                    id: String(rowid),
+                    mailbox: nameById[box] ?? "",
+                    subject: String((text(stmt, 2) ?? "").prefix(Self.maxText)),
+                    from: String((comment.isEmpty ? address : "\(comment) <\(address)>").prefix(Self.maxText)),
+                    date: sent > 0 ? Date(timeIntervalSince1970: TimeInterval(sent)) : nil,
+                    read: sqlite3_column_int64(stmt, 6) != 0,
+                    flagged: sqlite3_column_int64(stmt, 7) != 0,
+                    to: [],
+                    account: accountByBox[box] ?? ""),
+                dateSent: sqlite3_column_type(stmt, 5) == SQLITE_NULL ? Int64.min : sent,
+                rowid: rowid))
+        }
+        return rows
     }
 
     /// The To addresses of the given messages, in the order Mail holds them.

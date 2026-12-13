@@ -2852,3 +2852,157 @@ fn mail_disk_fallback_to_apple_events_is_shown_and_the_disk_pass_resumes() {
     assert!(status.get("rebuilt").is_none(), "no rebuild: {status}");
     assert_eq!(home.calls(), 3, "three passes, one per tick");
 }
+
+/// A Mail record as a crawl stages it, body included.
+fn mail_record(id: &str, title: &str, body: &str, at_ms: u64) -> Value {
+    json!({
+        "app": "mail", "id": id, "account": "main", "container": "INBOX",
+        "title": title, "content": body, "participants": "a@example.com",
+        "start_ms": at_ms, "updated_ms": at_ms, "read": false, "flagged": false,
+    })
+}
+
+impl Home {
+    /// `bite index rebuild <args>`, the stand-in worker in `behaviour`.
+    fn rebuild(&self, args: &[&str], behaviour: &str) -> Value {
+        let out = self
+            .bite()
+            .env("BITE_FAKE_CRAWL", behaviour)
+            .env("BITE_FAKE_CRAWL_DIR", self.data())
+            .args(["index", "rebuild"])
+            .args(args)
+            .arg("--json")
+            .output()
+            .expect("run bite index rebuild");
+        json_of(&out, "bite index rebuild")
+    }
+
+    fn no_body_marker(&self) -> bool {
+        self.data().join("mail-no-body").exists()
+    }
+}
+
+/// tsk-p16wt0: while `bite index rebuild --no-body` is remembered (the
+/// `mail-no-body` marker), a staged batch's Mail records are ingested
+/// without their body, whatever staged them; the title is kept, and other
+/// apps' text is not touched.
+#[test]
+fn a_remembered_no_body_keeps_staged_mail_bodies_out_of_the_store() {
+    let home = Home::new();
+    let at = now_ms() - 3_600_000;
+    home.seed_mirrors(&[]);
+    std::fs::write(home.data().join("mail-no-body"), b"{\"at_ms\":1}").expect("marker");
+    home.stage(
+        "crawl-1733700000",
+        0,
+        &[
+            mail_record(
+                "101",
+                "Larkspur agenda",
+                "The zephyrquill sits in this body only.",
+                at,
+            ),
+            note_record(
+                "x-coredata://N/ICNote/p1",
+                "Recipes",
+                "Pelican stew",
+                "Simmer the quillwort stew for two hours.",
+                at,
+            ),
+        ],
+    );
+    let status = home.status();
+    assert_eq!(status["pending_batches"], 0, "ingested: {status}");
+    assert_eq!(status["mail_bodies"], "off", "{status}");
+    assert_eq!(per_app_rows(&status, "mail"), 1, "{status}");
+    assert!(
+        hit_ids(&home.search("zephyrquill", None)).is_empty(),
+        "the Mail body never entered the store"
+    );
+    let titled = home.search("larkspur", Some("mail"));
+    assert_eq!(
+        hit_ids(&titled),
+        [("mail".to_string(), "101".to_string())],
+        "{titled}"
+    );
+    assert!(titled["hits"][0].get("snippet").is_none(), "{titled}");
+    assert_eq!(
+        hit_ids(&home.search("quillwort", Some("notes"))),
+        [("notes".to_string(), "x-coredata://N/ICNote/p1".to_string())]
+    );
+}
+
+/// tsk-p16wt0: `--no-body` is remembered and stops a crawl that is reading
+/// bodies, so its own pass starts; a stand-in that stages bodies anyway gets
+/// none stored. A rebuild with no flag keeps the choice; only `--with-body`
+/// forgets it.
+#[test]
+fn no_body_is_remembered_until_with_body_and_stops_a_running_crawl() {
+    let home = Home::new();
+    home.seed_mirrors(&[]);
+    let first = home.rebuild(&[], "live");
+    assert_eq!(first["started"], true, "{first}");
+    let pid = home.crawl_pid().expect("the long crawl's pidfile");
+    assert!(pid_alive(pid));
+
+    let off = home.rebuild(&["--no-body"], "disk-done");
+    assert_eq!(off["stopped_crawl"]["pid"], pid, "{off}");
+    assert_eq!(off["stopped_crawl"]["stopped"], true, "{off}");
+    assert_eq!(off["started"], true, "{off}");
+    assert!(!pid_alive(pid), "the crawl reading bodies was stopped");
+    assert!(home.no_body_marker());
+    let second = home.crawl_pid().expect("the new pass's pidfile");
+    home.wait_for("the no-body pass to end", 20, |_| !pid_alive(second));
+    assert!(
+        home.worker_args()
+            .last()
+            .is_some_and(|args| args.contains("--no-body")),
+        "{:?}",
+        home.worker_args()
+    );
+    let status = home.status();
+    assert_eq!(status["mail_bodies"], "off", "{status}");
+    assert!(per_app_rows(&status, "mail") >= 3, "{status}");
+    assert!(
+        hit_ids(&home.search("zephyrquill", None)).is_empty(),
+        "staged with a body, stored without"
+    );
+
+    // a rebuild that does not say keeps the choice
+    let again = home.rebuild(&[], "disk-done");
+    assert_eq!(again["started"], true, "{again}");
+    assert!(again.get("stopped_crawl").is_none(), "{again}");
+    assert!(home.no_body_marker(), "kept by a rebuild with no flag");
+    if let Some(pid) = home.crawl_pid() {
+        home.wait_for("that pass to end", 20, |_| !pid_alive(pid));
+    }
+
+    // only --with-body forgets it
+    home.rebuild(&["--with-body"], "disk-done");
+    assert!(!home.no_body_marker(), "forgotten by --with-body");
+    home.end_the_crawl();
+    assert!(home.status().get("mail_bodies").is_none());
+}
+
+/// tsk-p16wt0: `bite index wipe` stops a live crawl and waits for it before
+/// removing the files, so nothing writes the crawl state back.
+#[test]
+fn a_wipe_stops_a_live_crawl_before_it_removes_the_files() {
+    let home = Home::new();
+    home.seed_mirrors(&[]);
+    home.rebuild(&[], "live");
+    let pid = home.crawl_pid().expect("the long crawl's pidfile");
+    assert!(pid_alive(pid));
+    let out = home
+        .bite()
+        .args(["index", "wipe", "--yes", "--json"])
+        .output()
+        .expect("run bite index wipe");
+    let wiped = json_of(&out, "bite index wipe");
+    assert_eq!(wiped["wiped"], true, "{wiped}");
+    assert!(wiped.get("crawl_still_running").is_none(), "{wiped}");
+    assert!(!pid_alive(pid), "the crawl was stopped");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!home.data().join("crawl-state.json").exists());
+    assert!(!home.data().join("crawl.pid").exists());
+}

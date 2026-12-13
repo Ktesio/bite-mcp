@@ -20,6 +20,13 @@
 //     headers prove it is the row's message, `MailEmlxLocate.fetch`; the
 //     record's key stays the row id). A row whose body was
 //     missing is re-read on later passes, at most `maxBodyRetries` times.
+//     With bodies off (`storeBody: false`, `--no-body`) no file is read: a
+//     row is staged title-only and marked as having used every retry, so
+//     no later pass with bodies reads it again on its own unless the row
+//     changes (a `--full` with bodies, which re-stages every row, brings
+//     them all back); a changed row is staged title-only, its indexed body
+//     dropped, where with bodies on a changed row whose file is missing is
+//     held so its indexed body is not wiped.
 //  3. Removals, in batches of their own after every record batch: a row in
 //     the snapshot that the sweep did not see live is a removal record,
 //     unless its date left the horizon (then it is dropped without one). A
@@ -276,6 +283,8 @@ public enum MailDiskCrawl {
     /// of stopping as `suspicious_removal`, as the pass does by itself after
     /// `suspiciousAcceptAfter` such stops in a row (counted in the sidecar
     /// beside the snapshot, reset by a pass that writes its snapshot).
+    /// `storeBody` false (`--no-body`) reads no message file and queues no
+    /// body retry (see the file's header).
     public static func run(source: MailDiskReadSource = MailDiskReadSource(),
                            probe: (() -> MailDiskState)? = nil,
                            body: MailDiskCrawlBody? = nil,
@@ -288,6 +297,7 @@ public enum MailDiskCrawl {
                            snapshotLimit: Int = MailDiskCrawl.maxSnapshotRows,
                            restageAll: Bool = false,
                            acceptRemovals: Bool = false,
+                           storeBody: Bool = true,
                            isCancelled: () -> Bool = { false },
                            progress: (Int, Int) -> Void = { _, _ in }) -> MailDiskCrawlResult {
         let previous = MailDiskSnapshot.load(snapshotURL)
@@ -356,7 +366,8 @@ public enum MailDiskCrawl {
                 read = try reader.withEnvelope { db, budget in
                     try readPage(db, budget, reader: reader, after: cursor, limit: page, horizonSec: horizonSec,
                                  names: names, boxes: boxes, asked: asked, unresolvable: unresolvableBoxes,
-                                 old: old, budgetLeft: max(0, rowBudget - staged), restageAll: restageAll)
+                                 old: old, budgetLeft: max(0, rowBudget - staged), restageAll: restageAll,
+                                 storeBody: storeBody)
                 }
             } catch let error as MailDiskReadError {
                 return stop(MailDiskCrawlStop(error))
@@ -380,7 +391,10 @@ public enum MailDiskCrawl {
                 }
                 let current = MailDiskSnapshot.Row(mailbox: row.mailbox, dateSec: row.dateSec, account: box.account,
                                                    read: row.read, flagged: row.flagged, bodyTries: 0)
-                guard let why = needs(current, was, restageAll: restageAll) else { next[row.rowid] = was; continue }
+                guard let why = needs(current, was, restageAll: restageAll, storeBody: storeBody) else {
+                    next[row.rowid] = was
+                    continue
+                }
                 guard let full = read.full[row.rowid] else {
                     // over the budget: left for a later pass, as the snapshot knew it
                     result.deferred += 1
@@ -393,19 +407,23 @@ public enum MailDiskCrawl {
                 let content: String?
                 let identity = MailEmlxIdentity(rowid: row.rowid, remoteID: row.remoteID, dateSent: row.dateSec,
                                                 sender: full.address, messageID: full.messageID, subject: full.title)
-                switch readBody(row.rowid, identity, box.url) {
+                switch storeBody ? readBody(row.rowid, identity, box.url) : .failure(.missing) {
                 case .success(let text): content = text
                 case .failure:
                     content = nil
-                    result.bodiesMissing += 1
-                    if let was, was.bodyTries == 0 {
+                    if storeBody { result.bodiesMissing += 1 }
+                    if storeBody, let was, was.bodyTries == 0 {
                         // the index holds this row's body and the upsert would
-                        // replace it with nothing: hold the change for the next pass
+                        // replace it with nothing: hold the change for the next pass.
+                        // With bodies off it is staged title-only instead: the
+                        // body is meant to go, and ingest drops it anyway.
                         next[row.rowid] = was
                         result.held += 1
                         continue
                     }
-                    entry.bodyTries = min((was?.bodyTries ?? 0) + 1, maxBodyRetries)
+                    // bodies off: every retry spent, so a later pass does not
+                    // read the body back by itself (asm-zzzgf9)
+                    entry.bodyTries = storeBody ? min((was?.bodyTries ?? 0) + 1, maxBodyRetries) : maxBodyRetries
                 }
                 next[row.rowid] = entry
                 // only the body was wanted and it is still not there: nothing new to stage
@@ -503,13 +521,15 @@ public enum MailDiskCrawl {
     enum Need { case unknown, changed, bodyRetry }
 
     /// Why a live row is staged, or nil when the snapshot already has it as it is.
-    /// `restageAll` makes every known row changed.
-    static func needs(_ now: MailDiskSnapshot.Row, _ was: MailDiskSnapshot.Row?, restageAll: Bool = false) -> Need? {
+    /// `restageAll` makes every known row changed; with bodies off
+    /// (`storeBody` false) a missing body is never a reason.
+    static func needs(_ now: MailDiskSnapshot.Row, _ was: MailDiskSnapshot.Row?, restageAll: Bool = false,
+                      storeBody: Bool = true) -> Need? {
         guard let was else { return .unknown }
         if restageAll { return .changed }
         if was.mailbox != now.mailbox || was.account != now.account || was.read != now.read
             || was.flagged != now.flagged { return .changed }
-        if was.bodyTries > 0 && was.bodyTries < maxBodyRetries { return .bodyRetry }
+        if storeBody && was.bodyTries > 0 && was.bodyTries < maxBodyRetries { return .bodyRetry }
         return nil
     }
 
@@ -532,7 +552,7 @@ public enum MailDiskCrawl {
                          limit: Int, horizonSec: Int64, names: [String: String], boxes: [Int64: Box],
                          asked: Set<String>, unresolvable: Set<Int64>,
                          old: [Int64: MailDiskSnapshot.Row], budgetLeft: Int,
-                         restageAll: Bool = false) throws -> PageRead {
+                         restageAll: Bool = false, storeBody: Bool = true) throws -> PageRead {
         let sweep = try sweepRows(db, after: after, limit: limit, horizonSec: horizonSec)
         var names = names
         var boxes = boxes
@@ -556,7 +576,7 @@ public enum MailDiskCrawl {
             guard let box = boxes[row.mailbox] else { continue }
             let now = MailDiskSnapshot.Row(mailbox: row.mailbox, dateSec: row.dateSec, account: box.account,
                                            read: row.read, flagged: row.flagged, bodyTries: 0)
-            if needs(now, old[row.rowid], restageAll: restageAll) != nil { wanted.append(row.rowid) }
+            if needs(now, old[row.rowid], restageAll: restageAll, storeBody: storeBody) != nil { wanted.append(row.rowid) }
         }
         let full = try fullRows(db, wanted, storedID: wanted.isEmpty ? false : MailDiskReader.hasStoredMessageID(db))
         let recipients = try reader.toRecipients(db, wanted)

@@ -12,12 +12,34 @@ on the machine you run it on:
 - **Reminders** — your reminder lists and items (EventKit)
 - **Mail** — messages, mailboxes, and attachments of accounts configured in
   Apple Mail (Apple Events — ScriptingBridge in the helper, NSAppleScript in
-  the local crawl worker)
+  the local crawl worker). With Full Disk Access bite also reads Mail's own
+  files directly, read-only and with no Mail Automation permission: Mail's
+  database (`~/Library/Mail/V<n>/MailData/Envelope Index`), its message
+  files (`.emlx`), and the names and addresses of your accounts from the
+  Accounts database (`~/Library/Accounts/Accounts4.sqlite`). Searches,
+  mailbox and account lists and message reads come from there, and the
+  indexer fills its Mail rows from there; sending, replying, moving,
+  marking, deleting and saving attachments always go through Apple Events.
+  A search of a named mailbox also reads Mail's `labels` table, where a
+  Gmail INBOX or label lists the messages it holds. `BITE_MAIL_DISK=0`
+  turns the disk reads off only for the processes that have it in their
+  environment (a `bite` command, a `bite mcp` server started with it, and
+  the crawls that server starts); the indexer runs under launchd, which
+  does not pass on a shell's environment, so to stop its disk reads remove
+  Full Disk Access from the `bite` that `bite daemon status` names under
+  `program`
 - **Notes** — your notes in Apple Notes (Apple Events / ScriptingBridge)
 - **Contacts** — your address book (Contacts framework)
 - **Messages** — sending iMessage/SMS via Apple Messages, recent chats, and —
   only if you grant Full Disk Access — your chat history database
   (`~/Library/Messages/chat.db`)
+- **Full Disk Access** — the one grant behind both disk reads above (Mail's
+  files and Messages' history). macOS gives it per program: the indexer's
+  `bite` (the one `bite daemon status` names under `program`; its crawl
+  worker runs under it) needs it for the index, and the agent app that
+  starts `bite mcp` (Claude, a terminal, …) needs it for tool calls. Without
+  it nothing breaks: Mail is read through Apple Events, and Messages history
+  is left out
 
 ## Where the data goes
 
@@ -72,6 +94,11 @@ with your data. bite itself adds no network hop; choose agents you trust.
 - **The local index, and how to purge it.** The LanceDB entity index lives
   in the same 0700 data dir and holds full-text copies of indexed Calendar,
   Reminders, Mail, Notes, Contacts and Messages data for fast local search.
+  When the indexer reads Mail from disk it keeps `mail-disk-snapshot.bin`
+  (0600) beside it: what the last pass saw of each message of the last 365
+  days (its row number, mailbox, account name, date and read and flag
+  state, never a subject, sender or body), so the next pass can find what
+  changed, moved or was deleted.
   The indexer copies Notes and Messages in on its own once macOS lets it:
   your notes through Apple Events (their text, folder and dates), and your
   message history from `~/Library/Messages/chat.db` (text, chat, sender
@@ -81,7 +108,10 @@ with your data. bite itself adds no network hop; choose agents you trust.
   `index_forget` (MCP, scoped to one app and/or container — mailbox,
   calendar, list, folder or chat) drops those rows after a
   `would_delete` preview; `bite index wipe` (CLI) removes the entire index
-  plus the crawl watermark. Both act on the LOCAL copy only. A confirmed
+  plus the crawl watermark, `mail-disk-snapshot.bin` and its
+  `mail-disk-suspicious` counter, after stopping a running crawl so it
+  cannot write them back (it says so when it could not). Both act on the
+  LOCAL copy only. A confirmed
   `index_forget` also reclaims during the call, in three steps: the
   affected rows are deleted (masked in every query path immediately), the
   data files are compacted with the deletion threshold pinned to zero so
@@ -119,7 +149,18 @@ with your data. bite itself adds no network hop; choose agents you trust.
   `bite index wipe` gives a clean slate with no purge records and a
   fresh rebuild. Rebuilds can also be run body-off (`index_rebuild` with
   `no_body`, CLI `bite index rebuild --no-body`): the index stores mail
-  metadata only and message bodies never enter the local store.
+  metadata only and message bodies never enter the local store. The choice
+  is remembered in a small `mail-no-body` marker in the data dir: every
+  later pass, the indexer's own included, leaves bodies out too, and while
+  the marker is there every Mail record is stored without its body,
+  whatever staged it (a crawl already running when the choice was made is
+  also stopped, and a batch staged before it is stored body-free). `bite
+  index status` says `mail_bodies: "off"`. Only an explicit request for
+  bodies removes the marker (`no_body: false`, CLI `bite index rebuild
+  --with-body`); a rebuild that does not say keeps it, and `bite index
+  wipe` keeps it too (it is a setting, not index data). The choice does not
+  remove bodies indexed before it, except a message's that changes and is
+  stored again: `index_forget` or `bite index wipe` removes them.
 - **The idempotency ledger, and how to purge it.** Sends made through
   `mail_send` with a client-supplied `idempotency_key` are recorded in a
   0600 `idempotency-ledger.json` in the same 0700 data dir so a retried

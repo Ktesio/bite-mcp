@@ -636,7 +636,12 @@ fn ingest_pending_if_due(index: &bite_index::EntityIndex) {
     let Ok(_writer) = index.lock_writer() else {
         return;
     };
-    match bite_index::ingest_staged(index, &staging(), &read_purge_scopes(&purge_scopes_path())) {
+    match bite_index::ingest_staged_with(
+        index,
+        &staging(),
+        &read_purge_scopes(&purge_scopes_path()),
+        ingest_options(),
+    ) {
         Ok((_, _, _, _, skipped_malformed, _)) => note_skipped_malformed(skipped_malformed),
         Err(e) => {
             eprintln!("bite auto-ingest error: {e}");
@@ -944,8 +949,13 @@ pub fn ingest_pending() -> Result<Value, BiteError> {
             Ok(guard) => guard,
         };
         let (batches, rows, quarantined, skipped_purged, skipped_malformed, removed) =
-            bite_index::ingest_staged(index, &staging, &read_purge_scopes(&purge_scopes_path()))
-                .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
+            bite_index::ingest_staged_with(
+                index,
+                &staging,
+                &read_purge_scopes(&purge_scopes_path()),
+                ingest_options(),
+            )
+            .map_err(|e| BridgeError::new("index_ingest_failed", e.to_string()))?;
         if batches > 0 {
             refresh_fts_if_crawl_settled(index);
         }
@@ -1078,6 +1088,7 @@ pub fn status() -> Result<Value, BiteError> {
             rebuilt: rebuilt_now(),
             excluded: &exclusion.sources,
             config_unreadable: exclusion.unreadable,
+            no_body: no_body_remembered(&bite_core::config::data_dir()),
             now_ms: now_ms(),
         });
         // Recorded purge scopes: an agent wondering why a container never
@@ -1142,6 +1153,9 @@ struct StatusParts<'a> {
     /// config.toml is there and cannot be read as TOML, so every optional
     /// source is left out until it is fixed (int-qb8863#ac4).
     config_unreadable: bool,
+    /// `index rebuild --no-body` is remembered (asm-zzzgf9): every crawl
+    /// leaves Mail's bodies out until a rebuild without it.
+    no_body: bool,
     now_ms: u64,
 }
 
@@ -1177,6 +1191,10 @@ fn status_json(parts: StatusParts<'_>) -> Value {
     }
     if let Some(rebuilt) = rebuilt_json(parts.rebuilt.as_ref(), parts.now_ms) {
         base["rebuilt"] = rebuilt;
+    }
+    // Only while the choice is remembered, as `purge_scopes` only when any.
+    if parts.no_body {
+        base["mail_bodies"] = json!("off");
     }
     if let Some(hint) = status_hint(&parts, &seen, &input, &base) {
         base["hint"] = json!(hint);
@@ -2352,11 +2370,10 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     if let Some(mailbox) = params.get("mailbox").and_then(|v| v.as_str()) {
         cmd.args(["--mailbox", mailbox]);
     }
-    if params
-        .get("no_body")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    // Bodies stay out while `index rebuild --no-body` is remembered
+    // (asm-zzzgf9): the daemon's tick and a server's lazy start pass `{}`,
+    // and without the marker their next pass would read every body back.
+    if worker_no_body(params, no_body_remembered(&bite_core::config::data_dir())) {
         cmd.arg("--no-body");
     }
     // full: bypass the since-last-completed delta window and replay the
@@ -2414,6 +2431,104 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
         }
     }
     Ok(started)
+}
+
+/// The marker in the data dir that remembers `bite index rebuild --no-body`
+/// (asm-zzzgf9): while it is there every crawl is started with `--no-body`,
+/// whoever starts it, and every ingest writes Mail records without their
+/// body, whatever staged them (`ingest_options`). A rebuild with `no_body:
+/// true` writes it; only an explicit request for bodies removes it (`no_body:
+/// false`, CLI `--with-body`), and `index wipe` leaves it: it is a setting,
+/// not index data.
+pub(crate) const NO_BODY_MARKER: &str = "mail-no-body";
+
+/// How staged batches are ingested: while the no-body marker is there, Mail
+/// records go in without their body. Read at every ingest, so a crawl that
+/// was already running when bodies were turned off, or a batch staged
+/// before, stores none either: the one guarantee, whatever produced them.
+fn ingest_options() -> bite_index::IngestOptions {
+    bite_index::IngestOptions {
+        mail_without_content: no_body_remembered(&bite_core::config::data_dir()),
+    }
+}
+
+/// The body choice an explicit rebuild makes: `Some(true)` for `no_body:
+/// true` (remember it), `Some(false)` for `no_body: false` (forget it), and
+/// None for a rebuild that does not say, or says something that is not a
+/// boolean: the choice is left as it is.
+fn body_choice(params: &Value) -> Option<bool> {
+    params.get("no_body").and_then(Value::as_bool)
+}
+
+/// Is `index rebuild --no-body` remembered in `data`? Anything at the
+/// marker's name counts, a link or a file that cannot be read included:
+/// the doubt goes to leaving bodies out.
+pub(crate) fn no_body_remembered(data: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(data.join(NO_BODY_MARKER)).is_ok()
+}
+
+/// Remember (`no_body` true) or forget the choice of an explicit rebuild.
+/// A marker that cannot be written, or removed, fails the rebuild: going on
+/// would store what the person just said not to, or keep leaving out what
+/// they just asked back.
+fn remember_no_body(data: &std::path::Path, no_body: bool) -> Result<(), BiteError> {
+    let path = data.join(NO_BODY_MARKER);
+    let failed = |what: &str, e: std::io::Error| {
+        BiteError::from(BridgeError::new(
+            "index_error",
+            format!("cannot {what} the no-body marker {}: {e}", path.display()),
+        ))
+    };
+    if no_body {
+        bite_core::fsops::write_private(&path, format!("{{\"at_ms\":{}}}", now_ms()).as_bytes())
+            .map_err(|e| failed("write", e))
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(failed("remove", e)),
+        }
+    }
+}
+
+/// Is the worker started with `--no-body`: asked for by this call, or
+/// remembered from an earlier rebuild.
+fn worker_no_body(params: &Value, remembered: bool) -> bool {
+    remembered || wants_no_body(params)
+}
+
+fn wants_no_body(params: &Value) -> bool {
+    params
+        .get("no_body")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// The Mail disk pass's own files in the data dir (MailDiskCrawl.swift's
+/// `snapshotName` and `suspiciousName`): what the last pass knew of each
+/// message and the count of passes stopped on a suspicious removal.
+pub(crate) const MAIL_DISK_SNAPSHOT: &str = "mail-disk-snapshot.bin";
+pub(crate) const MAIL_DISK_SUSPICIOUS: &str = "mail-disk-suspicious";
+
+/// Remove the disk pass's snapshot, its sidecar and any snapshot left half
+/// written (`<name>.<unique>.tmp`) from `data`. The next pass then has no
+/// snapshot and re-stages every live row of the horizon.
+fn remove_mail_disk_snapshot(data: &std::path::Path) {
+    let _ = std::fs::remove_file(data.join(MAIL_DISK_SNAPSHOT));
+    let _ = std::fs::remove_file(data.join(MAIL_DISK_SUSPICIOUS));
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let leftover = [MAIL_DISK_SNAPSHOT, MAIL_DISK_SUSPICIOUS]
+            .iter()
+            .any(|base| name.starts_with(&format!("{base}.")) && name.ends_with(".tmp"));
+        if leftover {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The value of the worker's `--skip-mirrors`: the sources left out (as
@@ -2864,7 +2979,59 @@ fn stale_after_ms(age_ms: u64, threshold_hours: u64) -> bool {
 fn rebuild(params: &Value, handle: &BridgeHandle) -> Result<Value, BiteError> {
     // warm the helper so the TCC identity is established for future Mail ops
     let _ = handle.get()?;
-    spawn_crawl(params)
+    // An explicit choice sets bodies for every later pass (asm-zzzgf9):
+    // `no_body: true` remembers it, `no_body: false` forgets it, and a
+    // rebuild that does not say leaves it.
+    let choice = body_choice(params);
+    if let Some(no_body) = choice {
+        remember_no_body(&bite_core::config::data_dir(), no_body)?;
+    }
+    // Bodies just turned off: a crawl already running reads them still, so
+    // it is stopped (bounded) and this rebuild's pass starts in its place.
+    // Ingest drops them while the marker holds whatever happens here.
+    let stopped = if choice == Some(true) {
+        live_crawler_pid().map(|pid| (pid, stop_crawl(pid)))
+    } else {
+        None
+    };
+    let mut started = spawn_crawl(params)?;
+    if let Some((pid, outcome)) = stopped {
+        started["stopped_crawl"] = json!({ "pid": pid, "stopped": outcome == CrawlStop::Stopped });
+    }
+    Ok(started)
+}
+
+/// What became of a crawl that was asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrawlStop {
+    /// It exited within the wait.
+    Stopped,
+    /// The signal went out and it was still alive after the wait.
+    Survived,
+    /// No kill could be delivered (or none ran).
+    NotSignalled,
+}
+
+/// Ask the crawl `pid` to stop (SIGTERM) and wait, bounded, for it to go:
+/// the worker's handler takes up to ~2 s (cancel observed, a last flush, the
+/// state written), so up to ~3 s. The pidfile is removed once it is gone.
+fn stop_crawl(pid: i32) -> CrawlStop {
+    // absolute-path kill (plantable-binary hardening). None (no binary ran)
+    // maps to not signalled: the pidfile is never touched then.
+    let ok = run_kill(&[&pid.to_string()])
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return CrawlStop::NotSignalled;
+    }
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if live_crawler_pid() != Some(pid) {
+            let _ = std::fs::remove_file(bite_core::config::data_dir().join("crawl.pid"));
+            return CrawlStop::Stopped;
+        }
+    }
+    CrawlStop::Survived
 }
 
 fn cancel(handle: Option<&BridgeHandle>) -> Result<Value, BiteError> {
@@ -2872,38 +3039,19 @@ fn cancel(handle: Option<&BridgeHandle>) -> Result<Value, BiteError> {
         let _ = h.get()?;
     }
     match live_crawler_pid() {
-        Some(pid) => {
-            // absolute-path kill (plantable-binary hardening). None (no
-            // binary ran) maps to NOT ok: cancel then reports
-            // `cancelled: false` and never touches the pidfile — the safe
-            // outcome when the signal could not provably be delivered.
-            let ok = run_kill(&[&pid.to_string()])
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                // wait out the graceful cancel: the Swift handler waits up
-                // to ~2 s (cancel-observed semaphore + final flush + state
-                // write) — a 300 ms check misreported normal exits as
-                // "process survived". Poll up to ~3 s total.
-                let mut survived = true;
-                for _ in 0..12 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    if live_crawler_pid() != Some(pid) {
-                        survived = false;
-                        break;
-                    }
-                }
-                if survived {
-                    return Ok(json!({
-                        "cancelled": false,
-                        "pid": pid,
-                        "note": "process survived SIGTERM — inspect manually",
-                    }));
-                }
-                let _ = std::fs::remove_file(bite_core::config::data_dir().join("crawl.pid"));
-            }
-            Ok(json!({ "cancelled": ok, "pid": pid }))
-        }
+        // wait out the graceful cancel (`stop_crawl`): a 300 ms check
+        // misreported normal exits as "process survived". A kill that could
+        // not provably be delivered reports `cancelled: false` and never
+        // touches the pidfile.
+        Some(pid) => match stop_crawl(pid) {
+            CrawlStop::Stopped => Ok(json!({ "cancelled": true, "pid": pid })),
+            CrawlStop::Survived => Ok(json!({
+                "cancelled": false,
+                "pid": pid,
+                "note": "process survived SIGTERM — inspect manually",
+            })),
+            CrawlStop::NotSignalled => Ok(json!({ "cancelled": false, "pid": pid })),
+        },
         None => Ok(json!({ "cancelled": false, "note": "no running crawler" })),
     }
 }
@@ -2915,7 +3063,16 @@ pub fn wipe(confirm: bool) -> Result<Value, BiteError> {
             "confirm_required": true,
         }));
     }
-    with_index(|index| {
+    // No crawl may start while the files go (the spawn lock, when no other
+    // spawner holds it), and one that runs is stopped first and waited for
+    // (bounded): a worker still alive would write the crawl state, its
+    // batches or the disk pass's snapshot back after they are removed.
+    let _spawn_lock = take_spawn_lock().ok().flatten();
+    let still_running = live_crawler_pid().and_then(|pid| match stop_crawl(pid) {
+        CrawlStop::Stopped => None,
+        CrawlStop::Survived | CrawlStop::NotSignalled => Some(pid),
+    });
+    let mut wiped = with_index(|index| {
         index
             .wipe()
             .map_err(|e| BridgeError::new("index_error", e.to_string()))?;
@@ -2945,8 +3102,21 @@ pub fn wipe(confirm: bool) -> Result<Value, BiteError> {
         // crawl was last started and `index status` what the last tick
         // did, and neither means anything over an index that is gone.
         let _ = std::fs::remove_file(crate::daemon::heartbeat_path());
+        // The Mail disk pass's snapshot and its sidecar: the snapshot lists
+        // every message the index knew (row ids, mailboxes, dates, account
+        // names), and a clean slate leaves none of it (PRIVACY.md). The
+        // no-body marker stays: it is a setting, not index data.
+        remove_mail_disk_snapshot(&bite_core::config::data_dir());
         Ok(json!({ "wiped": true }))
-    })
+    })?;
+    if let Some(pid) = still_running {
+        wiped["crawl_still_running"] = json!(pid);
+        wiped["note"] = json!(
+            "a crawl could not be stopped and may write its state or snapshot back: \
+             run `bite index cancel`, then `bite index wipe --yes` again"
+        );
+    }
+    Ok(wiped)
 }
 
 /// SQL filter for the scoped purge. Reuses the store's single-quote escape so
@@ -3725,10 +3895,7 @@ mod tests {
         // FTS optimize run, so another process's index_wipe, index_forget
         // or ingest can take the lock mid-ingest — and the regression
         // compiles without a warning. The binding is pinned here.
-        let ingest = body(
-            "pub fn ingest_pending(",
-            "bite_index::ingest_staged(index, &staging",
-        );
+        let ingest = body("pub fn ingest_pending(", "bite_index::ingest_staged_with(");
         assert!(
             ingest.contains("let _writer = match index.lock_writer()")
                 && ingest.contains("Ok(guard) => guard"),
@@ -3744,8 +3911,8 @@ mod tests {
             .find("let _writer = match index.lock_writer()")
             .expect("binding present (asserted above)");
         let staged = ingest
-            .find("bite_index::ingest_staged(")
-            .expect("ingest_staged call present (asserted above)");
+            .find("bite_index::ingest_staged_with(")
+            .expect("ingest_staged_with call present (asserted above)");
         let fts = ingest
             .find("refresh_fts_if_crawl_settled(index)")
             .expect("FTS refresh call present");
@@ -4818,6 +4985,193 @@ mod tests {
         );
     }
 
+    /// asm-zzzgf9: `index rebuild --no-body` is remembered. A rebuild with
+    /// `no_body` writes the marker (0600), one without removes it, and a
+    /// missing marker is nothing to remove; while it is there the worker is
+    /// started with `--no-body` whatever the call passes, so the daemon's
+    /// and the lazy path's `{}` keep bodies out too. A link at the marker's
+    /// name counts as remembered.
+    #[test]
+    fn a_rebuild_without_bodies_is_remembered_until_a_rebuild_with_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path();
+        assert!(!no_body_remembered(data), "nothing remembered at first");
+        remember_no_body(data, false).expect("forgetting nothing is fine");
+        assert!(!no_body_remembered(data));
+
+        remember_no_body(data, true).expect("remember");
+        assert!(no_body_remembered(data));
+        let mode = std::fs::metadata(data.join(NO_BODY_MARKER))
+            .expect("the marker")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "private like the rest of the data dir");
+        remember_no_body(data, true).expect("remembering twice is fine");
+        assert!(no_body_remembered(data));
+
+        // What the daemon and a server's lazy start pass, and a rebuild's.
+        assert!(worker_no_body(&json!({}), true), "remembered: no bodies");
+        assert!(worker_no_body(&json!({ "full": true }), true));
+        assert!(worker_no_body(&json!({ "no_body": false }), true));
+        assert!(!worker_no_body(&json!({}), false), "not remembered: bodies");
+        assert!(worker_no_body(&json!({ "no_body": true }), false));
+        assert!(!worker_no_body(&json!({ "no_body": "yes" }), false));
+
+        remember_no_body(data, false).expect("forget");
+        assert!(
+            !no_body_remembered(data),
+            "a rebuild asking for bodies forgets it"
+        );
+
+        std::os::unix::fs::symlink(data.join("elsewhere"), data.join(NO_BODY_MARKER))
+            .expect("a dangling link");
+        assert!(no_body_remembered(data), "the doubt goes to no bodies");
+    }
+
+    /// tsk-p16wt0: only an explicit boolean sets the body choice. `no_body:
+    /// true` remembers it, `no_body: false` (CLI `--with-body`) forgets it,
+    /// and a rebuild that leaves it out, or passes anything else, keeps the
+    /// choice as it is.
+    #[test]
+    fn only_an_explicit_boolean_sets_the_body_choice() {
+        assert_eq!(body_choice(&json!({ "no_body": true })), Some(true));
+        assert_eq!(body_choice(&json!({ "no_body": false })), Some(false));
+        assert_eq!(body_choice(&json!({})), None);
+        assert_eq!(body_choice(&json!({ "full": true })), None);
+        for other in [json!(null), json!("false"), json!(0), json!(1), json!([])] {
+            assert_eq!(body_choice(&json!({ "no_body": other })), None, "{other}");
+        }
+    }
+
+    /// tsk-p16wt0: ingest is the one guarantee that bodies stay out. Both
+    /// paths that ingest staged batches (the explicit one and the
+    /// opportunistic one) pass `ingest_options()`, which reads the marker at
+    /// every ingest, so a crawl already running when bodies were turned off,
+    /// or a batch staged before, stores no Mail body either.
+    #[test]
+    fn every_ingest_reads_the_no_body_marker() {
+        let src = include_str!("index.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("the test module")];
+        assert_eq!(
+            prod.matches(concat!("bite_index::ingest_staged", "("))
+                .count(),
+            0,
+            "no ingest without the options"
+        );
+        assert_eq!(
+            prod.matches(concat!("bite_index::ingest_staged_with", "("))
+                .count(),
+            2
+        );
+        assert_eq!(prod.matches("ingest_options(),").count(), 2);
+        let options = &prod[prod.find("fn ingest_options()").expect("ingest_options")..];
+        let options = &options[..options.find("\n}\n").expect("its end")];
+        assert!(options
+            .contains("mail_without_content: no_body_remembered(&bite_core::config::data_dir())"));
+    }
+
+    /// asm-zzzgf9: the marker is read in `spawn_crawl`, the one place that
+    /// builds the worker's arguments, at every spawn, and only `rebuild`
+    /// writes or removes it, and only on an explicit choice; `wipe` leaves
+    /// it, and removes the disk pass's snapshot files. A tripwire on the
+    /// source, as above.
+    #[test]
+    fn the_marker_is_read_at_every_spawn_and_set_only_by_a_rebuild() {
+        let src = include_str!("index.rs");
+        let body_of = |marker: &str| {
+            let start = src.find(marker).unwrap_or_else(|| panic!("{marker}"));
+            let rest = &src[start..];
+            &rest[..rest.find("\n}\n").expect("the end of the fn")]
+        };
+        let spawn = body_of("pub(crate) fn spawn_crawl(");
+        assert!(
+            spawn.contains("no_body_remembered(&bite_core::config::data_dir())"),
+            "spawn_crawl must read the marker at every spawn"
+        );
+        assert_eq!(
+            src.matches(concat!("cmd.arg(", "\"--no-body\")")).count(),
+            1,
+            "one place passes the flag"
+        );
+        // Split so this test's own text does not match.
+        let call = concat!(
+            "remember_no_body",
+            "(&bite_core::config::data_dir(), no_body)?"
+        );
+        let rebuild = body_of("fn rebuild(params");
+        assert!(rebuild.contains(call));
+        assert!(rebuild.contains("if let Some(no_body) = choice {"));
+        assert_eq!(
+            src.matches(concat!("remember_no_body", "(&")).count(),
+            1,
+            "only rebuild sets or clears the choice"
+        );
+        let wipe = body_of("pub fn wipe(");
+        assert!(wipe.contains("remove_mail_disk_snapshot(&bite_core::config::data_dir())"));
+        assert!(!wipe.contains("NO_BODY_MARKER"), "a wipe keeps the setting");
+        // a live crawl is stopped and waited for before any file goes, with
+        // no new one started meanwhile, and one that would not stop is said
+        let stop = wipe
+            .find("stop_crawl(pid)")
+            .expect("wipe stops a live crawl");
+        let lock = wipe
+            .find("take_spawn_lock()")
+            .expect("wipe holds the spawn lock");
+        let files = wipe.find("with_index(").expect("the wipe itself");
+        assert!(lock < stop && stop < files);
+        assert!(wipe.contains("\"crawl_still_running\""));
+        // turning bodies off stops a crawl that is reading them
+        assert!(rebuild.contains("if choice == Some(true) {"));
+        assert!(rebuild.contains("live_crawler_pid().map(|pid| (pid, stop_crawl(pid)))"));
+    }
+
+    /// `index wipe` leaves no snapshot of the disk pass behind (PRIVACY.md):
+    /// the snapshot, its suspicious-removal sidecar and a snapshot left half
+    /// written go; the no-body marker and other files stay.
+    #[test]
+    fn a_wipe_removes_the_disk_pass_snapshot_and_its_sidecar() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path();
+        for name in [
+            MAIL_DISK_SNAPSHOT,
+            MAIL_DISK_SUSPICIOUS,
+            "mail-disk-snapshot.bin.0A1B-2C3D.tmp",
+            "mail-disk-suspicious.0A1B.tmp",
+            NO_BODY_MARKER,
+            "config.toml",
+            "mail-disk-snapshot.bin.keep",
+        ] {
+            std::fs::write(data.join(name), b"x").expect("seed");
+        }
+        remove_mail_disk_snapshot(data);
+        let mut left: Vec<String> = std::fs::read_dir(data)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "config.toml".to_string(),
+                "mail-disk-snapshot.bin.keep".to_string(),
+                NO_BODY_MARKER.to_string(),
+            ]
+        );
+        // Nothing there is nothing to do.
+        remove_mail_disk_snapshot(data);
+        remove_mail_disk_snapshot(&data.join("missing"));
+    }
+
+    /// The names match the Swift worker's (MailDiskCrawl.swift), which
+    /// writes the files this side removes.
+    #[test]
+    fn the_snapshot_names_are_the_workers() {
+        let swift = include_str!("../swift/Sources/BiteCrawlCore/MailDiskCrawl.swift");
+        assert!(swift.contains(&format!("snapshotName = \"{MAIL_DISK_SNAPSHOT}\"")));
+        assert!(swift.contains(&format!("suspiciousName = \"{MAIL_DISK_SUSPICIOUS}\"")));
+    }
+
     /// A caller that runs work recording failures without failing (the
     /// daemon's fold) reads the list before and after. On its own thread
     /// with a deadline: the first version locked the list twice.
@@ -5360,6 +5714,7 @@ mod tests {
             rebuilt: Option<Rebuilt>,
             excluded: Vec<String>,
             config_unreadable: bool,
+            no_body: bool,
         }
 
         impl Situation {
@@ -5379,6 +5734,7 @@ mod tests {
                     rebuilt: None,
                     excluded: Vec::new(),
                     config_unreadable: false,
+                    no_body: false,
                 }
             }
 
@@ -5401,6 +5757,7 @@ mod tests {
                         rebuilt: self.rebuilt.clone(),
                         excluded: &self.excluded,
                         config_unreadable: self.config_unreadable,
+                        no_body: self.no_body,
                         now_ms: NOW,
                     }),
                     &self.purge_scopes,
@@ -8218,6 +8575,8 @@ mod tests {
                 container: Some("Archive".to_string()),
                 recorded_ms: Some(1_733_600_000_000),
             });
+            // Bodies left out by a remembered `index rebuild --no-body`.
+            s.no_body = true;
             // Rebuilt ten days ago: shown, and the hint names what a person can
             // act on before it.
             s.rebuilt = Some(Rebuilt {

@@ -185,7 +185,8 @@ pub enum MailBulkCmd {
 pub enum IndexCmd {
     /// Rebuild/refresh the entity index (30-day window + background backfill;
     /// delta window since the last completed crawl when fresh — --full replays
-    /// the whole 365-day schedule; --no-body stores mail metadata only)
+    /// the whole 365-day schedule; --no-body stores mail metadata only, and is
+    /// remembered for every later pass until --with-body)
     Rebuild {
         #[arg(long)]
         window_days: Option<i64>,
@@ -193,8 +194,14 @@ pub enum IndexCmd {
         mailbox: Option<String>,
         #[arg(long)]
         full: bool,
-        #[arg(long)]
+        /// Leave Mail bodies out of the index from now on, every later pass
+        /// included (a running crawl is stopped and started again)
+        #[arg(long, conflicts_with = "with_body")]
         no_body: bool,
+        /// Store Mail bodies again: forget an earlier --no-body (a later
+        /// pass reads the body of a message that changes; --full reads all)
+        #[arg(long)]
+        with_body: bool,
     },
     /// What the index holds and what is missing: the crawl now, coverage per
     /// source, the indexer and what to do next, as JSON

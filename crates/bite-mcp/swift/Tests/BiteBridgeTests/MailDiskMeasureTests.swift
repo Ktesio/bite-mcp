@@ -43,6 +43,8 @@ final class MailDiskMeasureTests: XCTestCase {
     override class func tearDown() {
         if let shared { try? FileManager.default.removeItem(at: shared) }
         shared = nil
+        if let gmailShared { try? FileManager.default.removeItem(at: gmailShared) }
+        gmailShared = nil
         super.tearDown()
     }
 
@@ -204,9 +206,9 @@ final class MailDiskMeasureTests: XCTestCase {
     /// schema recognition reads sqlite_master and the table_info of 8 tables; nothing of `messages`
     private static let searchFullScanCap = 500
 
-    // int-x6p2nj#ac4
-    func testASearchOfTheDefaultInbox() throws {
-        let got = run("mail.disk_messages_search", ["limit": Self.pageSize])
+    // int-x6p2nj#ac4: INBOX, what `bite mail search` asks for by default (`--mailbox INBOX`)
+    func testASearchOfTheInbox() throws {
+        let got = run("mail.disk_messages_search", ["limit": Self.pageSize, "mailbox": "INBOX"])
         let m = got.stats
         let found = try XCTUnwrap(got.reply["messages"] as? [[String: Any]])
         XCTAssertEqual(found.count, Self.pageSize)
@@ -215,7 +217,7 @@ final class MailDiskMeasureTests: XCTestCase {
         XCTAssertEqual(found.first?["id"] as? String, "100000")
         let model = AppleEventsModel.search(limit: Self.pageSize)
         XCTAssertEqual(model.found, Self.pageSize)
-        print("search_default", m, appleEvents: model.events)
+        print("search_inbox", m, appleEvents: model.events)
         XCTAssertGreaterThan(m.statements, 0, "the counter saw the reader")
         XCTAssertLessThanOrEqual(m.statements, Self.searchStatementCap)
         XCTAssertGreaterThan(m.vmSteps, Self.pageSize, "the count read the mailbox's index range")
@@ -230,7 +232,8 @@ final class MailDiskMeasureTests: XCTestCase {
     func testASearchWithUnreadAndADateRange() throws {
         // the newest 1,000 minutes of INBOX's dates: positions 1…50, 7 of them unread
         let since = date(50), until = date(1)
-        let got = run("mail.disk_messages_search", ["limit": Self.pageSize, "unread": true, "since": since, "until": until])
+        let got = run("mail.disk_messages_search", ["limit": Self.pageSize, "mailbox": "INBOX", "unread": true,
+                                                    "since": since, "until": until])
         let m = got.stats
         let found = try XCTUnwrap(got.reply["messages"] as? [[String: Any]])
         let sinceSeconds = Self.base + Self.rowid(atPosition: 50) * 60
@@ -251,7 +254,8 @@ final class MailDiskMeasureTests: XCTestCase {
     func testASearchWithUnreadAndADateRangeFarBack() throws {
         // positions 3,000…3,030 of 5,000: past the 400 messages an Apple Events search scans
         let since = date(3_030), until = date(3_000)
-        let got = run("mail.disk_messages_search", ["limit": Self.pageSize, "unread": true, "since": since, "until": until])
+        let got = run("mail.disk_messages_search", ["limit": Self.pageSize, "mailbox": "INBOX", "unread": true,
+                                                    "since": since, "until": until])
         let m = got.stats
         let found = try XCTUnwrap(got.reply["messages"] as? [[String: Any]])
         let model = AppleEventsModel.search(limit: Self.pageSize,
@@ -264,6 +268,159 @@ final class MailDiskMeasureTests: XCTestCase {
         XCTAssertLessThanOrEqual(m.statements, Self.searchStatementCap)
         XCTAssertLessThanOrEqual(m.vmSteps, Self.searchVMStepCap)
         XCTAssertLessThanOrEqual(m.fullScanSteps, Self.searchFullScanCap)
+        XCTAssertEqual(appleEventUses, 0)
+    }
+
+    // Every mailbox: what an MCP search with no `mailbox` asks for (asm-pc2kwm). The page reads
+    // each of the 20 mailboxes' newest 20 rows through its own index range (one statement each)
+    // and merges them; the exact count walks the index ranges of all 20, so it reads the 100,000
+    // messages there are, through the index: no step of a full table scan beyond the schema
+    // recognition's. `skip_count` leaves that walk out.
+    private static let allMailboxStatementCap = searchStatementCap + 20
+    private static let allMailboxVMStepCap = 1_500_000
+    private static let allMailboxPageVMStepCap = 100_000
+
+    // asm-pc2kwm
+    func testASearchOfEveryMailbox() throws {
+        let got = run("mail.disk_messages_search", ["limit": Self.pageSize])
+        let m = got.stats
+        let found = try XCTUnwrap(got.reply["messages"] as? [[String: Any]])
+        XCTAssertEqual(found.count, Self.pageSize)
+        XCTAssertEqual(got.reply["count"] as? Int, Self.messages, "every mailbox")
+        XCTAssertEqual(found.map { $0["id"] as? String }.prefix(3), ["100000", "99999", "99998"])
+        XCTAssertEqual(got.reply["source"] as? String, "disk")
+        // the Apple Events path searches one mailbox: it has no every-mailbox walk to model
+        print("search_all_mailboxes", m, appleEvents: 0)
+        XCTAssertLessThanOrEqual(m.statements, Self.allMailboxStatementCap)
+        XCTAssertLessThanOrEqual(m.vmSteps, Self.allMailboxVMStepCap)
+        XCTAssertLessThanOrEqual(m.fullScanSteps, Self.searchFullScanCap, "no scan of the messages table")
+        XCTAssertEqual(m.filesRead, 0)
+        XCTAssertEqual(appleEventUses, 0)
+
+        // the page alone, without the exact count
+        let page = run("mail.disk_messages_search", ["limit": Self.pageSize, "skip_count": true])
+        XCTAssertEqual((page.reply["messages"] as? [[String: Any]])?.count, Self.pageSize)
+        print("search_all_mailboxes_skip_count", page.stats, appleEvents: 0)
+        XCTAssertLessThanOrEqual(page.stats.statements, Self.allMailboxStatementCap)
+        XCTAssertLessThanOrEqual(page.stats.vmSteps, Self.allMailboxPageVMStepCap, "bounded by the page per mailbox")
+        XCTAssertLessThanOrEqual(page.stats.fullScanSteps, Self.searchFullScanCap)
+    }
+
+    // ── Gmail: 100,000 messages in All Mail, INBOX and Work as labels ──
+    //
+    // Every message i is physically in All Mail (mailbox 1); INBOX (2) is the
+    // label of i % 20 == 0 (5,000 messages) and Work (3) of i % 7 == 0 (14,285),
+    // both with All Mail as their source, in Mail's `labels` table. A search of
+    // INBOX reads INBOX's own index range (empty) and the labels of INBOX
+    // through labels(mailbox_id), each message by its row id, sorted: bounded by
+    // the label's 5,000, never by the 100,000.
+
+    private static var gmailShared: URL?
+    private static let gmailAllMail = "imap://\(MailDiskFixture.uuidA)/%5BGmail%5D/All%20Mail"
+
+    private static func gmailHome() throws -> URL {
+        if let gmailShared { return gmailShared }
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bite-maildiskmeasure-gmail-\(UUID().uuidString)", isDirectory: true)
+        gmailShared = home
+        try FileManager.default.createDirectory(at: MailDiskFixture.dataDir(home), withIntermediateDirectories: true)
+        let db = MailDiskFixture.openRW(MailDiskFixture.dbURL(home))
+        defer { sqlite3_close_v2(db) }
+        let exec = { (sql: String) in MailDiskFixture.exec(db, sql) }
+        exec("PRAGMA journal_mode=DELETE")
+        exec("PRAGMA synchronous=OFF")
+        exec(MailDiskFixture.schema)
+        exec(MailDiskFixture.labelsSchema)
+        exec("BEGIN")
+        exec("""
+            INSERT INTO mailboxes (ROWID, url, unread_count, source) VALUES
+                (1, '\(gmailAllMail)', 0, NULL), (2, 'imap://\(uuidA)/INBOX', 0, 1), (3, 'imap://\(uuidA)/Work', 0, 1);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(messages))
+            INSERT INTO subjects (ROWID, subject) SELECT i, 'Subject ' || i FROM n;
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+            INSERT INTO addresses (ROWID, address, comment) SELECT i, 'user' || i || '@example.com', 'User ' || i FROM n;
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(messages))
+            INSERT INTO messages (ROWID, remote_id, subject, sender, date_sent, date_received, mailbox, read, flagged, deleted)
+                SELECT i, i, i, 1 + (i % 1000), \(base) + i * 60, \(base) + i * 60, 1,
+                       CASE WHEN i % 7 = 0 THEN 0 ELSE 1 END, CASE WHEN i % 50 = 0 THEN 1 ELSE 0 END, 0 FROM n;
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(messages))
+            INSERT INTO recipients (message, address, type, position) SELECT i, 1 + ((i * 7) % 1000), 0, 0 FROM n;
+            WITH RECURSIVE n(i) AS (SELECT 20 UNION ALL SELECT i + 20 FROM n WHERE i + 20 <= \(messages))
+            INSERT INTO labels (message_id, mailbox_id) SELECT i, 2 FROM n;
+            WITH RECURSIVE n(i) AS (SELECT 7 UNION ALL SELECT i + 7 FROM n WHERE i + 7 <= \(messages))
+            INSERT INTO labels (message_id, mailbox_id) SELECT i, 3 FROM n;
+            """)
+        exec("COMMIT")
+        try MailDiskFixture.makeAccounts(home)
+        return home
+    }
+
+    private func useGmail() throws {
+        let path = try Self.gmailHome().path, counter = stats
+        MailDiskHook.reader = {
+            MailDiskReader(source: MailDiskReadSource(home: path, mailRunning: { false }, stats: counter))
+        }
+    }
+
+    // The sort of the label's members: a few dozen VM steps per labelled row of INBOX, its count
+    // a few more; a scan of the 100,000 messages is 600,000+.
+    private static let labelVMStepCap = 400_000
+
+    // asm-pc2kwm: a Gmail INBOX search (what `bite mail search` asks for by default)
+    func testASearchOfAGmailInboxReadsItsLabels() throws {
+        try useGmail()
+        let got = run("mail.disk_messages_search", ["limit": Self.pageSize, "mailbox": "INBOX"])
+        let m = got.stats
+        let found = try XCTUnwrap(got.reply["messages"] as? [[String: Any]])
+        XCTAssertEqual(found.count, Self.pageSize)
+        XCTAssertEqual(got.reply["count"] as? Int, Self.inboxRows, "the 5,000 labelled into INBOX")
+        XCTAssertEqual(found.map { $0["id"] as? String }.prefix(2), ["100000", "99980"])
+        XCTAssertTrue(found.allSatisfy { ($0["mailbox"] as? String) == "INBOX" })
+        print("search_gmail_inbox", m, appleEvents: 0)
+        XCTAssertLessThanOrEqual(m.statements, Self.searchStatementCap)
+        XCTAssertLessThanOrEqual(m.vmSteps, Self.labelVMStepCap, "bounded by the label, not by the 100,000")
+        XCTAssertLessThanOrEqual(m.fullScanSteps, Self.searchFullScanCap, "no scan of messages or labels")
+        XCTAssertEqual(appleEventUses, 0)
+
+        let page = run("mail.disk_messages_search", ["limit": Self.pageSize, "mailbox": "INBOX", "skip_count": true])
+        XCTAssertEqual((page.reply["messages"] as? [[String: Any]])?.count, Self.pageSize)
+        print("search_gmail_inbox_skip_count", page.stats, appleEvents: 0)
+        XCTAssertLessThanOrEqual(page.stats.vmSteps, Self.labelVMStepCap)
+        XCTAssertLessThanOrEqual(page.stats.fullScanSteps, Self.searchFullScanCap)
+
+        // unread in INBOX: i % 140 == 0
+        let unread = run("mail.disk_messages_search", ["limit": Self.pageSize, "mailbox": "INBOX", "unread": true])
+        XCTAssertEqual(unread.reply["count"] as? Int, 714)
+        print("search_gmail_inbox_unread", unread.stats, appleEvents: 0)
+        XCTAssertLessThanOrEqual(unread.stats.vmSteps, Self.labelVMStepCap)
+        XCTAssertLessThanOrEqual(unread.stats.fullScanSteps, Self.searchFullScanCap)
+    }
+
+    // An every-mailbox search of the Gmail store: each message once, under All Mail.
+    func testAnEveryMailboxSearchOfAGmailStoreListsEachMessageOnce() throws {
+        try useGmail()
+        let got = run("mail.disk_messages_search", ["limit": Self.pageSize])
+        XCTAssertEqual(got.reply["count"] as? Int, Self.messages)
+        let found = try XCTUnwrap(got.reply["messages"] as? [[String: Any]])
+        XCTAssertEqual(found.map { $0["id"] as? String }.prefix(3), ["100000", "99999", "99998"])
+        XCTAssertTrue(found.allSatisfy { ($0["mailbox"] as? String) == "All Mail" })
+        print("search_gmail_all_mailboxes", got.stats, appleEvents: 0)
+        XCTAssertLessThanOrEqual(got.stats.fullScanSteps, Self.searchFullScanCap)
+    }
+
+    // A get naming the label: one row by its key and its labels by theirs.
+    func testAGetOfALabelledMessageNamingItsLabel() throws {
+        try useGmail()
+        let home = try Self.gmailHome()
+        try MailDiskFixture.putEmlx(home, mailboxURL: Self.gmailAllMail, rowid: 100_000, body: "Body of 100000.",
+                                    subject: "Subject 100000", from: "User 1 <user1@example.com>")
+        let got = run("mail.disk_message_get", ["id": "100000", "mailbox": "INBOX"])
+        let message = try XCTUnwrap(got.reply["message"] as? [String: Any])
+        XCTAssertEqual(message["mailbox"] as? String, "INBOX")
+        XCTAssertEqual(message["content"] as? String, "Body of 100000.")
+        print("get_gmail_labelled", got.stats, appleEvents: 0)
+        XCTAssertLessThanOrEqual(got.stats.vmSteps, 6_000, "its own row and its labels, not the mailbox")
+        XCTAssertLessThanOrEqual(got.stats.fullScanSteps, 2 * Self.searchFullScanCap)
         XCTAssertEqual(appleEventUses, 0)
     }
 

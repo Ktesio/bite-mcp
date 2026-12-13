@@ -265,10 +265,12 @@ note. Run as root over another account's home folder
 uninstall` and `bite setup` refuse before writing anything.
 
 The indexer's first crawl starts as soon as it is registered, right
-after `bite setup` or `bite daemon install`, from launchd. It never
-raises a prompt itself: if the indexer may not control Mail yet, the
-crawl stops as `blocked`, `bite doctor` names why, and `bite doctor
---fix` has the indexer ask macOS. The agent
+after `bite setup` or `bite daemon install`, from launchd. When the
+`bite` it runs has Full Disk Access, the crawl reads Mail's own files and
+needs no Mail permission. Otherwise it asks Mail, and never raises a
+prompt itself: if the indexer may not control Mail yet either, the crawl
+stops as `blocked`, `bite doctor` names why, and `bite doctor --fix` has
+the indexer ask macOS. The agent
 keeps no log of its own (launchd drops what the daemon prints): what a
 tick did, and what it ran into, is in the heartbeat that
 `bite index status` shows under `indexer`.
