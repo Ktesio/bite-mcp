@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-xe4140`: still true for these files as they are.
+id = "dec-xe4140"
+date = "2026-12-08"
+note = "Still true: a decision for the goal's later intents (status, permissions), untouched by the login item slice."
+
+[files]
+"crates/bite-mcp/src/index.rs" = "89ce5bd8c44048f8b9a38d7e7a6264c12613eae5"
+"docs/protocol.md" = "d7346105d603de3e6d8fbac4890d3941aa50b485"

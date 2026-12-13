@@ -3,7 +3,7 @@
 ## Phase 1 — shipped (Core PIM)
 
 Calendar, Reminders (EventKit) · Contacts (Contacts.framework) · Mail, Notes,
-Messages (ScriptingBridge) · 45 MCP tools · CLI twins · local entity index
+Messages (ScriptingBridge) · 46 MCP tools · CLI twins · local entity index
 (LanceDB + detached `bite-crawl` worker: incremental Mail crawl, full-text
 search, bulk ops) · setup/doctor · marketplace plugin · config writers for
 7 agent CLIs.
@@ -42,6 +42,9 @@ search, bulk ops) · setup/doctor · marketplace plugin · config writers for
 
 ## Non-goals
 
-- No osascript/AppleScript strings anywhere — native APIs only.
+- No `osascript` processes — Apple's own APIs only (EventKit,
+  Contacts.framework, ScriptingBridge, and NSAppleScript compiled
+  in-process where the Mail crawl needs it). bite never shells out to
+  script an app.
 - No non-Apple email/calendar backends; bite is deliberately local-only.
 - No silent destructive actions — confirm-first stays forever.

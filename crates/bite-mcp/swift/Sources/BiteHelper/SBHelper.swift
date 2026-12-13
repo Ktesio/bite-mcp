@@ -9,7 +9,16 @@ import ScriptingBridge
 /// macOS versions. All Apple interaction stays native (Apple Events via
 /// ScriptingBridge) — no `osascript` anywhere.
 
+/// Test seam: called at the top of `sbApp`, the one place the helper reaches
+/// an app over Apple Events (and so the one place that can launch it). A
+/// test sets it to count or fail on any use (int-gjwx9v#ac3); nil in
+/// production.
+enum AppleEventSeam {
+    static var onUse: ((_ bundleID: String) throws -> Void)?
+}
+
 func sbApp(bundleID: String, name: String) throws -> SBApplication {
+    try AppleEventSeam.onUse?(bundleID)
     guard let app = SBApplication(bundleIdentifier: bundleID) else {
         throw BridgeError.appNotRunning(name)
     }

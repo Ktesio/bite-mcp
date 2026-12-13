@@ -3,8 +3,9 @@
 **Native Apple apps for AI agents** — Calendar, Reminders, Mail, Notes,
 Contacts and Messages over MCP. Rust control plane, native Swift helper
 (EventKit + ScriptingBridge), plus a detached Swift crawl worker that
-compiles AppleScript through NSAppleScript (OSA) to index Mail. No
-`osascript` processes, no Python.
+indexes Mail from Mail's own files (read-only, with Full Disk Access) or
+else through AppleScript compiled by NSAppleScript (OSA). No `osascript`
+processes, no Python.
 
 > **Disclaimer:** bite is an independent open-source project. It is **not
 > affiliated with, sponsored, or endorsed by Apple Inc.** macOS, iMessage,
@@ -28,17 +29,23 @@ VS Code, Gemini CLI (whichever it detects).
 
 ## What you get
 
-45 MCP tools + mirrored CLI verbs:
+46 MCP tools + mirrored CLI verbs:
 
 | App | Engine | Tools |
 |-----|--------|-------|
 | Calendar | EventKit (native) | list, search, get, create, update, delete, availability/free-busy |
 | Reminders | EventKit (native) | lists, search, create (alarms), update/complete, delete |
-| Mail | ScriptingBridge | accounts, mailboxes, search, get, send, reply, forward, move, mark, delete, attachment save |
+| Mail | Mail's own database (read-only, fast, when the agent app has Full Disk Access) and ScriptingBridge | accounts, mailboxes, search, get (both); send, reply, forward, move, mark, delete, attachment save (ScriptingBridge) |
 | Notes | ScriptingBridge | folders, search, get (markdown+HTML), create, update (append), delete |
 | Contacts | Contacts.framework (native) | search, get, create, update, delete, groups |
 | Messages | ScriptingBridge + chat.db | send, recent chats, history |
-| Index | LanceDB + `bite-crawl` worker | index_rebuild, index_status, index_crawl_cancel, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
+| Index | LanceDB + `bite-crawl` worker (Mail, Calendar, Reminders, Contacts, Notes and Messages) | index_rebuild, index_status, index_crawl_cancel, index_forget, search, mail_bulk_* — plus index_wipe (callable via CLI/tools/call, not advertised in tools/list) |
+
+`bite index status` (the `index_status` tool) says what the index is doing
+now and what is missing: the live crawl apart from the last one, each
+source's coverage with the reason one is behind, the indexer and its next
+action, and a `hint` naming the command that fixes what needs a person.
+See [docs/configuration.md](docs/configuration.md#reading-bite-index-status).
 
 Plus MCP resources (`bite://calendars`, `bite://mail/mailboxes`, …) and
 prompts (`plan-my-week`, `triage-inbox`, `daily-brief`).
@@ -73,8 +80,11 @@ operation plus verification counts — a handful of
 Apple Events total, still O(1) vs per-message: Mail iterates internally
 while bite waits.
 
-Mail crawl throughput depends on Mail's own Apple Event latency; the
-index-side numbers above are the LanceDB bench.
+With Full Disk Access for the indexer's `bite` the crawl worker reads
+Mail's own database and message files, and a Mail pass takes seconds;
+without it the crawl goes through Apple Events and its throughput depends
+on Mail's own Apple Event latency. The index-side numbers above are the
+LanceDB bench.
 
 ## Why this architecture
 
@@ -89,10 +99,15 @@ bite-helper (Swift, installed once at a stable path):
      └─ ScriptingBridge     → Mail, Notes, Messages (Apple Events, no osascript)
 
 bite (Rust) also spawns a background worker for the Mail index:
-bite-crawl (Swift, detached worker): Mail crawl → staged JSONL batches
+bite-crawl (Swift, detached worker): Mail from its own files (Full Disk
+      Access) or Apple Events → staged JSONL batches
      │  batches/*.jsonl
      ▼
 bite (Rust) ingests them into the entity index (LanceDB) — instant local search
+
+bite daemon run (Rust): ticks every minute, starts a crawl when one is
+      due and ingests staged batches, so the index stays current with no
+      MCP client open; `bite setup` installs it as a login item
 ```
 
 - **Native, not `osascript`.** Every call goes through Apple's own APIs
@@ -104,7 +119,8 @@ bite (Rust) ingests them into the entity index (LanceDB) — instant local searc
   worker via NSAppleScript — so events are answered normally; TCC behavior
   is unchanged.
 - **Stable helper path** (`~/Library/Application Support/bite/bin/`) keeps
-  macOS TCC permission grants valid across upgrades.
+  macOS TCC permission grants valid across upgrades. The indexer's login
+  item follows the same rule: it runs `bite` by its absolute path.
 - **One registry, two faces.** MCP `tools/list` schemas and CLI verbs are
   generated from the same table (`crates/bite-core/src/registry.rs`); a CI
   conformance test fails if Swift handlers and the Rust registry drift apart.
@@ -121,19 +137,35 @@ bite (Rust) ingests them into the entity index (LanceDB) — instant local searc
 | marketplace (Claude/ZCode) | `/plugin marketplace add ktesio/bite-mcp` | `bite` on PATH first |
 | other agent CLIs | `bite setup` (writes their MCP config) | `bite` on PATH |
 
+Upgrading: after `cargo install bite-mcp`, run `bite install-helper --force`
+(a running indexer does it itself); otherwise the old helper stays.
+
 ## First run
 
-1. `bite setup` — installs the helper, runs `bite doctor`, configures detected
-   agent CLIs, prints marketplace commands. The full walkthrough, including
-   exactly what gets written where and how to recover from anything unusual:
+1. `bite setup` — installs the helper, registers the indexer as a login
+   item, runs `bite doctor`, configures detected agent CLIs, prints
+   marketplace commands. The full walkthrough, including exactly what gets
+   written where and how to recover from anything unusual:
    [docs/setup.md](docs/setup.md).
 2. First call per app shows macOS's own permission prompt once (Calendar,
    Reminders, Contacts, and one "wants to control Mail" prompt per SB app).
-   The crawl worker is a separate binary with its own TCC identity, so Mail
-   indexing raises one more "wants to control Mail" prompt of its own — see
+   The indexer and its crawl worker never raise a prompt themselves: a
+   crawl that cannot reach Mail says which permission is missing and waits
+   for you, then carries on once it is granted — see
    [docs/permissions.md](docs/permissions.md).
-3. Denied something? `bite doctor --fix` opens the right System Settings panes
+3. Denied something, or `bite index status` says a crawl is `blocked`?
+   `bite doctor --fix` opens the right System Settings panes and asks as
+   the indexer, so the grant lands on the program that crawls
    (`bite doctor --json` for scripts — same report, same exit codes).
+4. The indexer runs on its own from here: `bite daemon status` shows
+   whether it is installed and alive, and `bite daemon uninstall` removes
+   it — see [docs/configuration.md](docs/configuration.md). It keeps going
+   through what a Mac does to it: it ticks by the wall clock (a wake from
+   sleep ticks at once), installs its own crawl worker when it is missing
+   or from another bite, resumes Mail's 365-day backfill where it stopped,
+   rebuilds an index it cannot open (keeping the old one aside), and moves
+   a crawl state it cannot read out of the way; `bite index status` says
+   when any of that happened.
 
 ## Development
 

@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-cs7ge1`: still true for these files as they are.
+id = "dec-cs7ge1"
+date = "2026-12-08"
+note = "Still true: the lock is untouched by the login item slice."
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "03ada019361f726a78b0e5b9ae0c165735d40f7b"

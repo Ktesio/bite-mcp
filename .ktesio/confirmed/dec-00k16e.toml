@@ -1,0 +1,12 @@
+# `ktb check --confirm dec-00k16e`: still true for these files as they are.
+id = "dec-00k16e"
+date = "2026-12-08"
+note = "Still true: indexer in bite index status is the heartbeat's fields plus alive, as built; this slice only let detail hold stepped_aside."
+
+[files]
+"CHANGELOG.md" = "1a5ffd224368638a172c222f8556793a1e51a21f"
+"README.md" = "0e9213f6d8e326ce757171868c3ee50e85d2b0d5"
+"crates/bite-mcp/src/daemon.rs" = "03ada019361f726a78b0e5b9ae0c165735d40f7b"
+"crates/bite-mcp/src/index.rs" = "89ce5bd8c44048f8b9a38d7e7a6264c12613eae5"
+"docs/configuration.md" = "f2a8e8b132035cdcb53315a220428e324d49a89f"
+"docs/protocol.md" = "d7346105d603de3e6d8fbac4890d3941aa50b485"

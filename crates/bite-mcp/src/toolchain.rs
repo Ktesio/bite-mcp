@@ -39,7 +39,9 @@ pub enum Found {
 }
 
 /// Trust decision for one directory on the chain, on its (mode, owner).
-fn trust_dir(mode: u32, owner: u32, euid: Option<u32>) -> Result<(), String> {
+/// Shared with the login item, which holds the `bite` it registers to the
+/// same rules.
+pub(crate) fn trust_dir(mode: u32, owner: u32, euid: Option<u32>) -> Result<(), String> {
     if mode & 0o022 != 0 {
         return Err("its directory is group- or world-writable".into());
     }
@@ -53,7 +55,7 @@ fn trust_dir(mode: u32, owner: u32, euid: Option<u32>) -> Result<(), String> {
 }
 
 /// Trust decision for the tool file itself, on its stat facts.
-fn trust_file(is_symlink: bool, is_file: bool, mode: u32) -> Result<(), String> {
+pub(crate) fn trust_file(is_symlink: bool, is_file: bool, mode: u32) -> Result<(), String> {
     if is_symlink {
         return Err("it is a symlink".into());
     }
@@ -69,7 +71,7 @@ fn trust_file(is_symlink: bool, is_file: bool, mode: u32) -> Result<(), String> 
 /// Every ancestor directory of `dir` (inclusive) must pass `trust_dir`.
 /// `dir` must already be canonicalized by the caller: resolution of
 /// symlinked PATH entries is where the real layout lives.
-fn trust_chain(dir: &Path, euid: Option<u32>) -> Result<(), String> {
+pub(crate) fn trust_chain(dir: &Path, euid: Option<u32>) -> Result<(), String> {
     for ancestor in dir.ancestors() {
         let meta = std::fs::symlink_metadata(ancestor)
             .map_err(|e| format!("its directory {} is unreadable ({e})", ancestor.display()))?;

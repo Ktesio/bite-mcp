@@ -27,7 +27,7 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the MCP stdio server (this is what agent CLIs launch)
     Mcp,
-    /// Interactive onboarding: install helper, check permissions, configure agent CLIs
+    /// Interactive onboarding: helper, indexer login item, permissions, agent CLIs
     Setup {
         /// Configure every detected client without asking
         #[arg(long)]
@@ -44,6 +44,10 @@ pub enum Cmd {
         /// Live-probe Mail/Notes/Messages Apple Events (triggers TCC prompts)
         #[arg(long)]
         probe: bool,
+        /// Print the shape of Mail's own database to share: table and column
+        /// names, row counts and timings, no mail
+        #[arg(long, conflicts_with_all = ["fix", "probe"])]
+        mail_disk: bool,
     },
     /// Install/refresh the native helper at its stable path (TCC-friendly)
     InstallHelper {
@@ -102,6 +106,12 @@ pub enum Cmd {
     Index {
         #[command(subcommand)]
         cmd: IndexCmd,
+    },
+    // ── Resident indexer ──
+    /// Keep the index current with no client open: run it, or install it at login
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
     },
     // ── Unified cross-app search ──
     /// Cross-app full-text search from the local index (no Apple Events)
@@ -175,7 +185,8 @@ pub enum MailBulkCmd {
 pub enum IndexCmd {
     /// Rebuild/refresh the entity index (30-day window + background backfill;
     /// delta window since the last completed crawl when fresh — --full replays
-    /// the whole 365-day schedule; --no-body stores mail metadata only)
+    /// the whole 365-day schedule; --no-body stores mail metadata only, and is
+    /// remembered for every later pass until --with-body)
     Rebuild {
         #[arg(long)]
         window_days: Option<i64>,
@@ -183,10 +194,17 @@ pub enum IndexCmd {
         mailbox: Option<String>,
         #[arg(long)]
         full: bool,
-        #[arg(long)]
+        /// Leave Mail bodies out of the index from now on, every later pass
+        /// included (a running crawl is stopped and started again)
+        #[arg(long, conflicts_with = "with_body")]
         no_body: bool,
+        /// Store Mail bodies again: forget an earlier --no-body (a later
+        /// pass reads the body of a message that changes; --full reads all)
+        #[arg(long)]
+        with_body: bool,
     },
-    /// Index state: rows, freshness, pending crawl batches
+    /// What the index holds and what is missing: the crawl now, coverage per
+    /// source, the indexer and what to do next, as JSON
     Status,
     /// Cancel a running crawl
     Cancel,
@@ -221,6 +239,34 @@ pub enum IndexCmd {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCmd {
+    /// Tick until asked to stop: start a crawl when one is due, ingest
+    /// staged batches, write a heartbeat. Exits cleanly on SIGTERM/SIGINT
+    Run {
+        /// Run one tick, print its heartbeat and exit
+        #[arg(long)]
+        once: bool,
+        /// Seconds between ticks, at least 1
+        #[arg(long, default_value_t = crate::daemon::TICK_MS / 1000)]
+        interval_secs: u64,
+    },
+    /// Install the indexer as a login item that launchd starts and keeps running
+    Install,
+    /// Remove the login item and stop the indexer it ran
+    Uninstall,
+    /// Whether the indexer is installed and running, as JSON
+    Status,
+    /// Ask macOS whether bite may control Mail, Calendar, Reminders and Contacts
+    ///
+    /// The one command that may show those dialogs; Calendar, Reminders and
+    /// Contacts are asked for only when not yet decided. Prints the verdict
+    /// as JSON; a Mail grant lifts a blocked crawl at the indexer's next
+    /// tick. Exit 0 when Mail is granted, 2 when not. `bite doctor --fix`
+    /// has launchd run it as the indexer
+    Probe,
 }
 
 #[derive(Subcommand, Debug)]

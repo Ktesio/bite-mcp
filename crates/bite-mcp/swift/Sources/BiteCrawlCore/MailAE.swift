@@ -526,10 +526,81 @@ public enum MailAE {
 
     // ── target / health ──
 
+    /// The bundle identifiers of the apps the worker automates.
+    public static let mailBundleID = "com.apple.mail"
+    public static let notesBundleID = "com.apple.Notes"
+
+    /// Whether the app with `bundleID` is running — checked WITHOUT Apple
+    /// Events, so asking about a closed app never launches it.
+    public static func appRunning(bundleID: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    }
+
     /// Mail's running state — checked WITHOUT Apple Events so probing a
     /// stopped Mail never launches it.
     public static func mailRunning() -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty
+        appRunning(bundleID: mailBundleID)
+    }
+
+    /// How long the permission check may take: it asks tccd, not Mail, so
+    /// anything slower is a system that is not answering.
+    static let accessCheckSeconds: TimeInterval = 10
+
+    /// May this process automate Mail? Answered by TCC without ever showing
+    /// the automation dialog, so a detached crawl can ask it unattended: a
+    /// script against Mail that has not been asked yet would raise the
+    /// dialog with nobody there to answer it. A closed Mail is answered here
+    /// (-600, as TCC would) without any Apple Event, so it is never launched.
+    public static func automationAccess() -> AccessProbe {
+        guard mailRunning() else { return AccessProbe(name: AccessProbe.mailAutomation, code: -600) }
+        return AccessProbe(name: AccessProbe.mailAutomation,
+                           code: determinePermission(bundleID: mailBundleID, askUserIfNeeded: false,
+                                                     deadline: accessCheckSeconds))
+    }
+
+    /// The one call that may show macOS's automation dialog for Mail, for
+    /// `bite-crawl --probe-mail --ask` only: a person ran that command and
+    /// is there to answer. The crawl never calls it.
+    public static func automationAccessAskingUser() -> AccessProbe {
+        guard mailRunning() else { return AccessProbe(name: AccessProbe.mailAutomation, code: -600) }
+        // the dialog waits on a person, so the deadline is theirs
+        return AccessProbe(name: AccessProbe.mailAutomation,
+                           code: determinePermission(bundleID: mailBundleID, askUserIfNeeded: true, deadline: 300))
+    }
+
+    /// May this process automate Notes? The Notes mirror's check, the same
+    /// non-asking question as `automationAccess()` (dec-86v03a): 0 granted,
+    /// -1743 refused, -1744 never asked, -600 for a closed Notes (answered
+    /// without any Apple Event, so Notes is never launched), nil when TCC
+    /// did not answer in time.
+    public static func notesAutomationAccess() -> AccessProbe {
+        guard appRunning(bundleID: notesBundleID) else { return AccessProbe(name: AccessProbe.notesAutomation, code: -600) }
+        return AccessProbe(name: AccessProbe.notesAutomation,
+                           code: determinePermission(bundleID: notesBundleID, askUserIfNeeded: false,
+                                                     deadline: accessCheckSeconds))
+    }
+
+    /// The one call that may show macOS's automation dialog for Notes,
+    /// reached only from `Mirrors.askForAccess()` (so only behind
+    /// `bite-crawl --probe-mail --ask`). A closed Notes cannot be asked.
+    static func notesAutomationAccessAskingUser() -> AccessProbe {
+        guard appRunning(bundleID: notesBundleID) else { return AccessProbe(name: AccessProbe.notesAutomation, code: -600) }
+        // the dialog waits on a person, so the deadline is theirs
+        return AccessProbe(name: AccessProbe.notesAutomation,
+                           code: determinePermission(bundleID: notesBundleID, askUserIfNeeded: true, deadline: 300))
+    }
+
+    /// AEDeterminePermissionToAutomateTarget for any event to the app with
+    /// `bundleID`, under a deadline; nil when it did not answer in time.
+    private static func determinePermission(bundleID: String, askUserIfNeeded: Bool, deadline: TimeInterval) -> Int? {
+        let answer = Mirrors.withDeadline(deadline) { () -> Int? in
+            let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+            return withExtendedLifetime(target) {
+                guard let desc = target.aeDesc else { return nil }
+                return Int(AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, askUserIfNeeded))
+            }
+        }
+        return answer ?? nil
     }
 
     /// True when Mail answers a trivial scripted event within `seconds`.

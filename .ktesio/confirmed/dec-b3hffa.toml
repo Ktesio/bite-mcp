@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-b3hffa`: still true for these files as they are.
+id = "dec-b3hffa"
+date = "2026-12-08"
+note = "Still true: a decision for the goal's later intents (status, permissions), untouched by the login item slice."
+
+[files]
+"crates/bite-mcp/src/doctor.rs" = "2ca835a42120eca6d234e473d824cd7cb4bd9adb"

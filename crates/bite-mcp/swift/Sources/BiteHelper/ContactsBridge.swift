@@ -23,7 +23,12 @@ final class CN {
     }
 }
 
-private let contactKeys: [CNKeyDescriptor] = [
+/// The keys every contacts handler fetches. CNContactNoteKey is not among
+/// them: macOS gives a contact's note only to an app with the
+/// com.apple.developer.contacts.notes entitlement, which bite does not have,
+/// and reading `note` from a contact fetched without the key raises an
+/// Objective-C exception that aborts the helper. Internal so a test can pin it.
+let contactKeys: [CNKeyDescriptor] = [
     CNContactIdentifierKey as CNKeyDescriptor,
     CNContactGivenNameKey as CNKeyDescriptor,
     CNContactFamilyNameKey as CNKeyDescriptor,
@@ -31,7 +36,6 @@ private let contactKeys: [CNKeyDescriptor] = [
     CNContactPhoneNumbersKey as CNKeyDescriptor,
     CNContactEmailAddressesKey as CNKeyDescriptor,
     CNContactUrlAddressesKey as CNKeyDescriptor,
-    CNContactNoteKey as CNKeyDescriptor,
     CNContactBirthdayKey as CNKeyDescriptor,
 ]
 
@@ -52,7 +56,8 @@ func contactDict(_ c: CNContact) -> [String: Any] {
     if !phones.isEmpty { d["phones"] = phones }
     let urls = labeledArray(c.urlAddresses, label: { $0.label }, value: { $0.value as String })
     if !urls.isEmpty { d["urls"] = urls }
-    if !c.note.isEmpty { d["note"] = c.note }
+    // Only where macOS provided it (a contact bite just made); see contactKeys.
+    if c.isKeyAvailable(CNContactNoteKey), !c.note.isEmpty { d["note"] = c.note }
     if let b = c.birthday, let month = b.month, let day = b.day {
         if let year = b.year {
             d["birthday"] = String(format: "%04d-%02d-%02d", year, month, day)
@@ -60,6 +65,28 @@ func contactDict(_ c: CNContact) -> [String: Any] {
             d["birthday"] = String(format: "--%02d-%02d", month, day)
         }
     }
+    return d
+}
+
+/// The refusal for an update whose params would set the note of a contact
+/// whose note macOS did not provide (every fetched contact, see contactKeys),
+/// or nil when the update may go ahead. An empty note counts: it would clear
+/// one. Checked before any field is changed.
+func contactNoteUpdateRefusal(_ p: [String: Any], noteAvailable: Bool) -> BridgeError? {
+    guard p["note"] is String, !noteAvailable else { return nil }
+    return BridgeError(
+        code: "invalid_params",
+        message: "bite cannot change a contact's note: Apple gives contact notes only to apps with a special entitlement, which bite does not have. Nothing was changed.",
+        app: "Contacts",
+        fix: "Leave out `note` to update the other fields, and edit the note in the Contacts app."
+    )
+}
+
+/// The reply for a contact bite has just made: without the note, which bite
+/// cannot read back to say it was saved.
+func createdContactDict(_ c: CNContact) -> [String: Any] {
+    var d = contactDict(c)
+    d.removeValue(forKey: "note")
     return d
 }
 
@@ -126,7 +153,7 @@ func registerContactsHandlers(_ d: Dispatcher) {
         let save = CNSaveRequest()
         save.add(c, toContainerWithIdentifier: CN.shared.store.defaultContainerIdentifier())
         try CN.shared.store.execute(save)
-        return ["contact": contactDict(c)]
+        return ["contact": createdContactDict(c)]
     }
 
     d.register("contacts.update") { req in
@@ -135,6 +162,11 @@ func registerContactsHandlers(_ d: Dispatcher) {
         let pred = CNContact.predicateForContacts(withIdentifiers: [id])
         guard let fetched = try CN.shared.store.unifiedContacts(matching: pred, keysToFetch: contactKeys).first else {
             throw BridgeError.notFound("No contact with id \(id)", app: "Contacts")
+        }
+        if let refusal = contactNoteUpdateRefusal(
+            req.params, noteAvailable: fetched.isKeyAvailable(CNContactNoteKey)
+        ) {
+            throw refusal
         }
         let c = fetched.mutableCopy() as! CNMutableContact
         try applyContactFields(c, req.params)

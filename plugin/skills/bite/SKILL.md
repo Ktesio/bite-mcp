@@ -24,9 +24,13 @@ and effective.
 4. **Permission errors are for the user.** If a tool returns an error with a
    `fix`, relay the `fix` verbatim — it is an exact command or System Settings
    deep link. Do not retry the same call before the user fixes the permission.
-5. **Mail searches need a mailbox** (default `INBOX`). Follow-up calls
-   (`mail_message_get`, `mail_reply`, `mail_move`, …) should pass the
-   `mailbox` from the search result — lookups become single-mailbox and fast.
+5. **Name the mailbox you mean.** A `mail_messages_search` with no
+   `mailbox` covers every mailbox of every account when Mail's own files
+   answer (`source: "disk"`); only the slower Apple Events fallback reads
+   one mailbox, INBOX. Pass `mailbox: "INBOX"` for the inbox. Follow-up
+   calls (`mail_message_get`, `mail_reply`, `mail_move`, …) should pass the
+   `mailbox` and the `account` from the search result — lookups become
+   single-mailbox and fast.
 6. **Notes bodies are Markdown.** Send `body` as Markdown; `notes_get`
    returns both HTML and a markdown rendering.
 7. **Messages recipients must exist in Messages.** If `messages_send` returns
@@ -42,9 +46,10 @@ optional `alarms_minutes: ["15"]` and `recurrence:
 **Weekly review:** `calendar_events_search` (next 7 days) + `reminders_search`
 (`due_within_days: 7`, `completed: false`) → summarize day by day.
 
-**Inbox triage:** `mail_messages_search` (`unread: true`) → summarize each in
-one line → propose reply/archive/flag → act only on confirmation
-(`mail_mark` for read state, `mail_move` + `confirm: true` to archive).
+**Inbox triage:** `mail_messages_search` (`mailbox: "INBOX"`, `unread: true`)
+→ summarize each in one line → propose reply/archive/flag → act only on
+confirmation (`mail_mark` for read state, `mail_move` + `confirm: true` to
+archive), passing each message's `mailbox` and `account` along.
 
 **Contact lookup → message:** `contacts_search` → get email/phone →
 `mail_send` or `messages_send`.

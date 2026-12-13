@@ -1,5 +1,6 @@
 import Foundation
 import ScriptingBridge
+import BiteCrawlCore
 
 /// Apple Mail via dynamic ScriptingBridge.
 ///
@@ -15,6 +16,166 @@ let MAIL_BUNDLE = "com.apple.mail"
 
 private func mailApp() throws -> SBApplication {
     try sbApp(bundleID: MAIL_BUNDLE, name: "Mail")
+}
+
+/// The reader the `mail.disk_*` methods use. A test points it at fixture
+/// folders; the default reads the real home and asks whether Mail runs.
+enum MailDiskHook {
+    static var reader: () -> MailDiskReader = {
+        MailDiskReader(source: MailDiskReadSource(home: MailDisk.home(), mailRunning: { MailDisk.isMailRunning() }))
+    }
+}
+
+/// `mail.disk_accounts`, `mail.disk_mailboxes`, `mail.disk_messages_search`
+/// (int-gjwx9v) and `mail.disk_message_get` (int-p4r0ks): the Apple Events handlers' JSON from Mail's own database,
+/// plus `"source": "disk"`; or `{"fallback": "<reason>"}`, an ordinary
+/// answer and never an error, when the disk cannot answer. Nothing here
+/// touches `mailApp()`, ScriptingBridge or an AppleScript, so Mail is never
+/// launched. A fallback names no path, account or address.
+enum MailDiskRPC {
+    static func fallback(_ reason: String) -> [String: Any] { ["fallback": reason] }
+
+    /// A reader's failure as the reason token (the reader only throws its own type).
+    static func reason(_ error: Error) -> String {
+        (error as? MailDiskReadError)?.token ?? MailDiskReadError.queryError.token
+    }
+
+    private static func present(_ p: [String: Any], _ key: String) -> Bool {
+        p[key] != nil && !(p[key] is NSNull)
+    }
+
+    /// True when `key` is given with a type the disk path cannot honour.
+    private static func mistyped(_ p: [String: Any], strings: [String], bools: [String], ints: [String]) -> Bool {
+        strings.contains { present(p, $0) && !(p[$0] is String) }
+            || bools.contains { present(p, $0) && !(p[$0] is Bool) }
+            || ints.contains { present(p, $0) && !(p[$0] is NSNumber) }
+    }
+
+    static func accounts(_ params: [String: Any]) -> [String: Any] {
+        do {
+            let rows = try MailDiskHook.reader().accounts()
+            return ["accounts": rows.map { ["name": $0.name, "email": $0.email] as [String: Any] }, "source": "disk"]
+        } catch { return fallback(reason(error)) }
+    }
+
+    static func mailboxes(_ params: [String: Any]) -> [String: Any] {
+        if mistyped(params, strings: ["account"], bools: [], ints: []) { return fallback("unsupported") }
+        do {
+            let rows = try MailDiskHook.reader().mailboxes(account: J.optStr(params, "account"))
+            return ["mailboxes": rows.map { ["name": $0.name, "account": $0.account, "unread": $0.unread] as [String: Any] },
+                    "source": "disk"]
+        } catch { return fallback(reason(error)) }
+    }
+
+    static func search(_ params: [String: Any]) -> [String: Any] {
+        if present(params, "body"), !(params["body"] is String) || J.optStr(params, "body") != nil {
+            return fallback(params["body"] is String ? "body_filter" : "unsupported")
+        }
+        if mistyped(params, strings: ["account", "from", "to", "subject", "mailbox", "since", "until"],
+                    bools: ["unread", "flagged", "skip_count"], ints: ["limit"]) { return fallback("unsupported") }
+        let since: Date?, until: Date?
+        do { since = try D.optDate(params, "since"); until = try D.optDate(params, "until") } catch {
+            return fallback("unsupported")  // the Apple Events path words the invalid_params error
+        }
+        let limit = max(1, J.optInt(params, "limit") ?? 20)
+        let skipCount = J.optBool(params, "skip_count") ?? false
+        let query = MailDiskSearchQuery(
+            // no mailbox: every mailbox (asm-pc2kwm); the Apple Events path keeps INBOX
+            mailbox: J.optStr(params, "mailbox"), account: J.optStr(params, "account"),
+            from: J.optStr(params, "from"), to: J.optStr(params, "to"), subject: J.optStr(params, "subject"),
+            unread: J.optBool(params, "unread"), flagged: J.optBool(params, "flagged"),
+            since: since, until: until, limit: limit, skip: 0, skipCount: skipCount)
+        do {
+            let found = try MailDiskHook.reader().search(query)
+            let messages: [[String: Any]] = found.messages.map { m in
+                var d: [String: Any] = [
+                    "id": m.id, "mailbox": m.mailbox, "subject": m.subject, "from": m.from,
+                    "date": D.format(m.date) ?? "", "read": m.read, "flagged": m.flagged,
+                ]
+                if !m.to.isEmpty { d["to"] = m.to }
+                // which account's mailbox: a follow-up passes it back with `mailbox`
+                if !m.account.isEmpty { d["account"] = m.account }
+                return d
+            }
+            // a count given up at the deadline: more may match (conservative)
+            let truncated = found.countStopped
+                || (found.count.map { $0 > messages.count } ?? (messages.count == min(limit, MailDiskReader.maxLimit)))
+            var out: [String: Any] = [
+                "messages": messages, "scanned": messages.count, "truncated": truncated,
+                "order": "newest_first", "source": "disk",
+            ]
+            if let count = found.count { out["count"] = count }
+            return out
+        } catch { return fallback(reason(error)) }
+    }
+}
+
+extension MailDiskRPC {
+    /// The tokens of a failed read of a message's file: the locator's, the
+    /// parser's or the database reader's, never a path.
+    static func messageReason(_ error: Error) -> String {
+        if let e = error as? MailEmlxReadError { return e.token }
+        if let e = error as? MailEmlxError { return e.token }
+        return reason(error)
+    }
+
+    /// `mail.disk_message_get`: the Apple Events `mail.message_get` shape from
+    /// the message's `.emlx` file (one whose headers prove it is the row's
+    /// message, `MailEmlxLocate.fetch`; no such file is the `missing`
+    /// fallback), plus `size` on each attachment and
+    /// `"source": "disk"`. A `.partial.emlx` is served when it holds the
+    /// text (`MailEmlxLocate.message(_:partial:)`), with `partial: true` in
+    /// the message; otherwise it is the `partial` fallback. `id` is the
+    /// message row id; `mailbox` and `account`, when given, must name the row's own mailbox or a
+    /// label mailbox it is labelled into (`MailDiskReader.labelMailboxes`), else `unsupported`
+    /// (another mailbox's message is never returned for them).
+    static func messageGet(_ params: [String: Any]) -> [String: Any] {
+        guard let id = params["id"] as? String, !id.isEmpty,
+              id.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let rowid = Int64(id),
+              mistyped(params, strings: ["mailbox", "account"], bools: [], ints: []) == false
+        else { return fallback("unsupported") }
+        let reader = MailDiskHook.reader()
+        do {
+            let file = try reader.emlx(rowid: rowid)
+            let wantedBox = J.optStr(params, "mailbox")
+            let wantedAccount = J.optStr(params, "account")
+            /// Does the mailbox (name, account id) answer the `mailbox` and
+            /// `account` asked for?
+            func answers(_ name: String, _ accountID: String) throws -> Bool {
+                if let wantedBox, wantedBox.caseInsensitiveCompare(name) != .orderedSame { return false }
+                if let wantedAccount {
+                    guard let acct = try reader.accountName(id: accountID),
+                          acct.caseInsensitiveCompare(wantedAccount) == .orderedSame else { return false }
+                }
+                return true
+            }
+            // its own mailbox, or one it is labelled into (Gmail's INBOX and
+            // labels keep it in All Mail); reported as the mailbox asked for
+            var mailbox = file.mailbox
+            if try !answers(file.mailbox, file.accountID) {
+                guard wantedBox != nil,
+                      let label = try reader.labelMailboxes(rowid: rowid).first(where: { try answers($0.name, $0.accountID) })
+                else { return fallback("unsupported") }
+                mailbox = label.name
+            }
+            let parsed = try MailEmlxLocate.message(file.data, partial: file.partial)
+            var d: [String: Any] = [
+                "id": id, "mailbox": mailbox, "subject": parsed.subject, "from": parsed.from,
+                "date": D.format(parsed.date) ?? "", "read": file.read, "flagged": file.flagged,
+                "content": parsed.body,
+            ]
+            if !parsed.to.isEmpty { d["to"] = parsed.to }
+            if let received = parsed.dateReceived ?? file.dateReceived { d["date_received"] = D.format(received) ?? "" }
+            if parsed.bodyTruncated { d["body_truncated"] = true }
+            if file.partial { d["partial"] = true }
+            if !parsed.attachments.isEmpty {
+                d["attachments"] = parsed.attachments.map {
+                    ["name": $0.name, "index": $0.index, "size": $0.size] as [String: Any]
+                }
+            }
+            return ["message": d, "source": "disk"]
+        } catch { return fallback(messageReason(error)) }
+    }
 }
 
 enum MailBridge {
@@ -56,13 +217,36 @@ enum MailBridge {
         return first
     }
 
-    /// Locate a message by id. `mailbox` scopes the scan (recommended); without
-    /// it we scan the newest 100 messages of every mailbox, capped.
+    /// Every mailbox of that name (without case), in account order, in every
+    /// account or in `account`. Throws `not_found` when none matches.
+    static func findMailboxes(_ app: SBApplication, account: String?, name: String) throws -> [(SBObject, String)] {
+        let accounts = try accounts(app)
+        var out: [(SBObject, String)] = []
+        for i in 1...accounts.count {
+            guard let acct = sbAt(accounts, i) else { continue }
+            if let account, sbStr(acct, "name").caseInsensitiveCompare(account) != .orderedSame { continue }
+            guard let boxes = sbElements(acct, "mailboxes"), boxes.count > 0 else { continue }
+            for j in 1...boxes.count {
+                guard let box = sbAt(boxes, j) else { continue }
+                let boxName = sbStr(box, "name")
+                if boxName.caseInsensitiveCompare(name) == .orderedSame { out.append((box, boxName)) }
+            }
+        }
+        if out.isEmpty {
+            throw BridgeError.notFound("No mailbox named '\(name)'" + (account.map { " in account '\($0)'" } ?? ""), app: "Mail")
+        }
+        return out
+    }
+
+    /// Locate a message by id. `mailbox` scopes the scan (recommended): without
+    /// `account` that mailbox name is tried in every account, so an id from a
+    /// search over every account (whose rows carry `account`) is still found;
+    /// without `mailbox` we scan the newest 100 messages of every mailbox, capped.
     static func findMessage(_ app: SBApplication, id: String, mailbox: String?, account: String?) throws -> SBObject {
         let cap = 1000
         var targets: [(SBObject, String)] = []
         if let mailbox {
-            targets = [try findMailbox(app, account: account, name: mailbox)]
+            targets = try findMailboxes(app, account: account, name: mailbox)
         } else {
             let accounts = try accounts(app)
             for i in 1...accounts.count {
@@ -186,6 +370,12 @@ enum MailBridge {
     // MARK: registration
 
     static func register(_ d: Dispatcher) {
+        // Answer from Mail's database, never over Apple Events (int-gjwx9v).
+        d.register("mail.disk_accounts") { MailDiskRPC.accounts($0.params) }
+        d.register("mail.disk_mailboxes") { MailDiskRPC.mailboxes($0.params) }
+        d.register("mail.disk_messages_search") { MailDiskRPC.search($0.params) }
+        d.register("mail.disk_message_get") { MailDiskRPC.messageGet($0.params) }
+
         d.register("mail.accounts") { req in
             try withWatchdog(30) {
                 let app = try mailApp()

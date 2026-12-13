@@ -258,14 +258,15 @@ pub static TOOLS: &[Tool] = &[
         ]),
 
     // ─── Mail ───────────────────────────────────────────────────────────────
-    t("mail_accounts", App::Mail, "mail.accounts", "List configured mail accounts. Returns fast deferred feedback while indexing runs unless force_live.", ps![ParamSpec::opt("force_live", ParamKind::Bool, "accept a slow live query during indexing")]),
+    t("mail_accounts", App::Mail, "mail.accounts", "List configured mail accounts. Asks Mail's own database first (milliseconds, Mail need not run): the reply then carries `source: \"disk\"`. Otherwise Apple Events answer (fast deferred feedback while indexing runs unless force_live) and the reply carries `disk_fallback` with a reason.", ps![ParamSpec::opt("force_live", ParamKind::Bool, "accept a slow live query during indexing")]),
     t("mail_mailboxes_list", App::Mail, "mail.mailboxes",
-        "List mailboxes (with unread counts).",
+        "List mailboxes (with unread counts). Asks Mail's own database first (milliseconds, Mail need not run): the reply then carries `source: \"disk\"`. Otherwise Apple Events answer and the reply carries `disk_fallback` with a reason.",
         ps![ParamSpec::opt("account", ParamKind::Str, "account name filter")]),
     t("mail_messages_search", App::Mail, "mail.messages_search",
-        "Search messages in a mailbox, newest first. Served from the entity index (instant) once indexing completes; while indexing runs, returns fast deferred feedback unless force_live. Message bodies are not included — use mail_message_get.",
+        "Search messages, newest first. Asks Mail's own database first (milliseconds, Mail need not run): the reply then carries `source: \"disk\"`, and with no `mailbox` it searches every mailbox of every account (of `account` when given), a named mailbox in every account (a Gmail label such as INBOX included: its messages live in All Mail); each disk result names its `account`: pass it back with `mailbox` to mail_message_get, mail_reply, mail_move, mail_mark or mail_delete. Otherwise the entity index answers once indexing completes (instant), or fast deferred feedback while it runs unless force_live, and the reply carries `disk_fallback` with a reason; a live Apple Events search reads one mailbox (INBOX when none is named). Message bodies are not included — use mail_message_get.",
         ps![
             ParamSpec::opt("force_live", ParamKind::Bool, "accept a slow live Apple Events query even while indexing is in progress"),
+            ParamSpec::opt("mailbox", ParamKind::Str, "mailbox name; omitted: every mailbox on disk"),
             ParamSpec::opt("account", ParamKind::Str, "account name filter"),
             ParamSpec::opt("from", ParamKind::Str, "sender substring"),
             ParamSpec::opt("to", ParamKind::Str, "recipient substring"),
@@ -280,11 +281,11 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("skip_count", ParamKind::Bool, "skip the exact-total COUNT scan (a second full pass) — `count` returns null like full-text queries; results unchanged"),
         ]),
     t("mail_message_get", App::Mail, "mail.message_get",
-        "Full message: headers, body, attachment manifest. Pass the `mailbox` from the search result for a fast lookup.",
+        "Full message: headers, body, attachment manifest (names, and sizes when read from disk). `id` is the message id a search returned. Asks Mail's own files first (the .emlx; Mail need not run): the reply then carries `source: \"disk\"`, plus `partial: true` in the message when Mail has only partly downloaded it: the text is there, but some listed attachments may not be on this Mac (the reply does not say which) and their sizes are estimates. When the file is missing or unreadable, or partial without the text, Apple Events answer with `source: \"apple_events\"` and `disk_fallback` names the reason. On a disk answer, check an attachment's `index` against its `name` before mail_attachment_save. Pass the `mailbox` and `account` from the search result for a fast lookup.",
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
         ]),
     tn("mail_send", App::Mail, "mail.send",
         "Send an email. Body accepts Markdown by default (html:true to pass raw HTML). Attachments are file paths.",
@@ -305,7 +306,7 @@ pub static TOOLS: &[Tool] = &[
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
             ParamSpec::opt("reply_all", ParamKind::Bool, "also cc the other recipients"),
             ParamSpec::opt("body", ParamKind::Str, "reply text (markdown)"),
             ParamSpec::opt("html", ParamKind::Bool, "body is raw HTML"),
@@ -316,7 +317,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::req("to", ParamKind::StrArray, "forward to"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
             ParamSpec::opt("body", ParamKind::Str, "cover text (markdown)"),
             ParamSpec::opt("html", ParamKind::Bool, "body is raw HTML"),
         ]),
@@ -326,7 +327,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::req("to_mailbox", ParamKind::Str, "target mailbox name"),
             ParamSpec::opt("mailbox", ParamKind::Str, "source mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
             ParamSpec::opt("confirm", ParamKind::Bool, "true to perform the move"),
         ]),
     t("mail_mark", App::Mail, "mail.mark",
@@ -334,7 +335,7 @@ pub static TOOLS: &[Tool] = &[
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
             ParamSpec::opt("read", ParamKind::Bool, "read state"),
             ParamSpec::opt("flagged", ParamKind::Bool, "flagged state"),
             ParamSpec::opt("junk", ParamKind::Bool, "junk state"),
@@ -344,7 +345,7 @@ pub static TOOLS: &[Tool] = &[
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
             ParamSpec::opt("confirm", ParamKind::Bool, "true to perform the deletion"),
         ]),
     td("mail_bulk_mark", App::Index, "index.bulk_mark",
@@ -379,11 +380,11 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("confirm", ParamKind::Bool, "true to execute (preview without it)"),
         ]),
     t("mail_attachment_save", App::Mail, "mail.attachment_save",
-        "Save a message attachment to disk (by index from mail_get_message).",
+        "Save a message attachment to disk (by index from mail_message_get).",
         ps![
             ParamSpec::req("id", ParamKind::Str, "message id"),
             ParamSpec::opt("mailbox", ParamKind::Str, "mailbox from the search result"),
-            ParamSpec::opt("account", ParamKind::Str, "account name"),
+            ParamSpec::opt("account", ParamKind::Str, "account from the search result"),
             ParamSpec::opt("index", ParamKind::Int, "attachment index (default 0)"),
             ParamSpec::opt("dir", ParamKind::Str, "target directory (default temp)"),
         ]),
@@ -430,12 +431,12 @@ pub static TOOLS: &[Tool] = &[
 
     // ─── Contacts ───────────────────────────────────────────────────────────
     t("contacts_search", App::Contacts, "contacts.search",
-        "Search contacts by name/email/phone substring.",
+        "Search contacts by name/email/phone substring. Results carry no notes.",
         ps![
             ParamSpec::req("query", ParamKind::Str, "substring to match"),
             ParamSpec::opt("limit", ParamKind::Int, "max results (default 25)"),
         ]),
-    t("contacts_get", App::Contacts, "contacts.get", "Fetch one contact by id.",
+    t("contacts_get", App::Contacts, "contacts.get", "Fetch one contact by id (without its note).",
         ps![ParamSpec::req("id", ParamKind::Str, "contact id")]),
     tn("contacts_create", App::Contacts, "contacts.create",
         "Create a contact. emails/phones/urls are arrays of {label,value}.",
@@ -443,7 +444,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("first", ParamKind::Str, "given name"),
             ParamSpec::opt("last", ParamKind::Str, "family name"),
             ParamSpec::opt("org", ParamKind::Str, "organization"),
-            ParamSpec::opt("note", ParamKind::Str, "note"),
+            ParamSpec::opt("note", ParamKind::Str, "note, passed to Contacts as is; bite cannot read it back, so the reply does not show it"),
             ParamSpec::opt("emails", ParamKind::StrArray, r#"[{"label":"work","value":"a@b.c"}]"#),
             ParamSpec::opt("phones", ParamKind::StrArray, r#"[{"label":"mobile","value":"+1555…"}]"#),
             ParamSpec::opt("urls", ParamKind::StrArray, r#"[{"label":"home","value":"https://…"}]"#),
@@ -455,7 +456,7 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::opt("first", ParamKind::Str, "given name"),
             ParamSpec::opt("last", ParamKind::Str, "family name"),
             ParamSpec::opt("org", ParamKind::Str, "organization"),
-            ParamSpec::opt("note", ParamKind::Str, "note"),
+            ParamSpec::opt("note", ParamKind::Str, "not supported: refused with invalid_params, nothing changed (edit notes in Contacts)"),
             ParamSpec::opt("emails", ParamKind::StrArray, "replace all emails"),
             ParamSpec::opt("phones", ParamKind::StrArray, "replace all phones"),
             ParamSpec::opt("urls", ParamKind::StrArray, "replace all urls"),
@@ -470,21 +471,21 @@ pub static TOOLS: &[Tool] = &[
 
     // ─── Entity index ───────────────────────────────────────────────────────
     tn("index_rebuild", App::Index, "index.crawl",
-        "Rebuild/refresh the bite entity index for Mail. When the last crawl completed recently (within 7 days), runs a fast delta window covering only what changed since — pass full: true for the entire 30-day window + 10-day backfill schedule. Poll index_status for progress. Fast local search serves from the index once populated.",
+        "Rebuild/refresh the bite entity index for Mail. When the last crawl completed recently (within 7 days), runs a fast delta window covering only what changed since — pass full: true for the entire 30-day window + 10-day backfill schedule. no_body: true leaves Mail bodies out from now on, for every later pass (the indexer's included) until a rebuild with no_body: false; a crawl already running is stopped and started again, and while it holds index_status says mail_bodies: \"off\". Omitting no_body leaves that choice as it is. Poll index_status for progress. Fast local search serves from the index once populated.",
         ps![
             ParamSpec::opt("window_days", ParamKind::Int, "initial window in days (default 30; backfill continues in 10-day batches)"),
             ParamSpec::opt("mailbox", ParamKind::Str, "restrict crawl to one mailbox name"),
             ParamSpec::opt("full", ParamKind::Bool, "skip the delta fast path and replay the full 365-day schedule"),
-            ParamSpec::opt("no_body", ParamKind::Bool, "store mail metadata only — skip message bodies (data minimization)"),
+            ParamSpec::opt("no_body", ParamKind::Bool, "true: store mail metadata only, now and in every later pass (data minimization); false: store bodies again (a message that changes is read with its body; full: true reads them all); omitted: keep the current choice"),
         ]),
     t("index_status", App::Index, "index.crawl_status",
-        "Entity index state: rows per app, freshness, FTS index, pending crawl batches.",
+        "Entity index state: rows per app, freshness, FTS index, pending crawl batches; the crawl now (`crawl`, idle when none is alive) apart from the last one (`last_crawl`); `coverage` per source with the reason one is missing; the `indexer` and its next action; and a `hint` naming the command that fixes what needs a person.",
         &[]),
     t("index_crawl_cancel", App::Index, "index.crawl_cancel",
         "Cancel a running index crawl.",
         &[]),
     t("search", App::Index, "index.search",
-        "Unified full-text search across everything indexed by bite (Mail, Calendar, Reminders, Contacts, Notes). Served locally from the entity index — milliseconds, exact counts, no Apple Events.",
+        "Unified full-text search across everything indexed by bite (Mail, Calendar, Reminders, Contacts, Notes, Messages); each hit carries its app, container, title and a snippet. Served locally from the entity index — milliseconds, exact counts, no Apple Events.",
         ps![
             ParamSpec::req("query", ParamKind::Str, "full-text query"),
             ParamSpec::opt("app", ParamKind::Str, "scope to one app (mail/calendar/reminders/contacts/notes/messages)"),
@@ -514,6 +515,17 @@ pub static TOOLS: &[Tool] = &[
             ParamSpec::req("chat_id", ParamKind::Str, "chat id from messages_chats_recent"),
             ParamSpec::opt("limit", ParamKind::Int, "max messages (default 100, capped at 200)"),
         ]),
+];
+
+/// Helper methods the Rust side calls itself and never offers as MCP tools:
+/// the disk reads of Mail's metadata and messages. Each is answered by the helper from
+/// Mail's own database or with a `{"fallback": <reason>}`, and the tool of
+/// the same name in `TOOLS` (accounts, mailboxes, search, message get) asks one first.
+pub const INTERNAL_METHODS: &[&str] = &[
+    "mail.disk_accounts",
+    "mail.disk_mailboxes",
+    "mail.disk_messages_search",
+    "mail.disk_message_get",
 ];
 
 pub fn tools() -> &'static [Tool] {

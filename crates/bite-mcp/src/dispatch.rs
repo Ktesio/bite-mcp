@@ -50,7 +50,10 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
     match cli.cmd {
         Cmd::Mcp => Ok(mcp::serve()),
         Cmd::Setup { all_clients, yes } => setup::run(all_clients, yes),
-        Cmd::Doctor { fix, probe } => doctor::run(fix, probe, json_out),
+        Cmd::Doctor {
+            mail_disk: true, ..
+        } => doctor::mail_disk_schema(json_out),
+        Cmd::Doctor { fix, probe, .. } => doctor::run(fix, probe, json_out),
         Cmd::InstallHelper { force } => {
             let path = crate::helper::install_helper(force)?;
             println!("helper installed at {}", path.display());
@@ -85,8 +88,11 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                 println!("{}", bite_core::config::config_path().display());
                 Ok(0)
             }
+            // A config.toml that cannot be read says why, rather than
+            // printing the defaults it falls back to (int-qb8863#ac4).
             ConfigCmd::Get => finish(
-                serde_json::to_value(bite_core::config::Config::load()).unwrap_or(Value::Null),
+                serde_json::to_value(bite_core::config::Config::load_checked().map_err(cli_error)?)
+                    .unwrap_or(Value::Null),
             ),
             ConfigCmd::Set { key, value } => {
                 let mut cfg = bite_core::config::Config::load();
@@ -100,7 +106,14 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                             .map_err(|_| cli_error("timeout-secs must be a number"))?
                     }
                     "release-repo" | "release_repo" => cfg.release_repo = Some(value),
-                    _ => return Err(cli_error("unknown config key (default-calendar, default-mail-account, timeout-secs, release-repo)")),
+                    // A comma list of sources the indexer leaves out; an
+                    // empty value clears it (dec-ksw310).
+                    "index-exclude" | "index_exclude" => {
+                        let sources =
+                            bite_core::config::parse_exclusion(&value).map_err(cli_error)?;
+                        cfg.index_exclude = (!sources.is_empty()).then_some(sources);
+                    }
+                    _ => return Err(cli_error("unknown config key (default-calendar, default-mail-account, timeout-secs, release-repo, index-exclude)")),
                 }
                 cfg.save().map_err(|e| cli_error(e.to_string()))?;
                 println!("saved");
@@ -255,11 +268,11 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
         Cmd::Mail { cmd } => {
             let mut h = BridgeHandle::new();
             match cmd {
-                MailCmd::Accounts => finish(call(&mut h, "mail_accounts", json!({}))?),
+                MailCmd::Accounts => finish(mail_read(&mut h, "mail_accounts", json!({}))?),
                 MailCmd::Mailboxes { account } => {
                     let mut p = Map::new();
                     insert_opt(&mut p, "account", account);
-                    finish(call(&mut h, "mail_mailboxes_list", Value::Object(p))?)
+                    finish(mail_read(&mut h, "mail_mailboxes_list", Value::Object(p))?)
                 }
                 MailCmd::Search {
                     mailbox,
@@ -288,11 +301,7 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     insert_date(&mut p, "until", until)?;
                     insert_opt(&mut p, "limit", limit);
                     insert_opt(&mut p, "max_scan", max_scan);
-                    // fast path: entity index when populated (no helper spawn)
-                    if let Some(Ok(v)) = crate::index::try_search_local(&Value::Object(p.clone())) {
-                        return finish(v);
-                    }
-                    finish(call(&mut h, "mail_messages_search", Value::Object(p))?)
+                    finish(mail_read(&mut h, "mail_messages_search", Value::Object(p))?)
                 }
                 MailCmd::Get {
                     id,
@@ -303,7 +312,7 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     p.insert("id".into(), json!(id));
                     insert_opt(&mut p, "mailbox", mailbox);
                     insert_opt(&mut p, "account", account);
-                    finish(call(&mut h, "mail_message_get", Value::Object(p))?)
+                    finish(mail_read(&mut h, "mail_message_get", Value::Object(p))?)
                 }
                 MailCmd::Send {
                     to,
@@ -599,6 +608,43 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
             )?)
         }
 
+        Cmd::Daemon { cmd } => match cmd {
+            crate::cli::DaemonCmd::Run {
+                once,
+                interval_secs,
+            } => {
+                let (code, out) = crate::daemon::run(once, interval_secs)?;
+                finish(out)?;
+                Ok(code)
+            }
+            crate::cli::DaemonCmd::Install => {
+                let report = crate::login_item::install()?;
+                let code = finish(as_json(&report)?)?;
+                // After the JSON, so the note stays out of its way.
+                if let Some(note) = report.note {
+                    eprintln!("{note}");
+                }
+                Ok(code)
+            }
+            crate::cli::DaemonCmd::Uninstall => finish(as_json(crate::login_item::uninstall()?)?),
+            // Read-only, and it asks nothing of launchd: one JSON object,
+            // exit 0 whatever it says.
+            crate::cli::DaemonCmd::Status => finish(as_json(crate::login_item::agent_status())?),
+            // The one command that may show the Mail dialog: it prints its
+            // verdict, then a probe launchd started removes its own job, on
+            // every way out (a job left behind is started again every ten
+            // seconds): after printing, and through the guard on an error
+            // or a panic.
+            crate::cli::DaemonCmd::Probe => {
+                let _job = crate::probe::LeaveOnDrop::launchd();
+                let (code, out) = crate::probe::run();
+                let printed = finish(out);
+                crate::probe::leave_launchd();
+                printed?;
+                Ok(code)
+            }
+        },
+
         Cmd::Index { cmd } => {
             let h = crate::helper::BridgeHandle::new();
             match cmd {
@@ -607,6 +653,7 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     mailbox,
                     full,
                     no_body,
+                    with_body,
                 } => {
                     let mut p = Map::new();
                     insert_opt(&mut p, "window_days", window_days);
@@ -614,8 +661,12 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
                     if full {
                         p.insert("full".into(), json!(true));
                     }
+                    // Only an explicit flag sets the body choice; neither
+                    // leaves it as an earlier rebuild made it.
                     if no_body {
                         p.insert("no_body".into(), json!(true));
+                    } else if with_body {
+                        p.insert("no_body".into(), json!(false));
                     }
                     finish(crate::index::run_local_unwrapped(
                         "index_rebuild",
@@ -687,6 +738,45 @@ fn dispatch(cli: crate::cli::Cli) -> Result<i32, BiteError> {
             }
         }
     }
+}
+
+/// A report as the JSON `finish` prints.
+fn as_json<T: serde::Serialize>(report: T) -> Result<Value, BiteError> {
+    serde_json::to_value(report).map_err(|e| cli_error(e.to_string()))
+}
+
+/// One of the four Mail reads: the helper's disk method first
+/// (int-gjwx9v, int-p4r0ks), and on a fallback the existing path (the entity
+/// index for a search, then the live call) with `disk_fallback` added to its reply,
+/// or to the message of the error it ends in.
+fn mail_read(handle: &mut BridgeHandle, tool: &str, params: Value) -> Result<Value, BiteError> {
+    let token = match crate::maildisk::ask_handle(handle, tool, &params) {
+        Some(crate::maildisk::Outcome::Served(value)) => return Ok(value),
+        Some(crate::maildisk::Outcome::Fallback(token)) => Some(token),
+        None => None,
+    };
+    // fast path: entity index when populated
+    let indexed = if tool == "mail_messages_search" {
+        match crate::index::try_search_local(&params) {
+            Some(Ok(v)) => Some(v),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let value = match indexed {
+        Some(v) => v,
+        None => call(handle, tool, params).map_err(|mut e| {
+            if let Some(token) = &token {
+                e.0.message = crate::maildisk::error_message(&e.0.message, token);
+            }
+            e
+        })?,
+    };
+    Ok(match token {
+        Some(token) => crate::maildisk::annotate(tool, value, &token, false),
+        None => value,
+    })
 }
 
 /// Execute a registry tool through the bridge; retries once if the helper died.

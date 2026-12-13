@@ -11,8 +11,349 @@ it can ship.
 
 ## [Unreleased]
 
+### Fixed
+
+- The record of malformed lines skipped at ingest now outlives the server
+  process. The `last_errors` note was process-local — after a restart the
+  note was gone while the skipped records were still missing from the
+  index, and the batch files had been deleted. Every ingest that skips
+  lines now persists a 0600 `ingest-stats.json` in the private data dir
+  (total skipped lines, number of affected ingests, time of the last
+  skip, and the batch file basenames with line numbers — never line
+  content), and `index_status` reports it as `skipped_malformed_total`
+  and `skipped_malformed_recent` beside the process-local note. `bite
+  index wipe` deletes the record; a global `bite index rebuild --full`
+  resets it (every line is re-crawled and re-counted), while a
+  `--mailbox` rebuild keeps it — the other mailboxes' skipped lines are
+  still missing.
+
+## [v0.7.0] - 2026-12-13
+
 ### Added
 
+- Disk reads find a message's file under both numbers Mail names files
+  with, the IMAP uid (`remote_id`) and the row id, and use a file only when
+  its own headers show it is that message: the same Message-ID as Mail's
+  database stores, or, where either has none, the same date (within a
+  second), sender and subject. Otherwise `mail get` falls back to Apple
+  Events, and the indexer leaves the body out and tries again later.
+  `bite-crawl --mail-disk-probe --emlx-census` prints the shape of Mail's
+  folders, with every name replaced by its class, for when files are not
+  found (#132).
+- `BITE_MAIL_DISK=0` (or `off`, `false`, `no`) turns the disk path off for
+  the processes that have it in their environment: a `bite` command, a
+  `bite mcp` server started with it, and a crawl that server starts. They
+  then read Mail through Apple Events as before, and tool replies carry no
+  `disk_fallback`. It is for comparing the two paths side by side and for
+  support. The indexer runs under launchd, which does not pass on a shell's
+  environment, so the variable does not reach it: to stop the indexer's
+  disk reads, remove Full Disk Access from the `bite` that `bite daemon
+  status` names under `program` (#131).
+- The indexer reads Mail from Mail's own database and message files when it
+  can: a Mail pass takes seconds, with the bodies in the full-text index, no
+  Apple Event and no running Mail, and a fresh index is complete after one
+  pass with no 365-day backfill. A message that is moved or deleted in Mail
+  is moved or removed in the index at the next pass (new: nothing removed
+  rows before). `coverage.mail` says how Mail was read: `source` is `disk` or
+  `apple_events` (null when unknown) and `source_reason` names why it fell
+  back (no Full Disk Access for the indexer, an unknown layout, account names
+  that cannot be read, a snapshot that cannot be written). When the disk path
+  stops being ready the next pass is the Apple Events crawl as before, and
+  the disk pass resumes by itself when it is ready again. Needs Full Disk
+  Access for `bite` (`bite doctor --fix` opens the pane); without it nothing
+  changes. A disk record leaves a `junk` flag unset, so a message the Apple
+  Events crawl had marked junk loses that mark (#130).
+- `mail_message_get` now reads the message from its own file on disk when it
+  can: the headers, the plain-text body and the attachment names, with a
+  `size` on each, in the shape it always had plus `source: "disk"`. It needs
+  no running Mail. A partly downloaded file (`.partial.emlx`, which Mail
+  writes for most new messages) is read when it holds the message's text,
+  and the reply then says `partial: true`; an attachment Mail has not
+  downloaded is still listed, with an estimated size. A partial file without
+  the text, a
+  missing one (a message not downloaded yet), an unreadable or malformed
+  one, a message that is not in Mail's database,
+  or a `mailbox` or `account` that does not match the message falls back to
+  Apple Events with `disk_fallback` naming the reason (`partial`, `missing`,
+  `unreadable`, `malformed`, `too_large`, `truncated`, `unsupported`, or
+  one of the earlier ones) and `source: "apple_events"`. The file is read
+  with hard limits on size, depth and parts, never written, and never
+  followed out of Mail's folder.
+  Saving an attachment still goes through Apple Events; check an attachment's
+  `index` against its `name` before saving one from a disk answer. `bite-crawl
+  --mail-disk-probe --emlx` prints, for the newest few messages, whether
+  their file was found and only the shape of its path (#128).
+- `mail_accounts`, `mail_mailboxes_list` and `mail_messages_search` now ask
+  Mail's own database first: read-only, in milliseconds, and with the Mail
+  app closed. A served answer has the same fields as before plus
+  `source: "disk"`. When the database cannot be used for that call (no Full
+  Disk Access, no Mail folder, a layout bite does not know, a database that
+  cannot be opened, a query error, account names that cannot be read, a
+  `body` filter, or a helper that died or hung) the call runs exactly as it
+  did and the reply carries `disk_fallback` with the reason, so nothing
+  errors that did not before; `mail_accounts` and `mail_mailboxes_list`
+  answered by Apple Events say `source: "apple_events"`. The agent app that
+  runs `bite mcp` needs Full Disk Access for the disk path; without it
+  everything keeps working through Apple Events. Every write stays on
+  Apple Events; message bodies are read from disk since #128 and the index
+  is filled from disk since #130, both above (#127).
+
+- `bite doctor` says whether Mail's own database can be read on disk, in a
+  `mail disk reads` line: ✓ when it can, ○ otherwise (no Full Disk Access,
+  no Mail folder, or a layout bite does not know), never a failure, so the
+  exit code does not change. It gives this terminal's view and the
+  indexer's, which the crawl worker records at the start of every pass;
+  `bite doctor --json` carries both as `mail_disk: {terminal, indexer}`,
+  and `bite index status` the indexer's as `mail_disk`, with a hint for no
+  access or an unknown layout only when nothing else needs a person.
+  `bite doctor --fix` opens the Full Disk Access pane when the indexer has
+  no access. `bite doctor --mail-disk` prints the database's shape to
+  attach to an issue: table and column names, row counts and timings,
+  never a message, address, subject, path or account (`bite-crawl
+  --mail-disk-probe --schema` underneath) (#124).
+- `mail_messages_search` declares its `mailbox` parameter over MCP (the
+  CLI's `--mailbox` keeps its `INBOX` default). When Mail's own database
+  answers, a search with no `mailbox` covers every mailbox of every account
+  (of `account` when one is given), as the index did in 0.6.1, and a named
+  mailbox is that name in every account (or in `account`); a mailbox whose
+  account the Accounts database does not name is left out instead of
+  failing the search. A named mailbox includes the messages labelled into
+  it: Mail keeps a Gmail INBOX's or label's messages in All Mail, so a
+  search of a Gmail INBOX found nothing before; they now come back once
+  each, newest first, under the mailbox asked for, and the count counts
+  them. A search with no `mailbox` lists each message once, under its own
+  mailbox. Each disk result also names its `account`; pass it back with
+  `mailbox` to `mail_message_get`, `mail_reply`, `mail_move`, `mail_mark` or
+  `mail_delete`. `mail_message_get` from disk accepts a `mailbox` the
+  message is labelled into, and the Apple Events lookup tries a `mailbox`
+  given without `account` in every account before it gives up. A count that
+  runs out of time after the page was read leaves `count` out and says
+  `truncated: true` instead of falling back. The Apple Events fallback still
+  searches one mailbox, INBOX when none is named. On a 100,000-message
+  fixture an every-mailbox search reads through the index and never scans
+  the messages table, and a Gmail INBOX of 5,000 labelled messages reads
+  those 5,000 through the labels' index, not the 100,000.
+
+### Changed
+
+- Upgrading from 0.6.x: after `cargo install bite-mcp`, run
+  `bite install-helper --force` (a running indexer does it itself);
+  otherwise the old helper stays, and the disk reads above need the new one.
+
+### Fixed
+
+- `bite index rebuild --no-body` (`index_rebuild` with `no_body: true`) now
+  keeps bodies out for good: the choice is remembered in a `mail-no-body`
+  marker in the data dir, so the indexer's next pass, a server's lazy crawl
+  and every later one start with `--no-body` too, where before the next
+  normal pass read every body back. While the marker is there every staged
+  Mail record is stored without its body, whatever staged it (a crawl that
+  was already running, a batch staged before), and the rebuild stops a
+  crawl that is running so its own pass starts. A message that changes
+  while bodies are off is stored again without its body. `bite index
+  status` says `mail_bodies: "off"` while it holds. Only an explicit request
+  for bodies removes it: `bite index rebuild --with-body` (new), or
+  `no_body: false`; a rebuild that does not say keeps it, and `bite index
+  wipe` keeps it too. With bodies back, a message is read with its body
+  when it next changes in Mail; `bite index rebuild --full --with-body`
+  reads them all.
+- `bite index wipe` also removes the disk pass's `mail-disk-snapshot.bin`
+  (row numbers, mailboxes, account names and dates of the indexed mail) and
+  its `mail-disk-suspicious` counter, so a wipe leaves a clean slate. It
+  first stops a running crawl and waits for it, so the crawl cannot write
+  its state or the snapshot back, and says `crawl_still_running` when it
+  could not.
+
+- `contacts_search`, `contacts_get` and the other Contacts tools no longer
+  crash the helper: a search that found someone aborted it, because bite
+  asked macOS for each contact's note, which needs an entitlement bite does
+  not have. Contacts now come back without their notes, and
+  `contacts_update` with a `note` is refused with `invalid_params` before
+  anything changes (edit the note in Contacts). `contacts_create` still
+  passes a note on to Contacts, without showing it in the reply.
+- A Mail account set up under another account (an IMAP account under a
+  Google or iCloud account, say) is no longer left out of disk reads: its
+  name and address sit on the parent account, so `mail_accounts`,
+  `mail_mailboxes_list` and `mail_messages_search` skipped its mailboxes,
+  and asking for it by name fell back to Apple Events. The name and address
+  are now taken from the parent when the account's own are empty, and an
+  account with no description at all is named by its address, so only a
+  removed account's mailboxes are left out.
+- When a disk read of Mail falls back to Apple Events and that then fails,
+  the error now also says `disk_fallback: <token>`, so you can see why the
+  disk was skipped and not only that Mail did not answer.
+- A fresh indexer's first crawl is no longer held back by a failure count an
+  older bite left behind: upgrading from 0.3.0 kept `failures: 34` in the
+  crawl state, so the new daemon reported `backoff` and would have waited up
+  to 24 hours before its first crawl. Until a daemon has started a crawl on
+  an install, the crawl state's count does not gate it (the spacing, a block
+  and a cancel still do), `bite index status` says the same, and a crawl that
+  ends done still resets the count (#125).
+
+## [v0.6.1] - 2026-12-10
+
+### Added
+
+- A source can be left out of the index and of `coverage.complete`:
+  `bite config set index-exclude notes,messages` (any of `calendar`,
+  `reminders`, `contacts`, `notes`, `messages`; Mail is the index and
+  cannot be left out; an empty value clears it). The crawl is started
+  with `--skip-mirrors`, `bite index status` lists the source as
+  `excluded` and ignores it for `complete`, so someone who never opens
+  Notes can reach `complete: true`. Rows already indexed stay searchable
+  (`bite index forget --app notes` removes them). The setting is read
+  from `config.toml` on its own, so a typo in another key cannot reopen a
+  source; a `config.toml` that is not valid leaves all five optional
+  sources out until it is fixed, and `bite doctor --fix` no longer asks
+  for a permission for a source left out (#122).
+
+### Changed
+
+- A Mail backfill window in which a mailbox was walked and another was
+  skipped on three crawls in a row is now crossed and recorded
+  (`coverage.mail.backfill_gaps`), so one unreadable mailbox no longer
+  keeps the 365-day backfill, and so `coverage.complete`, from finishing;
+  `bite index status` says how many windows were crossed and that their
+  older mail is not indexed, and `bite index rebuild --full` tries them
+  again. A window in which nothing was walked (Mail busy or down) never
+  counts toward the three (#122).
+
+## [v0.6.0] - 2026-12-10
+
+### Added
+
+- The indexer keeps going through failures until every source is complete,
+  with nobody moving a file. Its ticks keep to the wall clock, so a wake
+  from sleep ticks at once and a clock step starts at most one crawl; a
+  killed daemon is relaunched by launchd and its first tick resumes beside
+  a crawl that is still alive instead of starting a second. When the crawl
+  worker is missing or was installed by another bite, a tick installs it
+  (`bite install-helper --force`, as a child it watches, so a Swift build
+  never stops the heartbeat); a failed install is in the heartbeat, on the
+  retry ladder (15 minutes doubling to the cap) and shown by `bite index
+  status` with the command to run. An index store that cannot be opened
+  is moved aside and kept as `index.lance.corrupt-<ms>`, an empty one is
+  built, forgotten scopes stay forgotten and the status says `rebuilt`; a
+  crawl state whose contents are bad (not JSON, no state, a link or a
+  folder, far too large) is moved aside after one interval and a full
+  crawl follows; a read that fails for another reason is never moved. Mail's backfill resumes from a cursor in the crawl
+  state (`backfill_edge_ms`) and reaches the 365-day horizon on its own,
+  with no `bite index rebuild --full`; the status says `backfill_pending`
+  until it has, and `coverage.complete` now stays true through the next
+  delta crawl and turns false only when a pass has been missed for an
+  hour. An end-to-end test walks a 48-hour timeline of stalls, denials,
+  crashes, wakes and a corrupt store with the stand-in worker, and ends
+  complete with never more than one crawl alive (#119).
+
+- Notes and Messages are indexed and kept current by the same pass that
+  crawls Mail, Calendar, Reminders and Contacts, so `search` finds them
+  from the index and `bite index status` counts them under `per_app` and
+  `coverage`. The Notes mirror reads folders and notes through Apple
+  Events, never launches Notes (a closed Notes reads `app_not_running`),
+  and strips the HTML body to text. The Messages mirror opens
+  `~/Library/Messages/chat.db` read-only, in pages, and needs Full Disk
+  Access for the indexer's program: macOS offers no way to ask for it, so
+  `bite doctor --fix` opens the pane and the status says what to add
+  (`full_disk_access`), and `bite daemon status` now names that `bite`
+  under `program`. Later passes read only what is newer than the
+  mirror's own watermark (messages also by ROWID, so rows an iCloud
+  backfill adds with old dates are read), `bite index rebuild --full`
+  reads everything, and a mirror that cannot read says why and never
+  stops the crawl or the other sources. A message deleted or unsent after
+  it was indexed stays until a wipe and a full rebuild. `bite doctor
+  --fix` now asks for Notes automation too (#118).
+
+- A crawl that cannot reach Mail now says why and stops waiting. The worker
+  checks access before it sends anything, with a call that cannot raise a
+  dialog, and writes `blocked` with a `reason` (`needs_permission`,
+  `mail_not_running`) and the `probe` that found it, once, where it used
+  to retry every minute for a day in `waiting_mail`. A block is not a
+  failure and engages no backoff. The indexer checks again by itself,
+  every 2 minutes while Mail is closed, every 5 for a missing permission
+  and every 15 for any other reason, and carries on the moment access is
+  there; bite never opens
+  Mail. `bite index status` names the reason and the fix. `bite doctor`
+  reports the block and exits 2 while it lasts; `bite doctor --fix` opens
+  the Settings pane and has launchd run the new `bite daemon probe` as
+  the indexer, the one command that asks for Mail, Calendar, Reminders
+  and Contacts, so the grant lands on the program that crawls and not on
+  your terminal. The Calendar, Reminders and Contacts mirrors no longer
+  ask for access from a background process either, and plain `bite
+  doctor`'s crawler Mail check no longer prompts. A Mail that is open
+  but slow keeps its bounded wait and ends in `failed` (#117).
+
+- `bite index status` and the `index_status` tool report what is happening
+  now and what is missing. `crawl` is a live crawl or `idle`, and what a
+  dead crawl left is `last_crawl` with its age: a crawl dead for eleven
+  days no longer shows as `waiting_mail`, attempt 272. `coverage` lists
+  Mail, Calendar, Reminders, Contacts, Notes and Messages with their rows,
+  whether each is synced and, when not, why (`needs_permission`,
+  `stale`, `never_crawled`, and the others docs/protocol.md
+  lists); Mail also carries its watermark and its indexed span against the
+  365-day horizon, and `coverage.complete` is true only when every source
+  is synced and the Mail watermark is within the refresh interval.
+  `indexer` is always there: installed or not, alive, `by_hand`, `idle`,
+  `running`, `blocked` or `backoff`, the last tick, and `next`, the action
+  the daemon takes and when, from the same rules a tick follows. A `hint`
+  names the first thing a person can fix and its command (`bite daemon
+  install`, `bite doctor --fix`, `bite index rebuild --full`), and is
+  absent when the index is complete and current. The crawl worker records
+  how each of the Calendar, Reminders and Contacts mirrors ended in
+  `crawl-state.json`, which is what the coverage reasons are read from.
+  docs/protocol.md has the shape and a test fails when it and the output
+  disagree; docs/configuration.md says how to read it (#115).
+
+- `bite daemon status` and `bite doctor` say when the daemon that is alive
+  was run by hand: `by_hand` is a key of both. With the indexer registered
+  and its daemon run by hand, `bite doctor` counts it as a problem, since
+  launchd's own copy gives way to it every few seconds; under no login
+  item it stays a warning (#115).
+
+- `bite daemon install`, `bite daemon uninstall` and `bite daemon status`
+  register the indexer as a login item, remove it and report it. The
+  login item is a per-user launchd agent that starts `bite daemon run`
+  at login and starts it again whatever it exited with, so the index
+  stays current while no client is open and comes back after logout,
+  login and a crash. It runs the `bite` that installed it, by its
+  absolute path, so macOS permission grants attach to one identity, and
+  only a `bite` that root or this account alone can change, on a volume
+  that does not ignore ownership, is registered. `install` writes its plist under `~/Library/LaunchAgents`
+  only when its text differs, and asks launchd to register it only when
+  launchd does not already hold that text: a second run changes no file
+  and makes no bootstrap call. What launchd answers is read for what it
+  is: a refusal is reported in launchd's words and never leaves a
+  half-done registration or removal behind. `status` prints one JSON
+  object with `installed`, `alive`, the running daemon's `pid` and
+  `version`, and a `state`. Where there is no launchd the commands say
+  so instead of looking for it; root over another account's home
+  folder, or an account with no desktop session, is refused (#114).
+
+- `bite daemon run [--once] [--interval-secs N]` keeps the entity index
+  current with no MCP client open and no command run. Until now a crawl
+  started only when a Mail search reached an MCP server (at most once
+  per 15 minutes per server, once the crawl state was 24 h old) or when
+  someone ran `bite index rebuild`, and staged batches were ingested
+  only when a server touched the index, so with every client closed the
+  index went stale until a person rebuilt it by hand. The daemon is a
+  loop of ticks (every 60 s by default; `--once` runs one and prints its
+  heartbeat): it starts a crawl when one is due the way `index rebuild`
+  does, waits up to 10 s for it so a short crawl is ingested by the same
+  tick, ingests what is staged, folds the full-text index once the crawl
+  has settled, and writes a heartbeat, `indexer-state.json` in the data
+  dir. A crawl is due when the last completed crawl is 15 minutes old or
+  there is none, the crawl state is a whole interval old, the daemon has
+  not started a crawl inside that interval, and a failing crawl has
+  waited out its backoff: after five consecutive failures the interval
+  doubles with each further one, up to `auto_refresh_hours`, so an hour
+  of Mail being closed no longer costs a day of indexing. That spacing
+  is also the whole of a cancel's hold. A crawl that ends without
+  writing a terminal state counts as a failure. One daemon runs per
+  data dir: a second exits 1 at once and names the holder. SIGTERM and
+  SIGINT stop it cleanly (exit 0), also mid-tick; a second signal ends
+  a daemon that is stuck in a long step. `--once` exits 1 when the tick
+  could not do what it decided, and 3 when it was stopped before it
+  could finish. A heartbeat that cannot be written is reported on stderr
+  and does not end the daemon.
 - `bite index unforget --app <name> [--container <name>]` lifts the purge
   record of ONE scope, so a deliberately purged mailbox or container can
   be indexed again without `bite index wipe` dropping every other purge
@@ -143,6 +484,67 @@ it can ship.
 
 ### Changed
 
+- `bite setup` now registers the indexer as a login item, right after
+  the helper. Nothing is registered at the OS level until `bite setup`
+  or `bite daemon install` runs. The indexer's first crawl starts at
+  once, so Mail indexing, and its one-time automation prompt, begin
+  right after setup instead of after a first search. When the
+  registration is refused, setup prints the error and exits 2; a
+  platform without launchd is a note, not a failure. Run with `sudo`
+  over another account's home folder, `bite setup` now refuses before
+  it writes anything (it used to leave a root-owned helper behind)
+  (#114).
+
+- `bite doctor` lists the indexer with its state and names
+  `bite daemon install` when it is not installed. Not installed is a
+  warning that is not counted: without the login item the lazy spawn
+  still refreshes the index. Registered with no daemon running is a
+  problem (exit 2), with the `launchctl print` line that says why. Its
+  `--json` report gains `indexer`, the object `bite daemon status`
+  prints (#114).
+
+- While the indexer is on duty (registered as a login item, with its
+  daemon alive and ticking, or only just registered), a Mail search
+  through
+  `bite mcp` starts no crawl: the daemon starts them on its own clock,
+  and a server starting one beside it would race the daemon for Mail.
+  Registered with no daemon running, or with nothing registered, a
+  search starts one as before (#114).
+
+- `bite daemon run` exits at its next tick when the `bite` on disk is
+  not the file it started from, so launchd starts the new one after an
+  upgrade. The heartbeat it leaves says so under `detail.stepped_aside`
+  and names the version that wrote it; under `--once` that run exits 3.
+  A `bite` that was deleted, with nothing in its place, does not end
+  the daemon, and three step-asides in a row before any tick end the
+  checking, so no filesystem can keep the indexer restarting
+  (#114).
+
+- `index_status` gains `indexer` once a daemon has ticked: the last
+  tick's time and age, its action (`spawned`, `ingested`, `waited`,
+  `none`), the daemon's pid and bite version, when a daemon last started
+  a crawl, how many starts ended without a terminal state, what the tick
+  did, and `alive`, whether that pid is still a running `bite daemon
+  run` (the executable's name and the adjacent arguments `daemon run`
+  both checked through `ps` from absolute paths, and reported alive when
+  no probe could run). Until then the key is absent, so healthy output
+  is unchanged. `index_wipe` forgets the heartbeat.
+- The crawl liveness probe (`crawl.alive`, the live-mail gates,
+  `index_rebuild`'s already-running check) no longer mistakes two things
+  for a dead crawl or for a live one. A crawl that has finished but not
+  yet been collected by its parent is not a live crawler (on Linux it
+  kept its name, and a process that keeps running was waited on for
+  good). A pidfile written under two seconds ago is not cleared while
+  its pid is alive: until a new crawl's exec completes it shows the
+  spawner's name, and a probe in that window deleted the pidfile and
+  left a live crawl nobody could see. Two spawners no longer start two
+  crawls together (a lock, `.spawn.lock`, covers the check and the
+  start; bulk jobs take it too), a crawl whose pidfile cannot be written
+  is stopped again, `index_rebuild` reports an ingest it did itself
+  under `ingested` when it took batches, and a crawl starts in a process
+  group of its own, so it outlives the process that started it.
+- `crawl.pid`, `.daemon.lock`, `.spawn.lock` and `indexer-state.json`
+  are created 0600 and are covered by the data-dir privacy sweep.
 - Staged batch ingest no longer holds every parsed record of the crawl in
   memory before the first write. `ingest_staged` makes two passes over the
   staged `*.jsonl` files: a key pass that parses each line (so malformed
@@ -183,6 +585,20 @@ it can ship.
 
 ### Fixed
 
+- Opening the entity index from two processes at once on a fresh data
+  dir (the indexer's first tick beside a first `bite index status`) no
+  longer fails one of them with `Table 'entities' already exists`: the
+  process that creates the table second now finds it there (#114).
+- `bite index rebuild --mailbox <name>` no longer moves the global mail
+  watermark (`mail_completed_at`). The filter covered one mailbox, but the
+  job's done write stamped the one watermark every crawl shares, so the next
+  delta crawl started two days back from THAT run and never crawled mail
+  that had arrived in the other mailboxes since the last complete crawl —
+  a silent gap in `search` and `messages_search` until the next full crawl.
+  A filtered crawl now keeps the watermark where it was (and leaves it unset
+  on a never-crawled install), so the next crawl still deltas from the last
+  complete one; the filtered rebuild is again a safe way to re-index one
+  mailbox.
 - One malformed line no longer quarantines the whole staged batch. Ingest
   stopped at the first line that failed to parse as a record and moved the
   entire batch file to `batches/quarantine/`, so every other valid record
@@ -198,21 +614,8 @@ it can ship.
   skips does not read as a single missing record), since the batch file
   is deleted once ingested and the callers discard the ingest output —
   without it a skipped record left no trace a client of the same process
-  could see. The note is process-local; the durable record that survives a
-  restart is the next entry.
-- The record of malformed lines skipped at ingest now outlives the server
-  process. The `last_errors` note was process-local — after a restart the
-  note was gone while the skipped records were still missing from the
-  index, and the batch files had been deleted. Every ingest that skips
-  lines now persists a 0600 `ingest-stats.json` in the private data dir
-  (total skipped lines, number of affected ingests, time of the last
-  skip, and the batch file basenames with line numbers — never line
-  content), and `index_status` reports it as `skipped_malformed_total`
-  and `skipped_malformed_recent` beside the process-local note. `bite
-  index wipe` deletes the record; a global `bite index rebuild --full`
-  resets it (every line is re-crawled and re-counted), while a
-  `--mailbox` rebuild keeps it — the other mailboxes' skipped lines are
-  still missing.
+  could see. The note is not persisted: it is gone after a restart, while
+  the missing records are not.
 - The spawn/rebuild ingest (`ingest_pending`) released the store's writer
   lock before its merge-inserts and FTS optimize ran: the `WriteGuard`
   was scoped to the match arm that acquired it, so another bite process's
@@ -328,7 +731,15 @@ it can ship.
 
 ### Security
 
-- `Cargo.lock` pinned `url` 2.5.8, which carries the published RustSec
+- `Cargo.lock` pinned `serde_json` 1.0.154, which carries two published
+  RustSec advisories: RUSTSEC-2026-0649 (deserializing `RawValue` from a
+  map skips JSON validation) and RUSTSEC-2026-0650 (parsing a `Value`
+  from untrusted input can overflow the stack). Unlike the quinn pins
+  below, `serde_json` is a direct dependency of four workspace crates,
+  so the unpatched code is in every shipped binary, and the advisories
+  had turned the audit lane red on `main`. The lock now pins
+  serde_json 1.0.157, the patched release.
+
   advisory RUSTSEC-2026-0592: a stack overflow in `Url::origin()` on
   nested `blob:` URLs (advisory dated 2026-11-20). No workspace crate
   calls `Url::origin()` (or constructs a `url::Url` at all) — but unlike

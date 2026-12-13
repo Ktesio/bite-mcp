@@ -1,0 +1,15 @@
+# `ktb check --confirm ctl-f5x5c5`: still true for these files as they are.
+id = "ctl-f5x5c5"
+date = "2026-12-08"
+note = "Still true. This slice's four allowances in login_item.rs went when their callers landed; what remains is the shared test module in tests/common and part 1's daemon_alive, each with a reason that names no later task."
+
+[files]
+"crates/bite-mcp/src/cli.rs" = "4c331d368d5ea9c37f4db72dc202003088632a07"
+"crates/bite-mcp/src/daemon.rs" = "03ada019361f726a78b0e5b9ae0c165735d40f7b"
+"crates/bite-mcp/src/dispatch.rs" = "7f0b91fc3d78a8b5c286161b3ab9fd75501062d0"
+"crates/bite-mcp/src/doctor.rs" = "2ca835a42120eca6d234e473d824cd7cb4bd9adb"
+"crates/bite-mcp/src/index.rs" = "89ce5bd8c44048f8b9a38d7e7a6264c12613eae5"
+"crates/bite-mcp/src/login_item.rs" = "047437fe5fe5a3016fc492a9cc521af7f5696ad5"
+"crates/bite-mcp/src/main.rs" = "f83ea00e870a0009d7c405785259460b0ebece01"
+"crates/bite-mcp/src/setup.rs" = "a44fcf03837020c817f402ccfb81a6e624ed830d"
+"crates/bite-mcp/src/toolchain.rs" = "7b740e9c54b943724c97221cdb2d97a596d12b41"

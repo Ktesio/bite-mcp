@@ -1,0 +1,8 @@
+# `ktb check --confirm dec-265kh7`: still true for these files as they are.
+id = "dec-265kh7"
+date = "2026-12-08"
+note = "Not built yet: the login item is the next intent; nothing in this slice contradicts it"
+
+[files]
+"crates/bite-mcp/src/cli.rs" = "851028ab896a5a1deaa936322abc6f3e3c28a32a"
+"crates/bite-mcp/src/index.rs" = "ea824bf9e5c2d5895cb01ddd6e0eb81f5491d56c"

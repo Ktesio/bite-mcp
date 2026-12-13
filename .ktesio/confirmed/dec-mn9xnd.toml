@@ -1,0 +1,7 @@
+# `ktb check --confirm dec-mn9xnd`: still true for these files as they are.
+id = "dec-mn9xnd"
+date = "2026-12-08"
+note = "Still true: signal handling is untouched; the step-aside check sits behind the stop check."
+
+[files]
+"crates/bite-mcp/src/daemon.rs" = "03ada019361f726a78b0e5b9ae0c165735d40f7b"
