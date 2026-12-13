@@ -11,6 +11,8 @@ it can ship.
 
 ## [Unreleased]
 
+## [v0.7.0] - 2026-12-13
+
 ### Added
 
 - Disk reads find a message's file under both numbers Mail names files
