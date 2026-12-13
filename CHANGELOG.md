@@ -11,6 +11,8 @@ it can ship.
 
 ## [Unreleased]
 
+## [v0.7.0] - 2026-12-13
+
 ### Added
 
 - Disk reads find a message's file under both numbers Mail names files
@@ -153,6 +155,14 @@ it can ship.
   `contacts_update` with a `note` is refused with `invalid_params` before
   anything changes (edit the note in Contacts). `contacts_create` still
   passes a note on to Contacts, without showing it in the reply.
+- A Mail account set up under another account (an IMAP account under a
+  Google or iCloud account, say) is no longer left out of disk reads: its
+  name and address sit on the parent account, so `mail_accounts`,
+  `mail_mailboxes_list` and `mail_messages_search` skipped its mailboxes,
+  and asking for it by name fell back to Apple Events. The name and address
+  are now taken from the parent when the account's own are empty, and an
+  account with no description at all is named by its address, so only a
+  removed account's mailboxes are left out.
 - When a disk read of Mail falls back to Apple Events and that then fails,
   the error now also says `disk_fallback: <token>`, so you can see why the
   disk was skipped and not only that Mail did not answer.

@@ -1,5 +1,81 @@
 # Release Notes
 
+## v0.7.0 - 2026-12-13
+
+This release reads Mail from Mail's own files. With Full Disk Access, account and mailbox lists, search and get come from Mail's database and message files, read-only, in milliseconds and with Mail closed; without it everything still works through Apple Events, which also carry every write. The indexer does the same: a Mail pass takes seconds, bodies included, with no 365-day backfill. On a 100,000-message test fixture a search of the inbox runs 25 database statements and reads no file, where the Apple Events path needs 227 events (807 when a filter matches far back), and a get runs 21 statements and reads one file, where Apple Events needs 22 to 221.
+
+Also fixed: a contact search that found someone no longer crashes the helper (contact notes are no longer returned); `bite index rebuild --no-body` now keeps bodies out until you ask for them again; `bite index wipe` removes everything it says it does; and a search with no mailbox covers every mailbox.
+
+Upgrading from 0.6.x: after `cargo install bite-mcp`, run `bite install-helper --force`, or the old helper stays.
+
+Not yet verified on a real Mac: that the id a disk search returns is the id Mail's Apple Events use (Mail did not answer Apple Events on the test Mac), and how files are named for mail outside IMAP accounts. Disk-indexed messages carry no junk flag.
+
+### Commits
+- [`77b113d`](https://github.com/Ktesio/bite-mcp/commit/77b113d0a659df22c04744b8db470673837a9e01) test: cite the goal's own acceptance checks where the tests already cover them
+- [`3d47cb6`](https://github.com/Ktesio/bite-mcp/commit/3d47cb6eefd05ddcedbd7dae6fafdd128b5bf38c) docs(ktesio): the 32 assumptions of the indexer goal, accepted as they are
+- [`5c4a1a8`](https://github.com/Ktesio/bite-mcp/commit/5c4a1a8f0ffdcf0c8fc100ac280bb17d862df220) Merge pull request #123 from Ktesio/chore/cite-goal-checks
+- [`54866e9`](https://github.com/Ktesio/bite-mcp/commit/54866e96412c0bf2ed7c09fd7fcfdd1f3191cb31) feat(mail): bite-crawl can tell whether Mail's own database is readable, and prints its shape without any value
+- [`1b68b49`](https://github.com/Ktesio/bite-mcp/commit/1b68b49d63634be7f9963732e2b145ed90b66b86) docs(ktesio): the shape of the Mail-from-disk goal (left out of 54866e9)
+- [`29603d1`](https://github.com/Ktesio/bite-mcp/commit/29603d1ddd211d3383ad3392af45d78574976d66) feat(doctor): bite index status and bite doctor report whether Mail's own database can be read, and --mail-disk prints its shape
+- [`5beebaa`](https://github.com/Ktesio/bite-mcp/commit/5beebaa59e4c6499fcb20824adebee691047e160) fix(mail): follow-up on the disk probe from its review: it is bounded, stays inside Mail's folder, and a stale state cannot linger
+- [`d96d9af`](https://github.com/Ktesio/bite-mcp/commit/d96d9af4d63628a8ae65e801e6bfed25e081e05e) Merge pull request #124 from Ktesio/feat/mail-disk-probe
+- [`60eed63`](https://github.com/Ktesio/bite-mcp/commit/60eed63cb3e5a1e2b6cedf8784c398a91719a417) fix(daemon): a fresh daemon's first crawl is not held back by a failure count an older bite left behind
+- [`3d78ca2`](https://github.com/Ktesio/bite-mcp/commit/3d78ca2e95bcc4c20e6c612edc3ec5d0ae53fbf7) docs: the changelog entry for the first-crawl fix, and the verified-on-a-real-Mac decision
+- [`47d5816`](https://github.com/Ktesio/bite-mcp/commit/47d58168806f40f04874a769903889f0e1931a78) chore(ktb): update the installed ktb skills from 0.0.27 to 0.0.31
+- [`4420a9b`](https://github.com/Ktesio/bite-mcp/commit/4420a9b0b5124bc9cb83b816bb9c5cbb8da4fed2) Merge pull request #125 from Ktesio/fix/first-crawl-old-failures
+- [`6ae7c81`](https://github.com/Ktesio/bite-mcp/commit/6ae7c8182729c8a533c12e7f93feed8e77809ba8) Merge pull request #126 from Ktesio/chore/ktb-0.0.31
+- [`b0a1a29`](https://github.com/Ktesio/bite-mcp/commit/b0a1a2991bdf00dc0e87e8f429d99d8e3c983afc) feat(mail): a reader of Mail's own database for accounts, mailboxes and message search, read-only, with the real macOS 27 layout
+- [`0bab71b`](https://github.com/Ktesio/bite-mcp/commit/0bab71ba877fb04e6481cd20e2339159e0e44432) fix(mail): the disk reader follow-up from its review: whole subjects, one mailbox like Apple Events, names only where needed, a snapshot, Unicode filters
+- [`6452526`](https://github.com/Ktesio/bite-mcp/commit/64525262ba0a1c97a04b8cb4c825ce590536e1dc) feat(mail): helper methods that answer accounts, mailboxes and message search from Mail's database, or say why not
+- [`b9e3591`](https://github.com/Ktesio/bite-mcp/commit/b9e359170636c79ad2249013e7c5596239c8acc6) feat(mail): accounts, mailboxes and message search ask Mail's database first, and say why when they fall back
+- [`e953a16`](https://github.com/Ktesio/bite-mcp/commit/e953a1693a08146622d2d97ab77973b8d0a75e26) fix(mail): the disk wiring follow-up from its review: a dead helper is replaced before the fallback, only known reasons pass, the tools say what they do
+- [`73a1bae`](https://github.com/Ktesio/bite-mcp/commit/73a1baee7d34c5ca1b697dd89849720bd28e4341) docs: the Mail tools answered from Mail's database: the changelog entry, the protocol keys and tokens, whose Full Disk Access the tools need
+- [`91ada56`](https://github.com/Ktesio/bite-mcp/commit/91ada56bb315d69ff668bc891a27128d092265ce) docs(ktb): the decision that records what the real-Mac probe measured of Mail's database, and what is still unverified
+- [`be784d6`](https://github.com/Ktesio/bite-mcp/commit/be784d630bc4bcfbbf947a521070eceb8004662c) docs: the changelog entry names its pull request
+- [`86825be`](https://github.com/Ktesio/bite-mcp/commit/86825be7302543227889d519d9d0691f93e6571f) Merge pull request #127 from Ktesio/feat/mail-disk-reads
+- [`5dfd8d6`](https://github.com/Ktesio/bite-mcp/commit/5dfd8d6bd5aeb264c4c4d68cdf76741a8aa43898) feat(mail): a bounded parser of Mail's .emlx files: headers, plain-text body and the attachment list, every hostile shape refused as a typed failure
+- [`24e1ecf`](https://github.com/Ktesio/bite-mcp/commit/24e1ecf3329cf9dd5a753de3509ebadbf949e78d) feat(mail): find and safely read a message's .emlx under Mail's folder, and a probe that reports the real file layout without content
+- [`4ce223d`](https://github.com/Ktesio/bite-mcp/commit/4ce223d52dd8fc53b53aa82fe6e9adcae6867230) fix(mail): the locator follow-up from its review: the open file's real path is checked, a link on the way is malformed, a large mailbox folder cannot hide its store, full beats partial
+- [`de9ff04`](https://github.com/Ktesio/bite-mcp/commit/de9ff04b45595989630f104b11dbab48080a5b43) feat(mail): mail_message_get asks Mail's files first: headers, plain-text body and attachment names and sizes, with Apple Events as the fallback
+- [`472222f`](https://github.com/Ktesio/bite-mcp/commit/472222f1b0582429f7f677ebe3ac9a949c25dc76) docs: mail_message_get answered from the message's file: the changelog entry, the protocol, the permissions, the --emlx probe
+- [`579e744`](https://github.com/Ktesio/bite-mcp/commit/579e744c7f22531e6b15bf744e616aa177d351c5) test(idempotency): the ledger TTL test no longer fails when the clock ticks between its two reads
+- [`3aabf2a`](https://github.com/Ktesio/bite-mcp/commit/3aabf2af68db5c902a9dcbdb6f1ff75fe3b71d45) Merge pull request #128 from Ktesio/feat/mail-disk-bodies
+- [`abc5085`](https://github.com/Ktesio/bite-mcp/commit/abc50859fa179fa2da33defb386ea2b2e3003b32) feat(mail): a disk pass of the Mail crawl: new messages with their bodies, changed and removed ones, the same records and key as the Apple Events crawl
+- [`55eb9b1`](https://github.com/Ktesio/bite-mcp/commit/55eb9b16168dae3b4ccc86a504f29f356ce7fe27) fix(mail): the disk pass follow-up from its review: no false removals, a mass-removal guard, a good body is never wiped, bounded snapshot
+- [`42922c3`](https://github.com/Ktesio/bite-mcp/commit/42922c3ab6d3442d87ca68778613513994bde3e9) feat(mail): the crawl worker reads Mail from disk when it can and from Apple Events when it cannot, and the crawl state says which
+- [`44ce4ff`](https://github.com/Ktesio/bite-mcp/commit/44ce4ff219e88fc0c03e9899f9a4f5eb11cf1597) docs: 46 MCP tools, the real calendar_events_search name, and a roadmap non-goal that matches the README
+- [`92e16fa`](https://github.com/Ktesio/bite-mcp/commit/92e16fa206e1f208ee59a01f4cc2f85f96d37a4e) docs: the Mail-from-disk docs match the code, and the changelog covers #124
+- [`b3c4d31`](https://github.com/Ktesio/bite-mcp/commit/b3c4d310ef361f9d784acf69046adb9dc8f31724) fix(mail): the worker follow-up from its review: a full rebuild keeps its removals, a suspicious pass cannot stick forever, a snapshot write failure falls back
+- [`8f8db9f`](https://github.com/Ktesio/bite-mcp/commit/8f8db9fe3a4dadf04c10de8da365812b06dcd5d9) Merge pull request #129 from Ktesio/docs/doc-slips
+- [`540ac1f`](https://github.com/Ktesio/bite-mcp/commit/540ac1f07fc6df2e39e00b92039c3f2a260dcc17) feat(mail): the index ingests removal records and says whether Mail was read from disk or Apple Events
+- [`55ea524`](https://github.com/Ktesio/bite-mcp/commit/55ea5248e58a6ed90401be2e60d57c3834d6e9f3) docs: the Mail pass read from disk: the changelog entry, the protocol, the indexer's Full Disk Access; and removals are deleted in chunks of 2,048 keys
+- [`8305491`](https://github.com/Ktesio/bite-mcp/commit/8305491951e5122765cbc2629c6ff9869fcd0176) Merge origin/main into feat/mail-disk-index; the changelog entry names #130
+- [`82b5fca`](https://github.com/Ktesio/bite-mcp/commit/82b5fcac5ba7d2337537ad8d49f0d98a3b9c6690) docs: the disk-index changelog entry names its pull request, #130
+- [`06402ac`](https://github.com/Ktesio/bite-mcp/commit/06402ac0930e7f7fc8ec193882a1bd5f57e50a90) Merge pull request #130 from Ktesio/feat/mail-disk-index
+- [`942d604`](https://github.com/Ktesio/bite-mcp/commit/942d604db19c3592fea8b554143c13e8cbf5ae97) feat(mail): BITE_MAIL_DISK=0 turns the disk path off for the Mail tools and the crawl worker
+- [`e5f0a28`](https://github.com/Ktesio/bite-mcp/commit/e5f0a285ed4bd0905d9073b98cde553f41753227) test(mail): the disk path's cost on a 100,000-message fixture, in counts: statements run and engine steps for a search and a get, against a model of the Apple Events walk
+- [`12f703e`](https://github.com/Ktesio/bite-mcp/commit/12f703e572b4c89fbcc0a6c7376be4ebb0046641) docs: setup says which programs need Full Disk Access for the fast Mail reads, and that nothing breaks without it
+- [`55fb010`](https://github.com/Ktesio/bite-mcp/commit/55fb0102c62ffa791dab76565db7e81d3d1984b1) Merge pull request #131 from Ktesio/feat/mail-disk-switch
+- [`6371ac3`](https://github.com/Ktesio/bite-mcp/commit/6371ac3e77979fc31d24dfb16d62344d971e1261) fix(mail): disk reads name a message's file by remote_id, the IMAP uid, where it has one, else by row id; add bite-crawl --mail-disk-probe --emlx-census
+- [`c3d09e9`](https://github.com/Ktesio/bite-mcp/commit/c3d09e91062245fb22ccb462cd55f647026db807) fix(mail): take a message's file only when its number names it: not from Attachments, not an IMAP row without a uid, not a uid held by two store folders; review follow-ups in docs, census keys and tests
+- [`449440e`](https://github.com/Ktesio/bite-mcp/commit/449440e296c4fb4d506a716dbbe29f408b52e128) fix(mail): read a message's file only at its computed path: the fallback folder search is gone, so no stale copy or attachment can be taken for it and a message never downloaded costs no folder walk
+- [`9f71f97`](https://github.com/Ktesio/bite-mcp/commit/9f71f97da1252523e6b5568d6b3f2a85c26de38e) Merge pull request #132 from Ktesio/fix/mail-disk-file-number
+- [`b859453`](https://github.com/Ktesio/bite-mcp/commit/b859453e3674ee8e8215bc97c0d4083048ae06a2) fix(mail): a disk-first Mail read whose Apple Events fallback also fails ends its error with disk_fallback: <token>, in the CLI and the MCP server
+- [`15d7682`](https://github.com/Ktesio/bite-mcp/commit/15d76828158daf143c6da93ced636f21795e31d0) fix(mail): keep a rendered error's fix untouched: the disk reason goes before it; wording and a test from the slice review
+- [`319d0c3`](https://github.com/Ktesio/bite-mcp/commit/319d0c3a03dd524e49e904181fd7911bc678a7bf) fix(mail): read Mail's real message files: a padded byte-count line, and a partly downloaded file that holds the message's text (partial: true)
+- [`1a9aede`](https://github.com/Ktesio/bite-mcp/commit/1a9aede190a3cd98328dd94048a3b65f95d78067) fix(mail): slice review: header sizes and emptied parts count only in a partial file, an emptied HTML part is not stood in for by a footer elsewhere; wording
+- [`2ae41eb`](https://github.com/Ktesio/bite-mcp/commit/2ae41ebc7aba61735b26cda183cd5dfa957b9433) fix(mail): take a message's file only when its headers prove it is that message, trying both the IMAP uid and the row id; anything unproven goes to Apple Events
+- [`12c5170`](https://github.com/Ktesio/bite-mcp/commit/12c51701f19aebd10ff65d293a0ec34493937fcf) fix(mail): slice review: a copied Message-ID with another date and sender is refused; without one the subject must agree too; partial beside full, a comment after the id, an unquoted comma in From and a colon zone
+- [`978b19f`](https://github.com/Ktesio/bite-mcp/commit/978b19fb25e77142477ae4318ac84c5f61fe2021) docs(mail): the locator's comment names the right column for the stored Message-ID
+- [`aecb994`](https://github.com/Ktesio/bite-mcp/commit/aecb99438e74adb047aa9a55e6b0ac05b87f806a) Merge pull request #133 from Ktesio/fix/mail-disk-fallback-on-error
+- [`81f54dc`](https://github.com/Ktesio/bite-mcp/commit/81f54dcfc2042a519d076e4fd09f9f1c1573b13d) fix(contacts): contact reads no longer crash the helper: the note is read only when macOS provides it, and an update carrying a note is refused
+- [`ed7d0a9`](https://github.com/Ktesio/bite-mcp/commit/ed7d0a993e0a3e49e343b9e3942997487b18b1b4) Merge pull request #134 from Ktesio/fix/contacts-note-crash
+- [`6c3eec5`](https://github.com/Ktesio/bite-mcp/commit/6c3eec51659c346eb83ea3495351f77bf5246306) fix: release audit: Gmail labels on disk reads, rebuild --no-body stays body-free, wipe stops the crawl and removes the disk snapshot, a disk search covers every mailbox and carries the account, privacy and docs say what the code does
+- [`5bab012`](https://github.com/Ktesio/bite-mcp/commit/5bab0129b3c4c0317c59bcdc1e9b2fa5a043ca7d) chore: record two open questions from the 0.7.0 release review
+- [`693616d`](https://github.com/Ktesio/bite-mcp/commit/693616dd9df22069173ff9373ed071db5b1b2d20) Merge pull request #135 from Ktesio/fix/release-audit
+- [`4db5570`](https://github.com/Ktesio/bite-mcp/commit/4db557050a54f5deae7eda7e7d053971c97c3e4b) chore(release): prepare v0.7.0
+- [`eb33a62`](https://github.com/Ktesio/bite-mcp/commit/eb33a62b074c4e29642a718a7b1f11b7d53d879c) fix(mail): an account's name comes from its parent account or its username when its own row has none, so iCloud and Gmail accounts are not left out of disk reads
+
 ## v0.6.1 - 2026-12-10
 
 This release lifts the indexer's last two documented limits. A source can be left out of the index and of `coverage.complete` (`bite config set index-exclude notes,messages`), so someone who never opens Notes can reach `complete: true`; and a Mail backfill window skipped on three crawls in a row, with a mailbox walked and another not, is crossed and reported as a gap (`coverage.mail.backfill_gaps`), so one unreadable mailbox no longer keeps the 365-day backfill from finishing. The v0.6.0 notes below also list the commits they omitted.
@@ -8,6 +84,8 @@ This release lifts the indexer's last two documented limits. A source can be lef
 - [`189bfa3`](https://github.com/Ktesio/bite-mcp/commit/189bfa34afcb8e7254bdbaf12f15c4e8ae8dc54d) feat(crawl): a skipped backfill window is crossed after three crawls and recorded as a gap, and the worker can leave mirrors out
 - [`10631d9`](https://github.com/Ktesio/bite-mcp/commit/10631d97e3f75bf4f2e24da59a2d553e0342fa12) feat(index): a source can be left out of the index and of coverage.complete, and crossed backfill windows are reported
 - [`c82e7df`](https://github.com/Ktesio/bite-mcp/commit/c82e7df8d9187cc09400b80a0d363972b3047017) fix(index): follow-up on the exclusion and the retry cap from their review: a stalled Mail crosses nothing, a typo in config.toml cannot reopen a left-out source
+- [`fc86998`](https://github.com/Ktesio/bite-mcp/commit/fc869986579a17a97a08987aef8f0ff51fae9439) chore(release): prepare v0.6.1
+- [`71dcf14`](https://github.com/Ktesio/bite-mcp/commit/71dcf144afdeef9ff451a3b76a4cbeb9d9c5b124) Merge pull request #122 from Ktesio/feat/skip-cap-and-exclude
 
 ## v0.6.0 - 2026-12-10
 

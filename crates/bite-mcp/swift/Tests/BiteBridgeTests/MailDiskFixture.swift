@@ -245,4 +245,48 @@ enum MailDiskFixture {
         }
         return url
     }
+
+    /// One ZACCOUNT row of `makeParentedAccounts`: nil is NULL. `type` is
+    /// the account type's identifier (ZACCOUNTTYPE), which the reader never
+    /// reads; it shows which real shape a fixture stands for.
+    struct AccountRow {
+        let pk: Int
+        let parent: Int?
+        let id: String
+        let name: String?
+        let email: String?
+        var type: String? = nil
+    }
+
+    /// An Accounts database whose ZACCOUNT has the parent link the real one
+    /// has (ZPARENTACCOUNT = the parent row's Z_PK) and its account type: a
+    /// mail account is often an IMAP child of an Apple Account or a Google
+    /// account whose row holds the description and username.
+    @discardableResult
+    static func makeParentedAccounts(_ home: URL, rows: [AccountRow]) throws -> URL {
+        let url = Self.accountsURL(home)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let db = openRW(url)
+        defer { sqlite3_close_v2(db) }
+        Self.exec(db, """
+            CREATE TABLE ZACCOUNTTYPE (Z_PK INTEGER PRIMARY KEY, ZIDENTIFIER TEXT);
+            CREATE TABLE ZACCOUNT (Z_PK INTEGER PRIMARY KEY, ZACCOUNTTYPE INTEGER, ZPARENTACCOUNT INTEGER,
+                ZACCOUNTDESCRIPTION TEXT, ZUSERNAME TEXT, ZIDENTIFIER TEXT);
+            """)
+        func sql(_ s: String?) -> String { s.map { "'\($0)'" } ?? "NULL" }
+        var types: [String: Int] = [:]
+        for r in rows {
+            var type = "NULL"
+            if let t = r.type {
+                if types[t] == nil {
+                    types[t] = types.count + 1
+                    Self.exec(db, "INSERT INTO ZACCOUNTTYPE (Z_PK, ZIDENTIFIER) VALUES (\(types[t]!), '\(t)')")
+                }
+                type = String(types[t]!)
+            }
+            Self.exec(db, "INSERT INTO ZACCOUNT (Z_PK, ZACCOUNTTYPE, ZPARENTACCOUNT, ZACCOUNTDESCRIPTION, ZUSERNAME, ZIDENTIFIER) "
+                + "VALUES (\(r.pk), \(type), \(r.parent.map(String.init) ?? "NULL"), \(sql(r.name)), \(sql(r.email)), '\(r.id)')")
+        }
+        return url
+    }
 }
