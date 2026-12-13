@@ -289,6 +289,121 @@ final class MailDiskReadTests: XCTestCase {
         XCTAssertEqual(failure { try reader().accounts() }, .accountNamesUnavailable)
     }
 
+    // ── asm-zqdg8p: a child account's name and address from its parent row ──
+
+    private static let parentA = "DDDDDDDD-0000-4000-8000-00000000000D"
+    private static let parentB = "EEEEEEEE-0000-4000-8000-00000000000E"
+    private static let appleAccount = "com.apple.account.AppleAccount"
+    private static let google = "com.apple.account.Google"
+    private static let imap = "com.apple.account.IMAP"
+
+    /// The two shapes measured on a real Mac: an IMAP row with an empty
+    /// description and username under an Apple Account (uuidA, "iCloud"),
+    /// and one with NULLs under a Google account (uuidB, "Google"), both
+    /// parents holding a description and a username.
+    private func makeRealShapes(childAParent: Int? = 10) throws {
+        try MailDiskFixture.makeParentedAccounts(home, rows: [
+            .init(pk: 10, parent: nil, id: Self.parentA, name: "iCloud", email: "me@icloud.example", type: Self.appleAccount),
+            .init(pk: 11, parent: childAParent, id: Self.uuidA, name: "", email: "", type: Self.imap),
+            .init(pk: 20, parent: nil, id: Self.parentB, name: "Google", email: "me@gmail.example", type: Self.google),
+            .init(pk: 21, parent: 20, id: Self.uuidB, name: nil, email: nil, type: Self.imap),
+        ])
+    }
+
+    // asm-zqdg8p
+    func testChildAccountsOfAnAppleAccountAndAGoogleAccountAreListed() throws {
+        try makeFixture(); try makeRealShapes()
+        XCTAssertEqual(try reader().accounts(), [
+            MailDiskAccount(name: "Google", email: "me@gmail.example"),
+            MailDiskAccount(name: "iCloud", email: "me@icloud.example"),
+        ], "the parents' own rows have no mailbox and are not listed")
+        XCTAssertEqual(try reader().mailboxes(account: "icloud").count, 5)
+        XCTAssertEqual(try reader().mailboxes(account: "Google").map(\.name), ["INBOX"])
+        XCTAssertEqual(try reader().mailboxes().count, 6, "only the orphan (no row at all) is left out")
+    }
+
+    // asm-zqdg8p
+    func testAChildAccountIsSearchedByItsParentsName() throws {
+        try makeFixture(); try makeRealShapes()
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "iCloud")), ["10", "3", "5", "2", "1", "9", "8", "7", "14", "12", "13"])
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "google")), ["6"])
+        let all = try reader().search(MailDiskSearchQuery())
+        XCTAssertEqual(all.count, 12)
+        XCTAssertEqual(all.messages.first { $0.id == "6" }?.account, "Google")
+        XCTAssertEqual(all.messages.first { $0.id == "1" }?.account, "iCloud")
+    }
+
+    // asm-zqdg8p
+    func testAGetByAccountResolvesAChildThroughItsParent() throws {
+        try makeFixture(); try makeRealShapes()
+        XCTAssertEqual(try reader().accountName(id: Self.uuidA), "iCloud")
+        XCTAssertEqual(try reader().accountName(id: Self.uuidB.lowercased()), "Google")
+    }
+
+    // asm-zqdg8p
+    func testAChildTakesFromItsParentOnlyWhatItsOwnRowLacks() throws {
+        try makeFixture()
+        try MailDiskFixture.makeParentedAccounts(home, rows: [
+            .init(pk: 10, parent: nil, id: Self.parentA, name: "Parent", email: "parent@example.com"),
+            .init(pk: 11, parent: 10, id: Self.uuidA, name: "Work", email: nil),
+            .init(pk: 20, parent: nil, id: Self.parentB, name: "Personal", email: "parent@example.org"),
+            .init(pk: 21, parent: 20, id: Self.uuidB, name: "", email: "me@example.org"),
+        ])
+        XCTAssertEqual(try reader().accounts(), [
+            MailDiskAccount(name: "Personal", email: "me@example.org"),
+            MailDiskAccount(name: "Work", email: "parent@example.com"),
+        ])
+    }
+
+    // asm-zqdg8p
+    func testWithNoDescriptionAnywhereTheUsernameNamesTheAccount() throws {
+        try makeFixture()
+        try MailDiskFixture.makeParentedAccounts(home, rows: [
+            .init(pk: 10, parent: nil, id: Self.parentA, name: "", email: "parent@example.com"),
+            .init(pk: 11, parent: 10, id: Self.uuidA, name: nil, email: "work@example.com"),
+            .init(pk: 20, parent: nil, id: Self.parentB, name: nil, email: "me@example.org"),
+            .init(pk: 21, parent: 20, id: Self.uuidB, name: "", email: ""),
+        ])
+        XCTAssertEqual(try reader().accounts(), [
+            MailDiskAccount(name: "me@example.org", email: "me@example.org"),
+            MailDiskAccount(name: "work@example.com", email: "work@example.com"),
+        ], "the row's own username first, then the parent's")
+        XCTAssertEqual(try ids(MailDiskSearchQuery(account: "me@example.org")), ["6"])
+    }
+
+    // asm-zqdg8p
+    func testWithoutAParentColumnARowStandsAlone() throws {
+        try makeFixture()
+        try makeAccounts(rows: [(Self.uuidA, "", "work@example.com"), (Self.uuidB, "", "")])
+        XCTAssertEqual(try reader().accounts(), [MailDiskAccount(name: "work@example.com", email: "work@example.com")],
+                       "a username names the account; a row with neither is unresolved")
+        XCTAssertEqual(failure { try reader().search(MailDiskSearchQuery(account: "Personal")) }, .accountNamesUnavailable)
+        XCTAssertNil(try reader().accountName(id: Self.uuidB))
+    }
+
+    // asm-zqdg8p
+    func testAChildWhoseParentHasNoNameEitherStaysUnresolved() throws {
+        try makeFixture()
+        try MailDiskFixture.makeParentedAccounts(home, rows: [
+            .init(pk: 10, parent: nil, id: Self.parentA, name: "", email: nil),
+            .init(pk: 11, parent: 10, id: Self.uuidA, name: nil, email: ""),
+            .init(pk: 20, parent: nil, id: Self.parentB, name: "Google", email: "me@gmail.example", type: Self.google),
+            .init(pk: 21, parent: 20, id: Self.uuidB, name: nil, email: nil, type: Self.imap),
+        ])
+        XCTAssertEqual(try reader().accounts(), [MailDiskAccount(name: "Google", email: "me@gmail.example")])
+        XCTAssertEqual(failure { try reader().mailboxes(account: "iCloud") }, .accountNamesUnavailable)
+        XCTAssertNil(try reader().accountName(id: Self.uuidA))
+        XCTAssertEqual(try ids(MailDiskSearchQuery()), ["6"], "the unresolved account's mailboxes are left out, nothing invented")
+    }
+
+    // asm-zqdg8p
+    func testAnAccountNamingItselfAsParentGainsNothing() throws {
+        try makeFixture(); try makeRealShapes(childAParent: 11)
+        XCTAssertEqual(try reader().accounts(), [MailDiskAccount(name: "Google", email: "me@gmail.example")])
+        XCTAssertNil(try reader().accountName(id: Self.uuidA))
+        XCTAssertEqual(failure { try reader().search(MailDiskSearchQuery(account: "iCloud")) }, .accountNamesUnavailable)
+    }
+
     // int-gjwx9v#ac4
     func testErrorsHoldNoPathNameOrAddress() throws {
         try makeFixture()

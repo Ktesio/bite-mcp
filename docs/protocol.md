@@ -628,7 +628,12 @@ that name (its last path component, without case, at any depth) in every
 account, or in `account`. A mailbox of an account the Accounts database does
 not name is left out rather than failing the search; only an `account`
 filter that matches nothing while such a mailbox exists, or no account name
-at all, is `account_names_unavailable`. A named mailbox also covers the
+at all, is `account_names_unavailable`. An account row that is a child of
+another (`ZPARENTACCOUNT`, such as an IMAP account under a Google or iCloud
+account) takes its name, and its address, from the parent row when its own is
+empty, one level up and only where the database has that column, and with
+no description on either the username names the account (only an account
+with no row, or with no description and no username, is not resolved). A named mailbox also covers the
 messages labelled into it: Mail keeps the messages of a label mailbox (a
 Gmail INBOX or user label) in its source mailbox (All Mail) and lists them
 in the `labels` table (`message_id` = `messages.ROWID`, `mailbox_id` =

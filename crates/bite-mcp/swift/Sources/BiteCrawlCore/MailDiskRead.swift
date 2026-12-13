@@ -13,9 +13,11 @@
 // Accounts are not in the Envelope Index: a mailbox's url is
 // `<scheme>://<ACCOUNT-UUID>/<path>`, and the names and addresses come from
 // the Accounts database (`<home>/Library/Accounts/Accounts4.sqlite`, table
-// ZACCOUNT, ZIDENTIFIER = that UUID), opened the same read-only way. When it
-// cannot be read, or holds no row for a UUID that is needed, the reader
-// fails with `accountNamesUnavailable` and invents nothing.
+// ZACCOUNT, ZIDENTIFIER = that UUID; a child row's empty name or address is
+// its parent row's, and a name still empty is the username), opened the
+// same read-only way. When it cannot be read, or holds no row for a UUID
+// that is needed, the reader fails with `accountNamesUnavailable` and
+// invents nothing.
 //
 // Gmail's label mailboxes (INBOX and user labels) keep their messages in
 // the source mailbox (All Mail); membership is a row of the optional
@@ -375,6 +377,18 @@ public struct MailDiskReader {
     /// cannot be read: a symlink or a path leaving `Library/Accounts` is
     /// refused, and it is never opened immutable (accountsd writes it in
     /// WAL), so a WAL database with no -wal or -shm is unavailable.
+    ///
+    /// A mail account is often a child row of another account (an IMAP
+    /// child of a Google or iCloud account: ZPARENTACCOUNT = the parent's
+    /// Z_PK) whose description and username live on the parent. Each of the
+    /// two is taken from the parent, one level up, when the row's own is
+    /// NULL or empty (asm-zqdg8p), and with no description on either the
+    /// username names the account, so an account that has a row is never
+    /// dropped. The parent column is optional and asked at run time
+    /// (`parentedAccountSQL` fails to prepare without it, and the row stands
+    /// alone). A row that names itself as parent gains nothing. Unresolved
+    /// is a UUID with no row, or a row (and parent) with no description and
+    /// no username.
     func accountNames(_ uuids: Set<String>, budget: MailDiskBudget) throws -> [String: AccountRow] {
         guard !uuids.isEmpty else { return [:] }
         let path = source.accountsPath
@@ -391,14 +405,23 @@ public struct MailDiskReader {
         var out: [String: AccountRow] = [:]
         let byUpper = Dictionary(uuids.map { ($0.uppercased(), $0) }, uniquingKeysWith: { a, _ in a })
         let wanted = Array(byUpper.keys)
+        // the parent link is asked at run time by preparing the statement
+        // that uses it: a table without ZPARENTACCOUNT (or Z_PK) fails to
+        // prepare, which runs nothing, and the plain one is used from then on
+        var parented = true
         for start in stride(from: 0, to: wanted.count, by: 400) {
             let chunk = Array(wanted[start..<min(start + 400, wanted.count)])
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
-            let sql = "SELECT ZIDENTIFIER, ZACCOUNTDESCRIPTION, ZUSERNAME FROM ZACCOUNT WHERE UPPER(ZIDENTIFIER) IN ("
-                + Array(repeating: "?", count: chunk.count).joined(separator: ",") + ")"
-            guard sqlite3_prepare_v2(opened.db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw MailDiskReadError.accountNamesUnavailable
+            let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",") + ")"
+            if parented && sqlite3_prepare_v2(opened.db, Self.parentedAccountSQL + marks, -1, &stmt, nil) != SQLITE_OK {
+                sqlite3_finalize(stmt); stmt = nil
+                parented = false
+            }
+            if !parented {
+                guard sqlite3_prepare_v2(opened.db, Self.plainAccountSQL + marks, -1, &stmt, nil) == SQLITE_OK else {
+                    throw MailDiskReadError.accountNamesUnavailable
+                }
             }
             try bind(stmt, chunk.map { .text($0) }, as: .accountNamesUnavailable)
             while true {
@@ -412,6 +435,20 @@ public struct MailDiskReader {
         }
         return out
     }
+
+    /// A row's name and address, the IN list following. The name is the
+    /// first non-empty of its own description, its parent's (one level,
+    /// never itself), its own username, its parent's; the address is its
+    /// own username, else its parent's.
+    static let parentedAccountSQL = "SELECT c.ZIDENTIFIER, COALESCE(NULLIF(c.ZACCOUNTDESCRIPTION, ''), "
+        + "NULLIF(p.ZACCOUNTDESCRIPTION, ''), NULLIF(c.ZUSERNAME, ''), p.ZUSERNAME), "
+        + "COALESCE(NULLIF(c.ZUSERNAME, ''), p.ZUSERNAME) FROM ZACCOUNT c "
+        + "LEFT JOIN ZACCOUNT p ON p.Z_PK = c.ZPARENTACCOUNT AND p.Z_PK <> c.Z_PK "
+        + "WHERE UPPER(c.ZIDENTIFIER) IN ("
+    /// A row's name (its description, else its username) and address, for
+    /// a table with no parent link.
+    static let plainAccountSQL = "SELECT ZIDENTIFIER, COALESCE(NULLIF(ZACCOUNTDESCRIPTION, ''), ZUSERNAME), ZUSERNAME "
+        + "FROM ZACCOUNT WHERE UPPER(ZIDENTIFIER) IN ("
 
     // ── mailboxes ──
 
