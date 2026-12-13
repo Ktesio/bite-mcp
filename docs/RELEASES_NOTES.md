@@ -73,6 +73,8 @@ Not yet verified on a real Mac: that the id a disk search returns is the id Mail
 - [`6c3eec5`](https://github.com/Ktesio/bite-mcp/commit/6c3eec51659c346eb83ea3495351f77bf5246306) fix: release audit: Gmail labels on disk reads, rebuild --no-body stays body-free, wipe stops the crawl and removes the disk snapshot, a disk search covers every mailbox and carries the account, privacy and docs say what the code does
 - [`5bab012`](https://github.com/Ktesio/bite-mcp/commit/5bab0129b3c4c0317c59bcdc1e9b2fa5a043ca7d) chore: record two open questions from the 0.7.0 release review
 - [`693616d`](https://github.com/Ktesio/bite-mcp/commit/693616dd9df22069173ff9373ed071db5b1b2d20) Merge pull request #135 from Ktesio/fix/release-audit
+- [`4db5570`](https://github.com/Ktesio/bite-mcp/commit/4db557050a54f5deae7eda7e7d053971c97c3e4b) chore(release): prepare v0.7.0
+- [`eb33a62`](https://github.com/Ktesio/bite-mcp/commit/eb33a62b074c4e29642a718a7b1f11b7d53d879c) fix(mail): an account's name comes from its parent account or its username when its own row has none, so iCloud and Gmail accounts are not left out of disk reads
 
 ## v0.6.1 - 2026-12-10
 
