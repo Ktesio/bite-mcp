@@ -187,8 +187,10 @@ with your data. bite itself adds no network hop; choose agents you trust.
   restart cannot hide that records are missing from the index:
   `index_status` reports it as `skipped_malformed_total` and
   `skipped_malformed_recent`. `bite index wipe` removes the file;
-  a global `bite index rebuild --full` resets it. Deleting the file while
-  the server is stopped has the same effect.
+  a global `bite index rebuild --full` resets it once that rebuild has
+  finished (while one runs, the file also holds the counts it will reset
+  and the time it started, nothing more). Deleting the file while the
+  server is stopped has the same effect.
 
 ## Intended use
 

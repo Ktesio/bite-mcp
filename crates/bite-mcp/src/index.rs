@@ -94,8 +94,12 @@ static SKIPPED_MALFORMED_TOTAL: AtomicUsize = AtomicUsize::new(0);
 /// records stay missing from the index — this is the trace that survives a
 /// restart: how many lines, over how many ingests, when the last one was,
 /// and WHERE (batch file basenames with line numbers, never line content).
-/// `index_wipe` deletes it and a global `bite index rebuild --full` resets
-/// it (the whole corpus is about to be re-crawled and re-counted).
+/// `index_wipe` deletes it. A global `bite index rebuild --full` resets it
+/// once that rebuild has FINISHED (the whole corpus is re-crawled and
+/// re-counted): it marks the record when it starts, and the old entries go
+/// only when the crawl state shows a crawl that began after the mark done
+/// (`SkipRecord::settled`) — a rebuild that is cancelled or crashes before
+/// then leaves them, the lines they name still being missing.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SkipRecord {
     version: u32,
@@ -105,6 +109,29 @@ struct SkipRecord {
     last_skip_ms: u64,
     /// Newest-last, capped at `SKIP_RECORD_RECENT_MAX`.
     recent: Vec<SkippedBatch>,
+    /// Sticky: a pass's skips could not be written down at some point, so
+    /// `skipped_malformed_total` is a lower bound from then on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipped_malformed_total_incomplete: bool,
+    /// A global full rebuild has started and its end has not been seen yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_reset: Option<PendingReset>,
+}
+
+/// The reset a global full rebuild asked for and has not yet made.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingReset {
+    /// Epoch ms taken BEFORE the rebuild's crawler was spawned: any crawl
+    /// that spawn starts stamps its Mail watermark at or after it, and any
+    /// crawl that ended earlier stamped one before it.
+    since_ms: u64,
+    /// What the record held when the mark was made: the part the finished
+    /// rebuild replaces. Everything folded in afterwards is the rebuild's own.
+    carried_total: usize,
+    carried_ingests: usize,
+    /// A pass was lost since the mark, so the recount is a lower bound too.
+    #[serde(default)]
+    lost_since: bool,
 }
 
 /// One partially malformed batch as the durable record keeps it.
@@ -126,9 +153,17 @@ const SKIP_RECORD_FILE: &str = "ingest-stats.json";
 const SKIP_RECORD_RECENT_MAX: usize = 20;
 const SKIPPED_LINES_SHOWN: usize = 8;
 
-/// Serializes this process's read-modify-write of the record; across
-/// processes the store's writer lock already serializes ingests.
+/// Serializes this process's read-modify-write of the record — the fold, the
+/// rebuild's mark and the wipe's delete all take it; across processes the
+/// store's writer lock already serializes ingests.
 static SKIP_RECORD_LOCK: Mutex<()> = Mutex::new(());
+
+/// Set when a skipping pass could not be written down (the record was
+/// refused, or the write failed): the next successful write then carries
+/// `skipped_malformed_total_incomplete`. Process-local like the note it
+/// stands in for, so a process that dies before its next write takes the
+/// news with it — the total is best-effort across such a failure.
+static SKIP_WRITE_LOST: AtomicBool = AtomicBool::new(false);
 
 impl SkipRecord {
     fn empty() -> Self {
@@ -138,15 +173,69 @@ impl SkipRecord {
             skipping_ingests: 0,
             last_skip_ms: 0,
             recent: Vec::new(),
+            skipped_malformed_total_incomplete: false,
+            pending_reset: None,
         }
     }
 
-    /// Parse the record. Unknown versions and unreadable content are None:
-    /// an older build must not misread a newer format as zeros.
-    fn from_json(raw: &str) -> Option<Self> {
-        let record: SkipRecord = serde_json::from_str(raw).ok()?;
-        (record.version == SKIP_RECORD_VERSION).then_some(record)
+    /// A global full rebuild is starting at `since_ms`: everything held now
+    /// is what a FINISHED rebuild replaces, and stays until then.
+    fn mark_reset_pending(&mut self, since_ms: u64) {
+        self.pending_reset = Some(PendingReset {
+            since_ms,
+            carried_total: self.skipped_malformed_total,
+            carried_ingests: self.skipping_ingests,
+            lost_since: false,
+        });
     }
+
+    /// The total is a lower bound from here on.
+    fn mark_total_incomplete(&mut self) {
+        self.skipped_malformed_total_incomplete = true;
+        if let Some(pending) = self.pending_reset.as_mut() {
+            pending.lost_since = true;
+        }
+    }
+
+    /// Apply the pending reset when `crawl_state` shows the rebuild that
+    /// asked for it has finished: the carried totals and the entries older
+    /// than the mark go, the rebuild's own skips stay. Anything short of that
+    /// leaves the record as it is. Pure.
+    fn settled(mut self, crawl_state: Option<&Value>) -> Self {
+        let Some(pending) = self.pending_reset.clone() else {
+            return self;
+        };
+        if !skip_reset_finished(&pending, crawl_state) {
+            return self;
+        }
+        self.skipped_malformed_total = self
+            .skipped_malformed_total
+            .saturating_sub(pending.carried_total);
+        self.skipping_ingests = self
+            .skipping_ingests
+            .saturating_sub(pending.carried_ingests);
+        self.recent.retain(|batch| batch.at_ms >= pending.since_ms);
+        self.last_skip_ms = self.recent.last().map_or(0, |batch| batch.at_ms);
+        self.skipped_malformed_total_incomplete = pending.lost_since;
+        self.pending_reset = None;
+        self
+    }
+}
+
+/// Has the rebuild behind `pending` finished? The crawl state must say a
+/// crawl (never a bulk job) is `done`, its Mail watermark stamped at or
+/// after the mark — a crawl that began after the rebuild was spawned — and
+/// its backfill complete: every window back to the horizon has been walked
+/// again. A cancelled, failed or running crawl, a watermark from before the
+/// mark and a backfill still pending all leave the record alone. Pure.
+fn skip_reset_finished(pending: &PendingReset, crawl_state: Option<&Value>) -> bool {
+    let seen = crate::daemon::seen_from_state(crawl_state);
+    seen.state == "done"
+        && !seen.bulk
+        && seen.backfill_complete
+        && seen
+            .last_completed_ms
+            .is_some_and(|stamped| stamped >= pending.since_ms)
 }
 
 fn skip_record_path() -> std::path::PathBuf {
@@ -191,18 +280,48 @@ fn record_skipped_lines(record: &mut SkipRecord, skipped: &[bite_index::SkippedL
     }
 }
 
-/// Read the durable record. Missing file = nothing skipped since the last
-/// reset. A corrupt or newer-format file reads as empty (with a loud stderr
-/// line) rather than wedging the next ingest — the next skip rewrites it.
-fn read_skip_record(path: &std::path::Path) -> SkipRecord {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => SkipRecord::from_json(&raw).unwrap_or_else(|| {
-            eprintln!(
-                "bite: {SKIP_RECORD_FILE} unreadable — treating as no skipped lines recorded"
-            );
-            SkipRecord::empty()
-        }),
-        Err(_) => SkipRecord::empty(),
+/// What reading the durable record found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SkipRead {
+    /// The record, or an empty one when the file is absent (nothing skipped
+    /// since the last reset) or holds bytes that are no record at all (the
+    /// history is gone either way: the empty one then says the total is a
+    /// lower bound).
+    Ready(SkipRecord),
+    /// The file is there and was not read as a record: an I/O error
+    /// (EACCES, EIO, a directory in its place) or a format version this
+    /// build does not know. It is never overwritten, and the status says so.
+    Refused(String),
+}
+
+/// Read the durable record. Only `NotFound` means absent: any other read
+/// error, and a newer format, refuse instead of reading as empty, so the
+/// next skipping ingest cannot replace history it never saw.
+fn read_skip_record(path: &std::path::Path) -> SkipRead {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return SkipRead::Ready(SkipRecord::empty())
+        }
+        Err(e) => return SkipRead::Refused(format!("cannot be read: {e}")),
+    };
+    let corrupt = || {
+        eprintln!("bite: {SKIP_RECORD_FILE} holds no record — starting a new one, its total is a lower bound");
+        let mut record = SkipRecord::empty();
+        record.skipped_malformed_total_incomplete = true;
+        SkipRead::Ready(record)
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return corrupt();
+    };
+    match value.get("version").and_then(Value::as_u64) {
+        Some(v) if v == u64::from(SKIP_RECORD_VERSION) => serde_json::from_value(value)
+            .map(SkipRead::Ready)
+            .unwrap_or_else(|_| corrupt()),
+        Some(v) => SkipRead::Refused(format!(
+            "is a version {v} record; this build reads version {SKIP_RECORD_VERSION}"
+        )),
+        None => corrupt(),
     }
 }
 
@@ -215,12 +334,25 @@ fn write_skip_record(path: &std::path::Path, record: &SkipRecord) -> std::io::Re
 /// Attach the durable skip record to the `index_status` output. Present
 /// only when lines were skipped since the last reset — healthy output
 /// stays key-stable. `skipped_malformed_total` outlives the server
-/// process, unlike the `last_errors` note's process-local running total.
-fn add_durable_skips(out: &mut Value, record: &SkipRecord) {
-    if record.skipped_malformed_total == 0 {
+/// process, unlike the `last_errors` note's process-local running total;
+/// `skipped_malformed_total_incomplete` (only ever `true`) says the total
+/// is a lower bound, and `skipped_malformed_unreadable` that the record
+/// could not be read at all.
+fn add_durable_skips(out: &mut Value, read: &SkipRead) {
+    let record = match read {
+        SkipRead::Ready(record) => record,
+        SkipRead::Refused(why) => {
+            out["skipped_malformed_unreadable"] = json!(format!("{SKIP_RECORD_FILE} {why}"));
+            return;
+        }
+    };
+    if record.skipped_malformed_total == 0 && !record.skipped_malformed_total_incomplete {
         return;
     }
     out["skipped_malformed_total"] = json!(record.skipped_malformed_total);
+    if record.skipped_malformed_total_incomplete {
+        out["skipped_malformed_total_incomplete"] = json!(true);
+    }
     out["skipped_malformed_recent"] = json!(record
         .recent
         .iter()
@@ -233,22 +365,106 @@ fn add_durable_skips(out: &mut Value, record: &SkipRecord) {
         .collect::<Vec<_>>());
 }
 
+/// The record as `index_status` reports it: a finished full rebuild's reset
+/// applied to what is on disk, read only — the next skipping pass (already
+/// serialized with other writers) is what writes it back.
+fn current_skip_record() -> SkipRead {
+    let _serial = SKIP_RECORD_LOCK.lock().unwrap();
+    match read_skip_record(&skip_record_path()) {
+        SkipRead::Ready(record) => SkipRead::Ready(record.settled(crawl_state_file().as_ref())),
+        refused => refused,
+    }
+}
+
+/// One skipping pass's read-modify-write of the record at `path`: a finished
+/// rebuild's reset applied first, the pass folded in, and the sticky
+/// incomplete flag set when an earlier pass was lost (`lost_before`). Err =
+/// this pass could not be recorded, the file left as it was.
+fn persist_skips(
+    path: &std::path::Path,
+    crawl_state: Option<&Value>,
+    skipped: &[bite_index::SkippedLines],
+    at_ms: u64,
+    lost_before: bool,
+) -> Result<(), String> {
+    let record = match read_skip_record(path) {
+        SkipRead::Ready(record) => record,
+        SkipRead::Refused(why) => return Err(format!("{SKIP_RECORD_FILE} {why}; left as it is")),
+    };
+    let mut record = record.settled(crawl_state);
+    record_skipped_lines(&mut record, skipped, at_ms);
+    if lost_before {
+        record.mark_total_incomplete();
+    }
+    write_skip_record(path, &record)
+        .map_err(|e| format!("could not persist {SKIP_RECORD_FILE}: {e}"))
+}
+
 /// One ingest pass skipped malformed lines: persist the durable record,
 /// then refresh the process-local note. Nothing to do when nothing was
-/// skipped — a healthy ingest never touches the record file.
+/// skipped — a healthy ingest never touches the record file. A record that
+/// cannot be read or written is said on stderr and in `last_errors`, and
+/// the next successful write carries `skipped_malformed_total_incomplete`.
 fn record_skipped_malformed(report: &bite_index::IngestReport) {
     if report.skipped_malformed == 0 {
         return;
     }
-    let _serial = SKIP_RECORD_LOCK.lock().unwrap();
-    let path = skip_record_path();
-    let mut record = read_skip_record(&path);
-    record_skipped_lines(&mut record, &report.skipped, now_ms());
-    if let Err(e) = write_skip_record(&path, &record) {
-        eprintln!("bite: could not persist {SKIP_RECORD_FILE}: {e}");
-        record_index_error("ingest-stats", &e.to_string());
+    {
+        let _serial = SKIP_RECORD_LOCK.lock().unwrap();
+        let persisted = persist_skips(
+            &skip_record_path(),
+            crawl_state_file().as_ref(),
+            &report.skipped,
+            now_ms(),
+            SKIP_WRITE_LOST.load(Ordering::SeqCst),
+        );
+        match persisted {
+            Ok(()) => SKIP_WRITE_LOST.store(false, Ordering::SeqCst),
+            Err(why) => {
+                eprintln!("bite: {why}");
+                record_index_error("ingest-stats", &why);
+                SKIP_WRITE_LOST.store(true, Ordering::SeqCst);
+            }
+        }
     }
     note_skipped_malformed(report.skipped_malformed);
+}
+
+/// A global full rebuild is about to spawn its crawler (`since_ms` taken
+/// before the spawn): mark the record instead of deleting it, so the
+/// entries stay until `SkipRecord::settled` sees that rebuild finish.
+fn mark_skip_reset_pending(since_ms: u64) {
+    let _serial = SKIP_RECORD_LOCK.lock().unwrap();
+    let path = skip_record_path();
+    match read_skip_record(&path) {
+        SkipRead::Ready(record) => {
+            // an earlier rebuild that already finished is applied before the
+            // new mark replaces its pending reset
+            let mut record = record.settled(crawl_state_file().as_ref());
+            if record.skipped_malformed_total == 0 && record.pending_reset.is_none() {
+                return;
+            }
+            record.mark_reset_pending(since_ms);
+            if let Err(e) = write_skip_record(&path, &record) {
+                eprintln!("bite: could not persist {SKIP_RECORD_FILE}: {e}");
+                record_index_error("ingest-stats", &e.to_string());
+            }
+        }
+        SkipRead::Refused(why) => {
+            eprintln!("bite: {SKIP_RECORD_FILE} {why}; the rebuild's reset is not recorded");
+            record_index_error("ingest-stats", &why);
+        }
+    }
+}
+
+/// `index_wipe`: the record goes, under the lock a concurrent fold also
+/// takes, so that fold cannot write the old totals back. Every batch is
+/// re-crawled into the fresh index, so nothing it counted is still missing
+/// and a lost pass no longer matters.
+fn clear_skip_record() {
+    let _serial = SKIP_RECORD_LOCK.lock().unwrap();
+    let _ = std::fs::remove_file(skip_record_path());
+    SKIP_WRITE_LOST.store(false, Ordering::SeqCst);
 }
 
 /// RAII guard for `IN_INGEST_PENDING`: set on acquire, cleared on drop —
@@ -1258,7 +1474,7 @@ pub fn status() -> Result<Value, BiteError> {
             now_ms: now_ms(),
         });
         // the durable skip record outlives the `last_errors` note above
-        add_durable_skips(&mut out, &read_skip_record(&skip_record_path()));
+        add_durable_skips(&mut out, &current_skip_record());
         // Recorded purge scopes: an agent wondering why a container never
         // indexes needs to see WHY here — otherwise durable skipping looks
         // exactly like a broken crawl. Only present when scopes exist.
@@ -2560,6 +2776,11 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
     if let Some(list) = skip_mirrors_arg(&bite_core::config::excluded_sources().sources) {
         cmd.args(["--skip-mirrors", &list]);
     }
+    // A GLOBAL full crawl replays every line: the record is marked for a
+    // reset once that crawl FINISHES (`SkipRecord::settled`), never at the
+    // spawn. The mark's clock is taken before the spawn, so every Mail
+    // watermark the crawl stamps is at or after it.
+    let reset_since_ms = full_rebuild_resets_skip_record(params).then(now_ms);
     let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2581,11 +2802,12 @@ pub(crate) fn spawn_crawl(params: &Value) -> Result<Value, BiteError> {
             format!("cannot record the crawl's pid, crawl stopped again: {e}"),
         )));
     }
-    // A GLOBAL full crawl replays every line, so the lines skipped so far
-    // are about to be re-emitted (and re-skipped if still malformed): the
-    // durable skip record restarts with them instead of double-counting.
-    if full_rebuild_resets_skip_record(params) {
-        let _ = std::fs::remove_file(skip_record_path());
+    // The lines skipped so far are about to be re-emitted (and re-skipped if
+    // still malformed): once this crawl finishes the record restarts with
+    // them instead of double-counting. Until then they stay: a cancelled or
+    // crashed rebuild leaves them still missing.
+    if let Some(since_ms) = reset_since_ms {
+        mark_skip_reset_pending(since_ms);
     }
     // Leftover batches go in at once. The report rides along when that
     // took any: a caller that accounts for what a tick indexed (the
@@ -3291,7 +3513,7 @@ pub fn wipe(confirm: bool) -> Result<Value, BiteError> {
         // The durable skipped-line record too: every batch is re-crawled
         // into the fresh index, so the old counts describe nothing that is
         // still missing.
-        let _ = std::fs::remove_file(skip_record_path());
+        clear_skip_record();
         // The indexer's heartbeat too: it tells the next daemon when a
         // crawl was last started and `index status` what the last tick
         // did, and neither means anything over an index that is gone.
@@ -5872,7 +6094,7 @@ mod tests {
     }
 
     #[test]
-    fn skip_record_round_trips_private_and_reads_empty_when_absent_or_unreadable() {
+    fn skip_record_round_trips_private_and_reads_empty_only_when_absent() {
         let base = tempfile::Builder::new()
             .prefix("bite-skip-record-")
             .tempdir()
@@ -5880,7 +6102,7 @@ mod tests {
         let path = base.path().join("state").join("ingest-stats.json");
         assert_eq!(
             read_skip_record(&path),
-            SkipRecord::empty(),
+            SkipRead::Ready(SkipRecord::empty()),
             "missing file: nothing skipped since the last reset"
         );
 
@@ -5893,30 +6115,243 @@ mod tests {
         write_skip_record(&path, &record).unwrap();
         assert_eq!(
             read_skip_record(&path),
-            record,
+            SkipRead::Ready(record),
             "the record survives a restart"
         );
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "private from creation, like the ledger");
 
-        // corrupt, and a newer format an older build must not misread as
-        // zeros: both read as an empty record
-        std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(read_skip_record(&path), SkipRecord::empty());
-        std::fs::write(&path, br#"{"version":99,"skipped_malformed_total":5}"#).unwrap();
-        assert_eq!(read_skip_record(&path), SkipRecord::empty());
-        assert!(
-            SkipRecord::from_json("{}").is_none(),
-            "a missing version is not v1"
+        // bytes that are no record at all hold nothing to protect (the
+        // ledger's precedent): a new record, whose total says it is a lower
+        // bound because the history it replaces is gone
+        for junk in [&b"{not json"[..], &b"{}"[..], &b""[..]] {
+            std::fs::write(&path, junk).unwrap();
+            let SkipRead::Ready(fresh) = read_skip_record(&path) else {
+                panic!("junk bytes start a new record");
+            };
+            assert_eq!(fresh.skipped_malformed_total, 0);
+            assert!(fresh.skipped_malformed_total_incomplete, "junk: {junk:?}");
+        }
+    }
+
+    fn done_state(job: &str, stamped_ms: u64) -> Value {
+        json!({ "job_id": job, "state": "done", "mail_completed_at": stamped_ms })
+    }
+
+    #[test]
+    fn a_finished_full_rebuild_replaces_the_old_record_and_keeps_its_own() {
+        let mut record = SkipRecord::empty();
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/b/crawl-1-0.jsonl", vec![4, 5])],
+            1_000,
         );
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/b/crawl-1-1.jsonl", vec![9])],
+            1_500,
+        );
+        assert_eq!(
+            (record.skipped_malformed_total, record.skipping_ingests),
+            (3, 2)
+        );
+
+        // a global full rebuild starts at 2_000: the record is only marked
+        record.mark_reset_pending(2_000);
+        assert_eq!(
+            record.skipped_malformed_total, 3,
+            "the mark deletes nothing"
+        );
+        assert_eq!(
+            record.clone().settled(None),
+            record,
+            "no crawl state yet: nothing to settle"
+        );
+        // the rebuild's own first ingest skips a line while it runs
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/b/crawl-2-0.jsonl", vec![4])],
+            2_500,
+        );
+        assert_eq!(record.skipped_malformed_total, 4);
+
+        // the crawl ends: done, a watermark stamped after the mark, the
+        // backfill complete (no cursor key left)
+        let finished = done_state("crawl-2", 2_100);
+        let settled = record.clone().settled(Some(&finished));
+        assert_eq!(
+            (settled.skipped_malformed_total, settled.skipping_ingests),
+            (1, 1),
+            "only the rebuild's own skip is counted"
+        );
+        assert_eq!(settled.recent.len(), 1);
+        assert_eq!(settled.recent[0].file, "crawl-2-0.jsonl");
+        assert_eq!(settled.last_skip_ms, 2_500);
+        assert_eq!(settled.pending_reset, None);
+        assert_eq!(
+            settled.clone().settled(Some(&finished)),
+            settled,
+            "settling twice changes nothing"
+        );
+
+        // a total that was a lower bound is recounted by a finished rebuild —
+        // unless a pass was lost again since the mark
+        let mut flagged = SkipRecord::empty();
+        flagged.skipped_malformed_total_incomplete = true;
+        flagged.mark_reset_pending(2_000);
+        assert!(
+            !flagged
+                .clone()
+                .settled(Some(&finished))
+                .skipped_malformed_total_incomplete
+        );
+        flagged.mark_total_incomplete();
+        assert!(
+            flagged
+                .settled(Some(&finished))
+                .skipped_malformed_total_incomplete
+        );
+    }
+
+    #[test]
+    fn an_unfinished_full_rebuild_keeps_the_record() {
+        let mut record = SkipRecord::empty();
+        record_skipped_lines(
+            &mut record,
+            &[skipped("/b/crawl-1-0.jsonl", vec![4, 5])],
+            1_000,
+        );
+        record.mark_reset_pending(2_000);
+        let kept = |why: &str, state: Option<Value>| {
+            assert_eq!(
+                record.clone().settled(state.as_ref()),
+                record,
+                "the record must stay: {why}"
+            );
+        };
+        // the rebuild was cancelled, failed, was blocked or is still going
+        for state in ["cancelled", "failed", "blocked", "running", "waiting_mail"] {
+            kept(
+                state,
+                Some(json!({ "job_id": "crawl-2", "state": state, "mail_completed_at": 2_100 })),
+            );
+        }
+        // a crawl that finished BEFORE the rebuild started is the old one
+        kept(
+            "watermark before the mark",
+            Some(done_state("crawl-1", 1_900)),
+        );
+        // the catch-up window is done but the backfill still has windows to walk
+        kept(
+            "backfill pending",
+            Some(json!({
+                "job_id": "crawl-2", "state": "done", "mail_completed_at": 2_100,
+                "backfill_edge_ms": 5_000_000_000_000u64, "backfill_complete": false
+            })),
+        );
+        // a bulk job finishing replays no line
+        kept("a bulk job", Some(done_state("bulk-2", 2_100)));
+        // no crawl state, or one that cannot be read
+        kept("no crawl state", None);
+        kept("unreadable state", Some(json!({ "state": "unknown" })));
+    }
+
+    #[test]
+    fn an_unreadable_skip_record_is_refused_and_never_overwritten() {
+        let base = tempfile::Builder::new()
+            .prefix("bite-skip-refuse-")
+            .tempdir()
+            .unwrap();
+        let path = base.path().join("ingest-stats.json");
+        let batch = [skipped("/b/crawl-5-0.jsonl", vec![1])];
+
+        // a format this build does not know: refused whole, bytes untouched
+        let newer = br#"{"version":99,"skipped_malformed_total":5}"#;
+        std::fs::write(&path, newer).unwrap();
+        assert!(matches!(read_skip_record(&path), SkipRead::Refused(_)));
+        let err = persist_skips(&path, None, &batch, 7, false).unwrap_err();
+        assert!(err.contains("version 99"), "got: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), newer, "never replaced");
+
+        // a read error that is not NotFound (a directory where the file
+        // belongs): refused as well, nothing written over it
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let read = read_skip_record(&path);
+        assert!(matches!(read, SkipRead::Refused(_)), "got: {read:?}");
+        assert!(persist_skips(&path, None, &batch, 7, false).is_err());
+        assert!(path.is_dir(), "still the directory it was");
+
+        // the status reports it instead of leaving the keys out
+        let mut out = json!({ "total": 3 });
+        add_durable_skips(&mut out, &read);
+        let note = out["skipped_malformed_unreadable"].as_str().unwrap();
+        assert!(note.contains(SKIP_RECORD_FILE), "got: {note}");
+        assert!(out.get("skipped_malformed_total").is_none(), "got: {out}");
+    }
+
+    #[test]
+    fn a_lost_pass_makes_the_total_a_lower_bound_and_the_status_says_so() {
+        let base = tempfile::Builder::new()
+            .prefix("bite-skip-lost-")
+            .tempdir()
+            .unwrap();
+        let path = base.path().join("ingest-stats.json");
+        let status_of = |path: &std::path::Path| {
+            let mut out = json!({});
+            add_durable_skips(&mut out, &read_skip_record(path));
+            out
+        };
+
+        persist_skips(
+            &path,
+            None,
+            &[skipped("/b/crawl-1-0.jsonl", vec![1, 2])],
+            10,
+            false,
+        )
+        .unwrap();
+        assert!(
+            status_of(&path)
+                .get("skipped_malformed_total_incomplete")
+                .is_none(),
+            "a healthy total carries no flag"
+        );
+
+        // an earlier pass could not be written (`lost_before`): the next
+        // write that lands says the total is short from now on
+        persist_skips(
+            &path,
+            None,
+            &[skipped("/b/crawl-1-2.jsonl", vec![3])],
+            20,
+            true,
+        )
+        .unwrap();
+        let out = status_of(&path);
+        assert_eq!(out["skipped_malformed_total"], 3);
+        assert_eq!(out["skipped_malformed_total_incomplete"], true);
+
+        // and it is sticky across later healthy writes
+        persist_skips(
+            &path,
+            None,
+            &[skipped("/b/crawl-1-3.jsonl", vec![1])],
+            30,
+            false,
+        )
+        .unwrap();
+        let out = status_of(&path);
+        assert_eq!(out["skipped_malformed_total"], 4);
+        assert_eq!(out["skipped_malformed_total_incomplete"], true);
     }
 
     #[test]
     fn index_status_carries_the_durable_skip_total_only_when_lines_were_skipped() {
         // healthy output stays key-stable: no record, no keys
         let mut out = json!({ "total": 3 });
-        add_durable_skips(&mut out, &SkipRecord::empty());
+        add_durable_skips(&mut out, &SkipRead::Ready(SkipRecord::empty()));
         assert!(out.get("skipped_malformed_total").is_none(), "got: {out}");
         assert!(out.get("skipped_malformed_recent").is_none(), "got: {out}");
 
@@ -5928,7 +6363,7 @@ mod tests {
             9,
         );
         let mut out = json!({ "total": 3 });
-        add_durable_skips(&mut out, &record);
+        add_durable_skips(&mut out, &SkipRead::Ready(record));
         assert_eq!(out["skipped_malformed_total"], 2);
         assert_eq!(
             out["skipped_malformed_recent"],
@@ -6005,31 +6440,47 @@ mod tests {
             );
         }
         // the record is written where the ingest ran, never only read
-        let recorder = body(
-            "fn record_skipped_malformed(",
-            "write_skip_record(&path, &record)",
-        );
+        let recorder = body("fn record_skipped_malformed(", "persist_skips(");
         assert!(recorder.contains("note_skipped_malformed(report.skipped_malformed)"));
+        assert!(
+            recorder.contains("SKIP_RECORD_LOCK.lock()"),
+            "the fold runs under the record lock"
+        );
+        let persister = body("fn persist_skips(", "write_skip_record(path, &record)");
+        assert!(
+            persister.contains("SkipRead::Refused"),
+            "a record that could not be read is refused, never overwritten"
+        );
         let status = body(
             "pub fn status(",
-            "add_durable_skips(&mut out, &read_skip_record(&skip_record_path()))",
+            "add_durable_skips(&mut out, &current_skip_record())",
         );
         assert!(
             status.contains("LAST_INDEX_ERRORS.lock()"),
             "the process-local note stays beside it"
         );
-        let wipe = body("pub fn wipe(", "remove_file(skip_record_path())");
+        let wipe = body("pub fn wipe(", "clear_skip_record()");
         assert!(
             wipe.contains("crawl-state.json"),
             "the reset set stays together"
         );
         let spawn = body("fn spawn_crawl(", "full_rebuild_resets_skip_record(params)");
-        assert!(
+        let at = |needle: &str| {
             spawn
-                .find("full_rebuild_resets_skip_record(params)")
-                .unwrap()
-                < spawn.find("if let Ok(report) = ingest_pending()").unwrap(),
-            "the reset precedes the rebuild's own first ingest, so old staged batches count fresh"
+                .find(needle)
+                .unwrap_or_else(|| panic!("spawn_crawl lost: {needle}"))
+        };
+        assert!(
+            !spawn.contains("skip_record_path()") && !spawn.contains("remove_file("),
+            "a spawn never deletes the record: the reset waits for the crawl to finish"
+        );
+        assert!(
+            at("full_rebuild_resets_skip_record(params)") < at(".spawn()"),
+            "the mark's clock is taken before the crawler exists"
+        );
+        assert!(
+            at("mark_skip_reset_pending(since_ms)") < at("if let Ok(report) = ingest_pending()"),
+            "the mark precedes the rebuild's own first ingest, so old staged batches count as the old record"
         );
     }
 

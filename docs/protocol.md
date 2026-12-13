@@ -1199,10 +1199,18 @@ skip, and the batch file basenames with line numbers — never line
 content), which `index_status` reports as `skipped_malformed_total` and
 `skipped_malformed_recent` (the newest 20 batches, first 8 line numbers
 each) only when lines were skipped. The record survives a server restart,
-which the process-local note does not. `index_wipe` deletes it; a global
-`bite index rebuild --full` resets it, since every line is re-crawled and
-re-counted — a `--mailbox` rebuild keeps it, because the other mailboxes'
-skipped lines are still missing.
+which the process-local note does not. `index_wipe` deletes it. A global
+`bite index rebuild --full` resets it once that rebuild has finished —
+every line is then re-crawled and re-counted — and a rebuild that is
+cancelled or fails first leaves it, the lines it names being still
+missing. A `--mailbox` rebuild keeps it too, because the other mailboxes'
+skipped lines are still missing. The file is never overwritten when it
+cannot be read (an I/O error, or a format version this build does not
+know): `index_status` then carries `skipped_malformed_unreadable` instead
+of the total, and the skip is noted in `last_errors`. When a pass's skips
+could not be written, the next write that lands sets
+`skipped_malformed_total_incomplete: true` beside the total, which is then
+a lower bound.
 
 ### Worker lifecycle
 
