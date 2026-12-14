@@ -22,12 +22,19 @@ it can ship.
   skip, and the batch file basenames with line numbers — never line
   content), and `index_status` reports it as `skipped_malformed_total`
   and `skipped_malformed_recent` beside the process-local note. `bite
-  index wipe` deletes the record. A global `bite index rebuild --full`
-  resets it once that rebuild has finished (every line is re-crawled and
-  re-counted); a rebuild that is cancelled or fails first leaves it, the
-  lines it names being still missing. A `--mailbox` rebuild keeps it too —
+  index wipe` deletes the record. A global `bite index rebuild --full`,
+  and the indexer's own rebuild of a store it could not open, reset it
+  once that rebuild has finished (every line is re-crawled and
+  re-counted, and every source the config does not leave out synced in
+  the rebuild's pass); a rebuild that is cancelled or fails first leaves it, the lines
+  it names being still missing, and a later crawl that is not a `--full`
+  and starts before the rebuild settled ends the pending reset (the
+  record stays; run `bite index rebuild --full` again). The mark and the
+  write-back of a finished reset take a lock on an empty `ingest-stats.lock`
+  beside the record. A `--mailbox` rebuild keeps it too —
   the other mailboxes' skipped lines are still missing. A record that
-  cannot be read (an I/O error, or a format this build does not know) is
+  cannot be read (an I/O error, a link or pipe in its place, a file over
+  1 MiB, or a format this build does not know) is
   never overwritten: `index_status` reports `skipped_malformed_unreadable`
   and the skip is noted in `last_errors`. When a pass's skips could not be
   written down, the next write that lands sets

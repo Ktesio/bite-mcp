@@ -927,6 +927,10 @@ client.
 | `jobs` | the jobs a bridge reported through `job_progress`, each with `job_id`, `kind`, `state`, `processed` and `found`, sorted by job id; and `pending_batches`, the count as this process last ingested |
 | `last_errors` | background index failures (auto-ingest, full-text refresh), only when there are any |
 | `purge_scopes` | scopes `index_forget` recorded, so later crawls skip them; only when there are any |
+| `skipped_malformed_total` | lines ingest skipped as malformed since the last reset, from the durable `ingest-stats.json` (it outlives the server process); only when lines were skipped, or when the total is a lower bound. A reset is a global `bite index rebuild --full`, the indexer's own rebuild of a store it could not open, or `index_wipe`: see the paragraph on unparseable batches below |
+| `skipped_malformed_recent` | the newest 20 skipping batches, each `{file, lines, count, at_ms}`: the batch file's basename, its first 8 line numbers (never content), how many lines it lost and when; present with `skipped_malformed_total` |
+| `skipped_malformed_total_incomplete` | only ever `true`: a skipping pass could not be written down, so `skipped_malformed_total` is a lower bound; a finished rebuild clears it unless a pass was lost again after the rebuild started |
+| `skipped_malformed_unreadable` | one string, in place of `skipped_malformed_total` and never beside it: `ingest-stats.json` cannot be read (an I/O error, a link or a pipe in its place, an oversize file, or a format version this build does not know) and is left as it is |
 
 A source that is not synced names one reason. `never_crawled` (no crawl
 ever completed for it, or the mirrors record has no entry for it, as in
@@ -1200,12 +1204,32 @@ content), which `index_status` reports as `skipped_malformed_total` and
 `skipped_malformed_recent` (the newest 20 batches, first 8 line numbers
 each) only when lines were skipped. The record survives a server restart,
 which the process-local note does not. `index_wipe` deletes it. A global
-`bite index rebuild --full` resets it once that rebuild has finished —
-every line is then re-crawled and re-counted — and a rebuild that is
-cancelled or fails first leaves it, the lines it names being still
-missing. A `--mailbox` rebuild keeps it too, because the other mailboxes'
-skipped lines are still missing. The file is never overwritten when it
-cannot be read (an I/O error, or a format version this build does not
+`bite index rebuild --full`, and the indexer's own rebuild of a store it
+could not open (which clears the crawl state, so the next crawl re-reads
+every line), reset it once that rebuild has finished — every line is then
+re-crawled and re-counted. The rebuild marks the record when it starts and
+deletes nothing: the old entries go only when the crawl state shows a
+crawl that began after the mark `done`, its Mail backfill complete, and
+every mirror the config does not leave out synced in a pass that began
+after the mark. A mirror that was refused, was not running or timed out in
+the rebuild's pass stops the reset, because a delta pass never re-reads its
+older items: the record stays, and the next crawl that is not a `--full`
+ends the pending reset, so run `bite index rebuild --full` again once the
+app can be read (or leave the source out with
+`bite config set index-exclude <name>`). The first `index_status` or crawl start that sees the
+rebuild finished writes the reset down, so the next crawl cannot bring the
+old entries back. A rebuild that is cancelled or fails leaves the record,
+the lines it names being still missing, and a later crawl that is not a
+`--full` and starts before the rebuild settled ends the pending reset (the
+record stays; run `bite index rebuild --full` again). A `--mailbox` rebuild
+keeps it too, because the other mailboxes' skipped lines are still missing.
+Every write to the file, the mark and that write-back included, takes an
+exclusive lock on an empty 0600 `ingest-stats.lock` beside it, so two
+processes cannot overwrite each other; a lock that stays busy for 5 s is
+not waited on, and a mark that is skipped for it is noted in `last_errors`
+(the rebuild then resets nothing). The file is never overwritten when it
+cannot be read (an I/O error, a link or pipe in its place, a file over 1
+MiB, or a format version this build does not
 know): `index_status` then carries `skipped_malformed_unreadable` instead
 of the total, and the skip is noted in `last_errors`. When a pass's skips
 could not be written, the next write that lands sets
