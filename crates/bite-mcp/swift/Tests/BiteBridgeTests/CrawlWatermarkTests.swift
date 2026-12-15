@@ -100,13 +100,35 @@ final class CrawlWatermarkTests: XCTestCase {
         XCTAssertNotEqual(planKind(), "delta")
     }
 
+    // ── the scope is the job's, set by runJob ──
+
+    /// runJob derives the scope from its own arguments before anything can
+    /// return early: a job with a `--mailbox` filter marks itself filtered,
+    /// so every `done` write it makes keeps the watermark. Skipped where
+    /// Mail is running, because then the job goes on to crawl it.
+    func testRunJobWithAMailboxFilterMarksTheJobFiltered() throws {
+        try XCTSkipIf(MailAE.mailRunning(), "needs Mail stopped: the job returns early")
+        let outcome = MailCrawler.runJob(jobID: "job-h", windowDays: 30, storeBody: false,
+                                         mailboxFilter: "INBOX", forceFull: false,
+                                         seq: SeqCounter(), progress: { _, _, _ in })
+        XCTAssertEqual(outcome, "failed")
+        XCTAssertTrue(CrawlState.shared.isMailboxFiltered)
+    }
+
+    /// The scope ends with the job: the next job without a filter clears
+    /// the flag the previous one left, so its `done` writes stamp again.
     func testFilteredScopeEndsWithTheJob() throws {
+        try XCTSkipIf(MailAE.mailRunning(), "needs Mail stopped: the job returns early")
         CrawlState.shared.setMailboxFiltered(true)
-        writeDone("job-e")
+        let outcome = MailCrawler.runJob(jobID: "job-g", windowDays: 30, storeBody: false,
+                                         mailboxFilter: nil, forceFull: false,
+                                         seq: SeqCounter(), progress: { _, _, _ in })
+        XCTAssertEqual(outcome, "failed")
+        XCTAssertFalse(CrawlState.shared.isMailboxFiltered)
+        // the early failure wrote no watermark; a later unfiltered done
+        // write (a new process in production) stamps again
         XCTAssertNil(MailCrawler.existingMailCompletedAtMs())
-        // the next job (a new process in production) crawls everything again
-        CrawlState.shared.setMailboxFiltered(false)
-        writeDone("job-g")
+        writeDone("job-h")
         XCTAssertNotNil(MailCrawler.existingMailCompletedAtMs())
     }
 }
