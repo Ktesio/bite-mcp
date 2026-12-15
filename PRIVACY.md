@@ -194,7 +194,8 @@ with your data. bite itself adds no network hop; choose agents you trust.
   reset needs every source you have not left out to have synced in the
   rebuild's pass, and a later crawl that is not a `--full` ends a reset
   that is still pending). Every
-  write takes a lock on an empty, 0600 `ingest-stats.lock` beside the file.
+  write, and the delete of `bite index wipe`, takes a lock on an empty,
+  0600 `ingest-stats.lock` beside the file.
   Deleting the file while the server is stopped has the same effect.
 
 ## Intended use

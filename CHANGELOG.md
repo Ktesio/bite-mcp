@@ -29,9 +29,11 @@ it can ship.
   the rebuild's pass); a rebuild that is cancelled or fails first leaves it, the lines
   it names being still missing, and a later crawl that is not a `--full`
   and starts before the rebuild settled ends the pending reset (the
-  record stays; run `bite index rebuild --full` again). The mark and the
-  write-back of a finished reset take a lock on an empty `ingest-stats.lock`
-  beside the record. A `--mailbox` rebuild keeps it too —
+  record stays; run `bite index rebuild --full` again). The mark, the
+  write-back of a finished reset and the wipe's delete take a lock on an
+  empty `ingest-stats.lock` beside the record (a wipe whose lock stays
+  busy deletes the record anyway and says so). A `--mailbox` rebuild keeps
+  it too —
   the other mailboxes' skipped lines are still missing. A record that
   cannot be read (an I/O error, a link or pipe in its place, a file over
   1 MiB, or a format this build does not know) is

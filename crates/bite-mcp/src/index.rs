@@ -720,14 +720,44 @@ fn settle_skip_record_at(
     Ok(())
 }
 
-/// `index_wipe`: the record goes, under the lock a concurrent fold also
-/// takes, so that fold cannot write the old totals back. Every batch is
-/// re-crawled into the fresh index, so nothing it counted is still missing
-/// and a lost pass no longer matters.
+/// `index_wipe`: the record goes under both locks a writer takes — this
+/// process's `SKIP_RECORD_LOCK` and the record's file lock — so that neither
+/// a fold nor an `index_status` in another process (which reads the record,
+/// then saves the settled one back) can write the old totals over the wiped
+/// index. A lock that stays busy does not stop the wipe: the record goes
+/// anyway and the wipe says so, on stderr and in `last_errors`. Every batch
+/// is re-crawled into the fresh index, so nothing it counted is still
+/// missing and a lost pass no longer matters.
 fn clear_skip_record() {
     let _serial = SKIP_RECORD_LOCK.lock().unwrap();
-    let _ = std::fs::remove_file(skip_record_path());
+    if let Err(why) = clear_skip_record_at(&skip_record_path(), SKIP_LOCK_WAIT) {
+        eprintln!("bite: {why}");
+        record_index_error("ingest-stats", &why);
+    }
     SKIP_WRITE_LOST.store(false, Ordering::SeqCst);
+}
+
+/// The delete of `clear_skip_record` at `path`, the caller holding
+/// `SKIP_RECORD_LOCK`: wait at most `wait` for the cross-process lock, then
+/// delete the record whether or not the lock came. Err only says that it
+/// went without the lock, so a write in flight can bring the old totals
+/// back. The lock file stays: unlinking one another process holds would let
+/// a third take a fresh lock on the same name, and the two would not
+/// exclude each other.
+fn clear_skip_record_at(path: &std::path::Path, wait: std::time::Duration) -> Result<(), String> {
+    // No record: nothing to delete, and no lock file made for it.
+    if record_absent(path) {
+        return Ok(());
+    }
+    let held = lock_record_file_for(path, wait);
+    let _ = std::fs::remove_file(path);
+    match held {
+        // the lock is released here, after the delete
+        Ok(_lock) => Ok(()),
+        Err(why) => Err(format!(
+            "{why}; the record was deleted anyway, so a write in flight can bring the old totals back"
+        )),
+    }
 }
 
 /// RAII guard for `IN_INGEST_PENDING`: set on acquire, cleared on drop —
@@ -6720,6 +6750,78 @@ mod tests {
     }
 
     #[test]
+    fn a_wipe_waits_for_a_status_that_holds_the_record_lock_and_wins_the_race() {
+        // `index_status` in another process holds the file lock, has read the
+        // record and is about to save the settled one back. A wipe that did
+        // not wait would delete the record first, and the save-back would then
+        // put the old totals over the wiped index.
+        let (_base, path) = scratch_record("bite-skip-wipe-race-");
+        let record = marked_record_at(&path, false);
+
+        let held = lock_record_file_for(&path, QUICK).expect("a free lock");
+        std::thread::scope(|scope| {
+            let wipe = scope.spawn(|| clear_skip_record_at(&path, SKIP_LOCK_WAIT));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                path.exists(),
+                "the wipe waits for the lock, it does not delete first"
+            );
+            // the status's save-back, still under its lock
+            write_skip_record(&path, &record).unwrap();
+            drop(held);
+            assert_eq!(wipe.join().unwrap(), Ok(()));
+        });
+        assert!(
+            !path.exists(),
+            "the wipe came last: the save-back did not survive it"
+        );
+        assert!(
+            path.with_extension("lock").exists(),
+            "the lock file stays: unlinking one another process holds would \
+             let a third lock the same name and not exclude the other two"
+        );
+    }
+
+    #[test]
+    fn a_wipe_whose_lock_stays_busy_still_deletes_and_says_so() {
+        let (_base, path) = scratch_record("bite-skip-wipe-busy-");
+        marked_record_at(&path, false);
+
+        let held = lock_record_file_for(&path, QUICK).expect("a free lock");
+        let started = std::time::Instant::now();
+        let err = clear_skip_record_at(&path, QUICK).unwrap_err();
+        assert!(err.contains("busy"), "the error names the busy lock");
+        assert!(
+            err.contains("deleted anyway"),
+            "the error says the record went without the lock"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "a bounded wait, never a hang"
+        );
+        assert!(!path.exists(), "a busy lock does not keep the record");
+        drop(held);
+    }
+
+    #[test]
+    fn a_wipe_of_a_missing_record_takes_no_lock_and_leaves_none_held() {
+        let (_base, path) = scratch_record("bite-skip-wipe-none-");
+        assert_eq!(clear_skip_record_at(&path, QUICK), Ok(()));
+        assert!(
+            !path.with_extension("lock").exists(),
+            "a healthy install gets no lock file from a wipe"
+        );
+
+        marked_record_at(&path, false);
+        assert_eq!(clear_skip_record_at(&path, QUICK), Ok(()));
+        assert!(!path.exists(), "the record is gone");
+        assert!(
+            lock_record_file_for(&path, QUICK).is_ok(),
+            "the wipe released the lock when it was done"
+        );
+    }
+
+    #[test]
     fn a_finished_rebuild_waits_for_every_mirror_the_config_leaves_in() {
         let mut record = SkipRecord::empty();
         record_skipped_lines(
@@ -7159,6 +7261,36 @@ mod tests {
         assert!(
             wipe.contains("crawl-state.json"),
             "the reset set stays together"
+        );
+        // the delete takes the process lock, then the record's file lock, and
+        // only then removes the file; a busy lock is said, never silent
+        let wiper = body("fn clear_skip_record(", "clear_skip_record_at(");
+        let in_wiper = |needle: &str| {
+            wiper
+                .find(needle)
+                .unwrap_or_else(|| panic!("clear_skip_record lost: {needle}"))
+        };
+        assert!(
+            in_wiper("SKIP_RECORD_LOCK.lock()") < in_wiper("clear_skip_record_at("),
+            "the wipe's delete runs under the process lock"
+        );
+        assert!(
+            wiper.contains("record_index_error(\"ingest-stats\""),
+            "a wipe that could not take the file lock says so in last_errors"
+        );
+        let deleter = body("fn clear_skip_record_at(", "remove_file(path)");
+        let in_deleter = |needle: &str| {
+            deleter
+                .find(needle)
+                .unwrap_or_else(|| panic!("clear_skip_record_at lost: {needle}"))
+        };
+        assert!(
+            in_deleter("lock_record_file_for(") < in_deleter("remove_file(path)"),
+            "the file lock is taken before the record is deleted"
+        );
+        assert!(
+            !deleter.contains("remove_file(path.with_extension"),
+            "the lock file itself is never unlinked"
         );
         let spawn = body("fn spawn_crawl(", "full_rebuild_resets_skip_record(params)");
         let at = |needle: &str| {

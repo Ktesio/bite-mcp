@@ -1227,7 +1227,11 @@ Every write to the file, the mark and that write-back included, takes an
 exclusive lock on an empty 0600 `ingest-stats.lock` beside it, so two
 processes cannot overwrite each other; a lock that stays busy for 5 s is
 not waited on, and a mark that is skipped for it is noted in `last_errors`
-(the rebuild then resets nothing). The file is never overwritten when it
+(the rebuild then resets nothing). `index_wipe`'s delete takes the same
+lock, so an `index_status` in another process cannot write the old totals
+back over a wiped index; a wipe whose lock stays busy for 5 s deletes the
+record anyway and says so on stderr and in `last_errors`. The file is
+never overwritten when it
 cannot be read (an I/O error, a link or pipe in its place, a file over 1
 MiB, or a format version this build does not
 know): `index_status` then carries `skipped_malformed_unreadable` instead
