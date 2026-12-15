@@ -135,12 +135,16 @@ pub fn enforce_private_data_dir(data_dir: &Path) -> io::Result<()> {
     // indexer-state.json is the indexer daemon's heartbeat (see
     // `bite daemon run`), written through `write_private` like the two
     // above, and it can drift the same way.
+    // ingest-stats.json (the durable skipped-line record: counts and
+    // batch basenames) is written through `write_private` as well and
+    // drifts the same way.
     // `tighten_file` is a no-op while a file does not exist (fresh
     // installs, or before the first keyed `mail_send` writes the ledger).
     tighten_file(&data_dir.join("crawl-state.json")).ok();
     tighten_file(&data_dir.join("purge-scopes.json")).ok();
     tighten_file(&data_dir.join("idempotency-ledger.json")).ok();
     tighten_file(&data_dir.join("fts-refresh.json")).ok();
+    tighten_file(&data_dir.join("ingest-stats.json")).ok();
     tighten_file(&data_dir.join("indexer-state.json")).ok();
     // The daemon's single-instance lock, the spawners' lock and the crawl
     // worker's pidfile, all written 0600 (`write_private`, or at creation).
@@ -299,6 +303,7 @@ mod tests {
         std::fs::write(dir.join("purge-scopes.json"), b"{}").unwrap();
         std::fs::write(dir.join("idempotency-ledger.json"), b"{}").unwrap();
         std::fs::write(dir.join("fts-refresh.json"), b"{}").unwrap();
+        std::fs::write(dir.join("ingest-stats.json"), b"{}").unwrap();
         std::fs::write(dir.join("indexer-state.json"), b"{}").unwrap();
         std::fs::write(dir.join(".daemon.lock"), b"{}").unwrap();
         std::fs::write(dir.join(".spawn.lock"), b"{}").unwrap();
@@ -308,6 +313,7 @@ mod tests {
             "purge-scopes.json",
             "idempotency-ledger.json",
             "fts-refresh.json",
+            "ingest-stats.json",
             "indexer-state.json",
             ".daemon.lock",
             ".spawn.lock",
@@ -357,6 +363,11 @@ mod tests {
             mode(&dir.join("fts-refresh.json")),
             0o600,
             "fts-refresh.json"
+        );
+        assert_eq!(
+            mode(&dir.join("ingest-stats.json")),
+            0o600,
+            "ingest-stats.json"
         );
         assert_eq!(
             mode(&dir.join("indexer-state.json")),

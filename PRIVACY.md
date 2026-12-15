@@ -178,6 +178,25 @@ with your data. bite itself adds no network hop; choose agents you trust.
   not reach a RUNNING server's memory: any other bite-mcp server still
   alive re-creates the file from memory on its next keyed send, so stop
   or restart running servers for the purge to be complete.
+- **The skipped-line record, and how to purge it.** When a line of a
+  staged batch does not parse as a record, ingest skips it and records
+  the skip in a 0600 `ingest-stats.json` in the same 0700 data dir: how
+  many lines were skipped, over how many ingests, when the last one was,
+  and the batch file basenames with line numbers — never the line's
+  content (a malformed mail record is still mail). It exists so a server
+  restart cannot hide that records are missing from the index:
+  `index_status` reports it as `skipped_malformed_total` and
+  `skipped_malformed_recent`. `bite index wipe` removes the file;
+  a global `bite index rebuild --full`, and the indexer's own rebuild of a
+  store it could not open, reset it once that rebuild has finished (while
+  one runs, the file also holds the counts it will reset, the time it
+  started and whether it was the indexer's own rebuild, nothing more; the
+  reset needs every source you have not left out to have synced in the
+  rebuild's pass, and a later crawl that is not a `--full` ends a reset
+  that is still pending). Every
+  write, and the delete of `bite index wipe`, takes a lock on an empty,
+  0600 `ingest-stats.lock` beside the file.
+  Deleting the file while the server is stopped has the same effect.
 
 ## Intended use
 
